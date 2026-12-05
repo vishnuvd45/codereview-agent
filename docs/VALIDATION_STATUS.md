@@ -26,6 +26,12 @@ Last updated: 2026-12-05.
 | LLM and review caches | yes (unit) | pending |
 | Resource monitor (psutil, nvidia-smi, /api/ps) | psutil only (no GPU in cloud) | pending |
 | Per-model benchmark (1.5B / 3B / 7B / routed) | harness tested with static-only | **pending — no numbers yet** |
+| Anthropic adapter (forced tool call) | yes — mocked HTTP only | pending — no real API call made (needs a key; optional, paid) |
+| Gemini adapter (JSON mode, header key) | yes — mocked HTTP only | pending — no real API call made |
+| OpenAI-compatible adapter (refactored onto shared retry helper) | yes — mocked HTTP only | pending |
+| Retries, 429 Retry-After, timeouts, 5xx, auth errors | yes — mocked HTTP | pending |
+| Hosted opt-in (`ALLOW_HOSTED_CODE`) and key redaction | yes | pending |
+| Fallback provider (e.g. hosted → Ollama) | yes — mocked HTTP | pending |
 | PowerShell scripts | written, not executed (no Windows in cloud) | pending |
 | GitHub App webhook | yes (signed payload tests) | pending |
 | Fix agent (reviewer fix first, fix model on failure, ≤3 attempts) | yes (stub models; `test_16`, `tests/test_fixes.py`) | pending — real 7B fix quality not measured |

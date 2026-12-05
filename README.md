@@ -47,6 +47,7 @@ crypto or auth code skips the security agent. The UI shows the agents and an est
 | LLMs miss obvious issues | **Static analysis** (Ruff, Bandit, mypy, eslint, tsc, go vet, Semgrep, built-in rules; tools that are not installed are reported as unavailable) finds them deterministically, and the critic is not allowed to drop these facts |
 | Claims with no proof | AI-written tests **actually run** in a Docker sandbox in **9 languages**. Failing tests become evidence on the comment |
 | Reviews code in isolation | **Repository intelligence**: a symbol index and call graph (Python ast, tree-sitter or regex for JS/TS/Go/Java) give the agents the functions the file calls and the functions that call it, then hybrid RAG fills the rest, within a token budget. Secret files are never indexed |
+| Locked to one vendor | **Providers**: Ollama (default, free, local), any OpenAI-compatible API, Anthropic and Gemini share one routing table, with a fallback provider, bounded retries, rate-limit handling and an explicit opt-in before code leaves your machine |
 | One model does everything | **Specialists** (bugs, security, performance, tests) run **in parallel** with LangGraph, and each role can use a different model |
 | Suggested fixes nobody checked | A **fix agent** writes a minimal patch for each verified finding; a **regression check** applies it to an isolated copy, re-runs the generated tests and static analysis before/after, and marks it **verified** only when the failing test passes and nothing new breaks (≤ 3 attempts, failures fed back). You approve or reject; nothing is written to your repository |
 | Noise about style | A deterministic **code-quality agent** (radon complexity and maintainability, function size, dead code) reports only measured facts |
@@ -222,7 +223,12 @@ Everything is in `.env` (see `.env.example`):
 
 | Setting | Default | What it does |
 | --- | --- | --- |
-| `LLM_PROVIDER` | `ollama` | `ollama` (local, free) or `openai` (any OpenAI-compatible API) |
+| `LLM_PROVIDER` | `ollama` | `ollama` (local, free), `openai` (any OpenAI-compatible API), `anthropic` or `gemini` |
+| `ALLOW_HOSTED_CODE` | `false` | Explicit opt-in before code is sent to a hosted provider (reviews refuse to start without it) |
+| `LLM_FALLBACK_PROVIDER` | — | Second provider used when the first fails, e.g. `ollama` behind a hosted API |
+| `LLM_RETRIES`, `LLM_RETRY_MAX_WAIT` | `2`, `30` | Bounded retries for hosted calls; longest `Retry-After` honoured |
+| `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENAI_API_KEY` | — | Keys (only in `.env`; sent in headers, redacted from logs, never returned by the API) |
+| `<PROVIDER>_MODEL_<TIER>` | see `.env.example` | What small / medium / large mean for that provider |
 | `MODEL_SMALL`, `MODEL_MEDIUM`, `MODEL_LARGE` | 1.5B, 3B, 7B | What each routing tier means |
 | `MODEL_<AGENT>` / `ROUTE_<MODE>_<AGENT>` | — | Pin an agent to a model, or change its tier (agents: planner, single, bug, security, performance, tests, critic, judge, fix) |
 | `LLM_MAX_CONCURRENCY` | `1` | Model calls at the same time |

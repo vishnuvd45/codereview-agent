@@ -124,7 +124,7 @@ async function loadHealth() {
       if (!h.ollama.reachable) warn = `Ollama is not reachable. Start it (open the Ollama app, or run <code>ollama serve</code>), then refresh.`;
       else if (h.ollama.missing_models.length) warn = `Missing models. Run: ${h.ollama.missing_models.map((m) => `<code>ollama pull ${esc(m)}</code>`).join(" ")}`;
       else if (h.rag && !h.ollama.embed_model_ready) chips.push(`<span class="chip bad">Embeddings <b>run: ollama pull ${esc(h.embed_model)}</b></span>`);
-    } else if (h.provider !== "ollama" && !h.ready) warn = "Set OPENAI_API_KEY in .env for the hosted provider.";
+    } else if (h.provider !== "ollama" && !h.ready) warn = h.blocked || `Set the API key for ${h.provider} in .env (OPENAI_API_KEY, ANTHROPIC_API_KEY or GEMINI_API_KEY).`;
     $("#health").innerHTML = chips.join("") + (warn ? `<div class="warnbox">${warn}</div>` : "");
     setStatus(h.ready ? "Ready" : "Setup needed", h.ready ? "" : "err");
     $("#foot").textContent = `CodeReview Agent · ${h.provider} · ${models.join(", ")} · sandbox: ${h.sandbox}`;

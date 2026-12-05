@@ -42,15 +42,36 @@ def _env(name: str) -> str:
     return os.getenv(name, "").strip()
 
 
-def tier_models() -> dict[str, str]:
-    if (_env("LLM_PROVIDER") or "ollama") != "ollama":  # hosted API: one model unless tiers are set explicitly
-        d = _env("MODEL_DEFAULT") or "llama-3.3-70b-versatile"
-        return {t: _env(f"MODEL_{t.upper()}") or d for t in TIERS}
-    return {
-        "small": _env("MODEL_SMALL") or "qwen2.5-coder:1.5b",
-        "medium": _env("MODEL_MEDIUM") or "qwen2.5-coder:3b",
-        "large": _env("MODEL_LARGE") or "qwen2.5-coder:7b",
-    }
+PROVIDERS = ("ollama", "openai", "anthropic", "gemini")
+# Defaults per provider and tier. Hosted names change over time: override with <PROVIDER>_MODEL_<TIER>.
+PROVIDER_DEFAULTS = {
+    "ollama": {"small": "qwen2.5-coder:1.5b", "medium": "qwen2.5-coder:3b", "large": "qwen2.5-coder:7b"},
+    "openai": {"small": "llama-3.3-70b-versatile", "medium": "llama-3.3-70b-versatile", "large": "llama-3.3-70b-versatile"},
+    "anthropic": {"small": "claude-haiku-4-5", "medium": "claude-haiku-4-5", "large": "claude-sonnet-4-5"},
+    "gemini": {"small": "gemini-2.5-flash-lite", "medium": "gemini-2.5-flash", "large": "gemini-2.5-pro"},
+}
+
+
+def primary_provider() -> str:
+    return (_env("LLM_PROVIDER") or "ollama").lower()
+
+
+def tier_models(provider: str | None = None) -> dict[str, str]:
+    """Model name per tier for a provider (default: LLM_PROVIDER).
+
+    Precedence: MODEL_<TIER> (primary provider, and always for Ollama) > <PROVIDER>_MODEL_<TIER> >
+    MODEL_DEFAULT (primary hosted provider) > built-in default.
+    """
+    provider = (provider or primary_provider()).lower()
+    primary = provider == primary_provider()
+    defaults = PROVIDER_DEFAULTS.get(provider, PROVIDER_DEFAULTS["openai"])
+    out = {}
+    for t in TIERS:
+        generic = _env(f"MODEL_{t.upper()}") if (primary or provider == "ollama") else ""
+        specific = _env(f"{provider.upper()}_MODEL_{t.upper()}")
+        default = _env("MODEL_DEFAULT") if primary and provider != "ollama" else ""
+        out[t] = generic or specific or default or defaults[t]
+    return out
 
 
 def risk_of(code: str) -> str:
@@ -66,32 +87,37 @@ def tier_for(role: str, mode: str = "standard", risk: str = "normal") -> str:
     return choice
 
 
-def resolve(role: str, mode: str = "standard", risk: str = "normal") -> str:
-    """The model name for a role."""
-    explicit = _env("MODEL_FORCE") or _env(f"MODEL_{role.upper()}")  # MODEL_FORCE: one model for every role
-    if explicit:
-        return explicit
+def resolve(role: str, mode: str = "standard", risk: str = "normal", provider: str | None = None) -> str:
+    """The model name for a role. The same routing table serves every provider; only the tier names differ."""
+    provider = (provider or primary_provider()).lower()
+    if provider == primary_provider():
+        explicit = _env("MODEL_FORCE") or _env(f"MODEL_{role.upper()}")  # MODEL_FORCE: one model for every role
+        if explicit:
+            return explicit
     choice = tier_for(role, mode, risk)
-    return tier_models().get(choice, choice)  # a tier name, or a model name written directly
+    models = tier_models(provider)
+    if choice not in models and provider != primary_provider():
+        choice = "medium"  # a model name written for the primary provider does not exist on the fallback
+    return models.get(choice, choice)  # a tier name, or a model name written directly
 
 
-def fallback_chain(model: str) -> list[str]:
+def fallback_chain(model: str, provider: str | None = None) -> list[str]:
     """The model, then smaller tiers. A model outside the tiers falls back to medium, then small."""
-    models = tier_models()
+    models = tier_models(provider)
     order = [models["large"], models["medium"], models["small"]]
     if _env("MODEL_FORCE"):
         return [model]  # benchmarks must measure exactly the model asked for
     if model in order:
-        return order[order.index(model):]
-    return [model, models["medium"], models["small"]]
+        return list(dict.fromkeys(order[order.index(model):]))
+    return list(dict.fromkeys([model, models["medium"], models["small"]]))
 
 
-def tier_of(model: str) -> str:
-    for tier, name in tier_models().items():
+def tier_of(model: str, provider: str | None = None) -> str:
+    for tier, name in tier_models(provider).items():
         if name == model:
             return tier
     return "medium"
 
 
-def routing_table(mode: str, risk: str = "normal") -> dict[str, str]:
-    return {role: resolve(role, mode, risk) for role in ROLES}
+def routing_table(mode: str, risk: str = "normal", provider: str | None = None) -> dict[str, str]:
+    return {role: resolve(role, mode, risk, provider) for role in ROLES}

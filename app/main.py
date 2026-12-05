@@ -15,7 +15,7 @@ from app.config import get_settings
 from app.runs import manager
 from app.security import is_valid_signature
 from core import resources, routing, sandbox, static, supervisor
-from core.llm import check_ollama, model_for
+from core.llm import check_ollama, model_for, providers_status
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("codereview-agent")
@@ -52,11 +52,17 @@ def health():
         "rag": s.rag_enabled,
         "github_app": s.github_enabled,
     }
+    info["fallback_provider"] = s.llm_fallback_provider or None
+    info["providers"] = providers_status()  # configured / hosted / allowed: booleans only, never a key
+    info["hosted_code_allowed"] = s.allow_hosted_code
     if s.llm_provider == "ollama":
         info["ollama"] = check_ollama()
         info["ready"] = info["ollama"]["reachable"] and not info["ollama"]["missing_models"]
     else:
-        info["ready"] = bool(s.openai_api_key)
+        p = info["providers"].get(s.llm_provider, {})
+        info["ready"] = bool(p.get("configured") and p.get("allowed"))
+        if p and not p.get("allowed"):
+            info["blocked"] = f"{s.llm_provider} is a hosted API: set ALLOW_HOSTED_CODE=true to send code to it"
     return info
 
 

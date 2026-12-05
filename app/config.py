@@ -15,10 +15,18 @@ def _env(name: str, default: str = "") -> str:
 @dataclass(frozen=True)
 class Settings:
     # LLM
-    llm_provider: str          # "ollama" or "openai" (any OpenAI-compatible API: Groq, Gemini, OpenRouter...)
+    llm_provider: str          # ollama (default, local) | openai (any OpenAI-compatible API) | anthropic | gemini
+    llm_fallback_provider: str # provider used when the primary one fails (empty = none)
+    allow_hosted_code: bool    # explicit opt-in before any code is sent to a hosted provider
+    llm_retries: int           # bounded retries per call for hosted providers (timeouts, 429, 5xx, bad JSON)
+    llm_retry_max_wait: float  # longest wait honoured from a Retry-After header, seconds
     ollama_base_url: str
     openai_base_url: str
     openai_api_key: str
+    anthropic_base_url: str
+    anthropic_api_key: str
+    gemini_base_url: str
+    gemini_api_key: str
     model_default: str
     model_planner: str
     model_specialist: str
@@ -85,9 +93,17 @@ def get_settings() -> Settings:
     default = _env("MODEL_DEFAULT", "qwen2.5-coder:7b")
     return Settings(
         llm_provider=_env("LLM_PROVIDER", "ollama").lower(),
+        llm_fallback_provider=_env("LLM_FALLBACK_PROVIDER").lower(),
+        allow_hosted_code=_env("ALLOW_HOSTED_CODE", "false").lower() in ("1", "true", "yes"),
+        llm_retries=max(0, min(5, int(_env("LLM_RETRIES", "2")))),
+        llm_retry_max_wait=float(_env("LLM_RETRY_MAX_WAIT", "30")),
         ollama_base_url=_env("OLLAMA_BASE_URL", "http://localhost:11434").rstrip("/"),
         openai_base_url=_env("OPENAI_BASE_URL", "https://api.groq.com/openai/v1").rstrip("/"),
         openai_api_key=_env("OPENAI_API_KEY"),
+        anthropic_base_url=_env("ANTHROPIC_BASE_URL", "https://api.anthropic.com").rstrip("/"),
+        anthropic_api_key=_env("ANTHROPIC_API_KEY"),
+        gemini_base_url=_env("GEMINI_BASE_URL", "https://generativelanguage.googleapis.com/v1beta").rstrip("/"),
+        gemini_api_key=_env("GEMINI_API_KEY") or _env("GOOGLE_API_KEY"),
         model_default=default,
         model_planner=_env("MODEL_PLANNER") or default,
         model_specialist=_env("MODEL_SPECIALIST") or default,

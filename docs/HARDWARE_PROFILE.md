@@ -103,6 +103,6 @@ These are design expectations, not measurements. Real numbers: `scripts\benchmar
 | 19 | Benchmark each model on the same labelled samples | `evals/run_evals.py --models`, `scripts/benchmark.ps1` |
 | 20 | Compare accuracy, precision, recall, speed, memory | benchmark table columns |
 | 21 | 7B kept as deep-review option | `deep` mode routes all review agents to 7B |
-| 22 | No paid APIs required | Ollama default |
+| 22 | No paid APIs required | Ollama default; hosted providers are opt-in (`ALLOW_HOSTED_CODE`) |
 | 23 | Never fabricate benchmark results | `n/a` when not measured; `docs/BENCHMARK_BASELINE.md` |
 | 24 | Separate mock-tested from locally validated | `docs/VALIDATION_STATUS.md` |

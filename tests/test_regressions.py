@@ -2,8 +2,6 @@
 Problems not yet addressed are skipped with the phase that will address them, never faked."""
 import subprocess
 
-import pytest
-
 from app.config import get_settings
 from core import sandbox, supervisor
 from core.agents import clean_findings

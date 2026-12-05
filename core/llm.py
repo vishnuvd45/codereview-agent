@@ -2,13 +2,20 @@
 
 - OllamaClient: free, local (default). Uses Ollama structured outputs so the model
   must produce JSON matching the Pydantic schema.
-- OpenAICompatClient: any OpenAI-compatible API (Groq, Gemini, OpenRouter, OpenAI).
-  Useful for a fast hosted demo on a free tier.
+- OpenAICompatClient: any OpenAI-compatible API (Groq, OpenRouter, OpenAI, LM Studio, vLLM ...).
+- AnthropicClient: Anthropic Messages API; the schema is enforced with a forced tool call.
+- GeminiClient: Google Gemini generateContent API with JSON output.
 
-Both return a validated Pydantic object, retry on bad output, and record token usage.
+All return a validated Pydantic object, retry a bounded number of times on bad output, timeouts, rate limits
+(429, honouring Retry-After up to LLM_RETRY_MAX_WAIT) and server errors, and record token usage.
+Hosted providers need ALLOW_HOSTED_CODE=true: code is never sent off the machine without that explicit opt-in.
+API keys are sent only in request headers and are redacted from every error message and log line.
+Every provider plugs into the same routing table (core/routing.py) through RoutedClient; LLM_FALLBACK_PROVIDER
+names a second provider used when the first one fails.
 """
 import json
 import logging
+import os
 import re
 import threading
 import time
@@ -217,6 +224,132 @@ class OllamaClient:
         raise LLMError(f"{self.model} gave no valid answer after {self.retries + 1} tries: {str(last)[:200]}")
 
 
+LOCAL_HOSTS = re.compile(r"^https?://(localhost|127\.\d+\.\d+\.\d+|\[?::1\]?|0\.0\.0\.0|host\.docker\.internal)(:\d+)?(/|$)")
+
+
+class RateLimitError(LLMError):
+    """The provider kept answering 429 after the allowed retries."""
+
+
+def is_hosted(provider: str) -> bool:
+    """True when the provider sends code off this machine. OpenAI-compatible servers on localhost are local."""
+    s = get_settings()
+    if provider == "ollama":
+        return False
+    if provider == "openai":
+        return not LOCAL_HOSTS.match(s.openai_base_url)
+    return True
+
+
+def check_allowed(provider: str) -> None:
+    """Raises LLMError unless the user explicitly allowed sending code to this hosted provider."""
+    if provider not in ("ollama", "openai", "anthropic", "gemini"):
+        raise LLMError(f"Unknown provider '{provider}' (use ollama, openai, anthropic or gemini)")
+    if is_hosted(provider) and not get_settings().allow_hosted_code:
+        raise LLMError(f"Provider '{provider}' is a hosted API: reviewed code would leave this machine. "
+                       "Set ALLOW_HOSTED_CODE=true to allow it, or use LLM_PROVIDER=ollama (local, free).")
+
+
+def _secrets() -> list[str]:
+    s = get_settings()
+    return [k for k in (s.openai_api_key, s.anthropic_api_key, s.gemini_api_key, s.github_webhook_secret) if k]
+
+
+def redact(text: str) -> str:
+    """Remove API keys from any text that may be logged or returned."""
+    for k in _secrets():
+        if len(k) >= 4:
+            text = text.replace(k, "***")
+    return re.sub(r"(?i)(api[_-]?key|x-api-key|x-goog-api-key|authorization|bearer)([\"':= ]+)[\w\-.]{12,}", r"\1\2***", text)
+
+
+def _sleep(seconds: float) -> None:  # replaced in tests
+    time.sleep(seconds)
+
+
+def _retry_after(r: httpx.Response, attempt: int) -> float:
+    cap = get_settings().llm_retry_max_wait
+    try:
+        return min(cap, max(0.0, float(r.headers.get("retry-after", ""))))
+    except ValueError:
+        return min(cap, 2.0 * (2 ** attempt))
+
+
+def _hosted_call(label: str, url: str, headers: dict, payload: dict, timeout: float, retries: int,
+                 parse: Callable[[dict], tuple[dict, int, int]], schema: type[T], usage: "Usage",
+                 stats: "_CallStats", model: str) -> T:
+    """POST with bounded retries. parse(json) -> (answer dict, prompt tokens, output tokens)."""
+    last = ""
+    for attempt in range(retries + 1):
+        start = time.perf_counter()
+        try:
+            r = httpx.post(url, headers=headers, json=payload, timeout=timeout)
+        except httpx.TimeoutException:
+            last = f"timed out after {timeout:.0f}s"
+            log.warning("%s %s attempt %d: %s", label, model, attempt + 1, last)
+            _sleep(min(2.0 * (2 ** attempt), get_settings().llm_retry_max_wait))
+            continue
+        except httpx.HTTPError as e:
+            last = redact(str(e))[:200]
+            log.warning("%s %s attempt %d: %s", label, model, attempt + 1, last)
+            _sleep(min(2.0 * (2 ** attempt), get_settings().llm_retry_max_wait))
+            continue
+        if r.status_code in (401, 403):
+            raise LLMError(f"{label}: authentication failed (HTTP {r.status_code}). Check the API key setting.")
+        if r.status_code == 404:
+            raise LLMError(f"{label}: model '{model}' or endpoint not found (HTTP 404)")
+        if r.status_code == 429:
+            wait = _retry_after(r, attempt)
+            last = f"rate limited (HTTP 429), waited {wait:.0f}s"
+            log.warning("%s %s attempt %d: %s", label, model, attempt + 1, last)
+            if attempt < retries:
+                _sleep(wait)
+                continue
+            raise RateLimitError(f"{label}: {model} is rate limited after {retries + 1} tries")
+        if r.status_code >= 500:
+            last = f"server error HTTP {r.status_code}"
+            log.warning("%s %s attempt %d: %s", label, model, attempt + 1, last)
+            _sleep(min(2.0 * (2 ** attempt), get_settings().llm_retry_max_wait))
+            continue
+        if r.status_code >= 400:
+            raise LLMError(f"{label}: request rejected (HTTP {r.status_code}): {redact(r.text)[:200]}")
+        try:
+            answer, pt, ot = parse(r.json())
+            result = schema.model_validate(answer)
+        except (KeyError, IndexError, TypeError, ValueError, ValidationError) as e:
+            last = f"invalid answer: {redact(str(e))[:160]}"
+            log.warning("%s %s attempt %d: %s", label, model, attempt + 1, last)
+            continue
+        wall = time.perf_counter() - start
+        usage.calls += 1
+        usage.prompt_tokens += pt
+        usage.output_tokens += ot
+        usage.seconds += wall
+        stats.set(wall=round(wall, 1), model=None, queued=None, model_name=model, prompt_tokens=pt, output_tokens=ot)
+        return result
+    raise LLMError(f"{label}: {model} gave no valid answer after {retries + 1} tries: {last}")
+
+
+def inline_refs(schema: dict) -> dict:
+    """JSON schema with $ref/$defs inlined (some provider APIs do not resolve references)."""
+    defs = schema.get("$defs", {})
+
+    def walk(node):
+        if isinstance(node, dict):
+            if "$ref" in node:
+                return walk(defs[node["$ref"].split("/")[-1]])
+            return {k: walk(v) for k, v in node.items() if k != "$defs"}
+        if isinstance(node, list):
+            return [walk(v) for v in node]
+        return node
+    return walk(schema)
+
+
+def _json_instruction(schema: type[BaseModel]) -> str:
+    return ("Reply with one JSON object that matches this JSON schema, and nothing else:\n"
+            + json.dumps(inline_refs(schema.model_json_schema())))
+
+
 @dataclass
 class OpenAICompatClient:
     model: str
@@ -229,48 +362,86 @@ class OpenAICompatClient:
     stats: _CallStats = field(default_factory=_CallStats)
 
     def generate(self, prompt: str, schema: type[T]) -> T:
-        schema_text = json.dumps(schema.model_json_schema())
-        messages = [
-            {"role": "system", "content": f"Reply with one JSON object that matches this JSON schema, and nothing else:\n{schema_text}"},
-            {"role": "user", "content": prompt},
-        ]
-        last: Exception | None = None
-        for attempt in range(self.retries + 1):
-            start = time.perf_counter()
-            try:
-                r = httpx.post(
-                    f"{self.base_url}/chat/completions",
-                    headers={"Authorization": f"Bearer {self.api_key}"},
-                    json={"model": self.model, "messages": messages, "temperature": 0.1, "max_tokens": self.max_output,
-                          "response_format": {"type": "json_object"}},
-                    timeout=self.timeout,
-                )
-                if r.status_code == 429:
-                    time.sleep(2 + attempt * 3)
-                    raise httpx.HTTPError("rate limited")
-                r.raise_for_status()
-                data = r.json()
-                result = schema.model_validate(_extract_json(data["choices"][0]["message"]["content"]))
-                u = data.get("usage") or {}
-                wall = time.perf_counter() - start
-                self.usage.calls += 1
-                self.usage.prompt_tokens += u.get("prompt_tokens", 0) or 0
-                self.usage.output_tokens += u.get("completion_tokens", 0) or 0
-                self.usage.seconds += wall
-                self.stats.set(wall=round(wall, 1), model=None, queued=None, prompt_tokens=u.get("prompt_tokens", 0),
-                               output_tokens=u.get("completion_tokens", 0))
-                return result
-            except (httpx.HTTPError, KeyError, IndexError, json.JSONDecodeError, ValidationError) as e:
-                last = e
-                log.warning("%s attempt %d failed: %s", self.model, attempt + 1, str(e)[:200])
-        raise LLMError(f"{self.model} gave no valid answer after {self.retries + 1} tries: {str(last)[:200]}")
+        messages = [{"role": "system", "content": _json_instruction(schema)}, {"role": "user", "content": prompt}]
+        payload = {"model": self.model, "messages": messages, "temperature": 0.1, "max_tokens": self.max_output,
+                   "response_format": {"type": "json_object"}}
+        headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
+
+        def parse(data):
+            u = data.get("usage") or {}
+            return (_extract_json(data["choices"][0]["message"]["content"]), u.get("prompt_tokens", 0) or 0,
+                    u.get("completion_tokens", 0) or 0)
+        return _hosted_call("openai-compatible", f"{self.base_url}/chat/completions", headers, payload,
+                            self.timeout, self.retries, parse, schema, self.usage, self.stats, self.model)
+
+
+@dataclass
+class AnthropicClient:
+    model: str
+    api_key: str
+    base_url: str = "https://api.anthropic.com"
+    timeout: float = 120.0
+    retries: int = 2
+    max_output: int = 1500
+    usage: Usage = field(default_factory=Usage)
+    stats: _CallStats = field(default_factory=_CallStats)
+
+    def generate(self, prompt: str, schema: type[T]) -> T:
+        payload = {
+            "model": self.model, "max_tokens": self.max_output, "temperature": 0.1,
+            "system": "You are one agent in a code review system. Answer only by calling the `answer` tool.",
+            "messages": [{"role": "user", "content": prompt}],
+            "tools": [{"name": "answer", "description": "Return the structured answer.",
+                       "input_schema": inline_refs(schema.model_json_schema())}],
+            "tool_choice": {"type": "tool", "name": "answer"},
+        }
+        headers = {"x-api-key": self.api_key, "anthropic-version": "2023-06-01", "content-type": "application/json"}
+
+        def parse(data):
+            block = next(b for b in data["content"] if b.get("type") == "tool_use")
+            u = data.get("usage") or {}
+            return block["input"], u.get("input_tokens", 0) or 0, u.get("output_tokens", 0) or 0
+        return _hosted_call("anthropic", f"{self.base_url}/v1/messages", headers, payload, self.timeout,
+                            self.retries, parse, schema, self.usage, self.stats, self.model)
+
+
+@dataclass
+class GeminiClient:
+    model: str
+    api_key: str
+    base_url: str = "https://generativelanguage.googleapis.com/v1beta"
+    timeout: float = 120.0
+    retries: int = 2
+    max_output: int = 1500
+    usage: Usage = field(default_factory=Usage)
+    stats: _CallStats = field(default_factory=_CallStats)
+
+    def generate(self, prompt: str, schema: type[T]) -> T:
+        config = {"temperature": 0.1, "responseMimeType": "application/json",
+                  # thinking models count reasoning tokens against the output limit: leave headroom
+                  "maxOutputTokens": self.max_output * 2}
+        budget = os.getenv("GEMINI_THINKING_BUDGET", "").strip()
+        if budget.lstrip("-").isdigit():
+            config["thinkingConfig"] = {"thinkingBudget": int(budget)}
+        payload = {"systemInstruction": {"parts": [{"text": _json_instruction(schema)}]},
+                   "contents": [{"role": "user", "parts": [{"text": prompt}]}], "generationConfig": config}
+        headers = {"x-goog-api-key": self.api_key, "content-type": "application/json"}  # key never in the URL
+
+        def parse(data):
+            parts = data["candidates"][0]["content"]["parts"]
+            text = "".join(p.get("text", "") for p in parts if not p.get("thought"))
+            u = data.get("usageMetadata") or {}
+            return _extract_json(text), u.get("promptTokenCount", 0) or 0, u.get("candidatesTokenCount", 0) or 0
+        return _hosted_call("gemini", f"{self.base_url}/models/{self.model}:generateContent", headers, payload,
+                            self.timeout, self.retries, parse, schema, self.usage, self.stats, self.model)
 
 
 class RoutedClient:
     """One agent role: picks its model by routing, falls back to smaller models on memory errors or low RAM,
     and caches answers on disk (same model + same prompt = same answer, no model call)."""
 
-    def __init__(self, role: str, chain: list[str], make: Callable[[str], "LLMClient"]):
+    def __init__(self, role: str, chain: list[str], make: Callable[[str], "LLMClient"], provider: str = "ollama",
+                 fallback: "RoutedClient | None" = None):
         self.role = role
         self.chain = chain
         self.model = chain[0]
@@ -279,6 +450,8 @@ class RoutedClient:
         self.usage = Usage()
         self.stats = _CallStats()
         self.fallbacks: list[str] = []
+        self.provider = provider
+        self.fallback = fallback   # another provider, used when this one fails (LLM_FALLBACK_PROVIDER)
 
     def _client(self, model: str):
         if model not in self._clients:
@@ -286,6 +459,24 @@ class RoutedClient:
         return self._clients[model]
 
     def generate(self, prompt: str, schema: type[T]) -> T:
+        if self.fallback is None:
+            return self._generate(prompt, schema)
+        try:
+            return self._generate(prompt, schema)
+        except LLMError as e:
+            msg = f"provider {self.provider} failed ({redact(str(e))[:120]}); used {self.fallback.provider}"
+            log.warning("%s: %s", self.role, msg)
+            self.fallbacks.append(msg)
+            result = self.fallback.generate(prompt, schema)
+            self.model = self.fallback.model
+            for k in ("calls", "prompt_tokens", "output_tokens", "seconds"):
+                setattr(self.usage, k, getattr(self.usage, k) + getattr(self.fallback.usage, k))
+            stats = dict(self.fallback.stats.last())
+            stats["fallbacks"] = list(self.fallbacks)
+            self.stats.set(**stats)
+            return result
+
+    def _generate(self, prompt: str, schema: type[T]) -> T:
         from core import cache, resources
         s = get_settings()
         key = cache.key(self.chain[0], schema.__name__, prompt)
@@ -335,30 +526,65 @@ def model_for(role: str, mode: str = "standard", risk: str = "normal") -> str:
     return routing.resolve(role, mode, risk)
 
 
-def _make_client(model: str, role: str) -> "LLMClient":
+def _make_client(model: str, role: str, provider: str | None = None) -> "LLMClient":
     from core import routing
     s = get_settings()
-    if s.llm_provider == "ollama":
-        large = routing.tier_of(model) == "large"
+    provider = provider or s.llm_provider
+    check_allowed(provider)
+    max_output = MAX_OUTPUT.get(role, 1500)
+    hosted_timeout = min(s.llm_timeout, 180)
+    if provider == "ollama":
+        large = routing.tier_of(model, "ollama") == "large"
         return OllamaClient(model=model, base_url=s.ollama_base_url, timeout=s.llm_timeout,
                             num_ctx=s.llm_num_ctx_large if large else s.llm_num_ctx, ctx_start=s.llm_ctx_start,
-                            max_output=MAX_OUTPUT.get(role, 1500),
-                            keep_alive=s.keep_alive_large if large else s.keep_alive,
+                            max_output=max_output, keep_alive=s.keep_alive_large if large else s.keep_alive,
                             unload_on_switch=s.unload_on_switch)
-    if s.llm_provider == "openai":
-        if not s.openai_api_key:
+    if provider == "openai":
+        if not s.openai_api_key and is_hosted("openai"):
             raise LLMError("LLM_PROVIDER=openai needs OPENAI_API_KEY")
         return OpenAICompatClient(model=model, base_url=s.openai_base_url, api_key=s.openai_api_key,
-                                  timeout=min(s.llm_timeout, 180), max_output=MAX_OUTPUT.get(role, 1500))
-    raise LLMError(f"Unknown LLM_PROVIDER '{s.llm_provider}' (use 'ollama' or 'openai')")
+                                  timeout=hosted_timeout, retries=s.llm_retries, max_output=max_output)
+    if provider == "anthropic":
+        if not s.anthropic_api_key:
+            raise LLMError("provider anthropic needs ANTHROPIC_API_KEY")
+        return AnthropicClient(model=model, api_key=s.anthropic_api_key, base_url=s.anthropic_base_url,
+                               timeout=hosted_timeout, retries=s.llm_retries, max_output=max_output)
+    if provider == "gemini":
+        if not s.gemini_api_key:
+            raise LLMError("provider gemini needs GEMINI_API_KEY (or GOOGLE_API_KEY)")
+        return GeminiClient(model=model, api_key=s.gemini_api_key, base_url=s.gemini_base_url,
+                            timeout=hosted_timeout, retries=s.llm_retries, max_output=max_output)
+    raise LLMError(f"Unknown LLM_PROVIDER '{provider}' (use ollama, openai, anthropic or gemini)")
+
+
+def _routed(role: str, mode: str, risk: str, provider: str) -> RoutedClient:
+    """One provider's client for a role, using the shared routing table (core/routing.py)."""
+    from core import routing
+    model = routing.resolve(role, mode, risk, provider)
+    chain = routing.fallback_chain(model, provider) if provider == "ollama" else [model]
+    return RoutedClient(role, chain, lambda m: _make_client(m, role, provider), provider=provider)
 
 
 def get_client(role: str, mode: str = "standard", risk: str = "normal") -> LLMClient:
-    """A client for one agent role, with hardware-aware model routing and fallback (see core/routing.py)."""
-    from core import routing
-    model = model_for(role, mode, risk)
-    chain = routing.fallback_chain(model) if get_settings().llm_provider == "ollama" else [model]
-    return RoutedClient(role, chain, lambda m: _make_client(m, role))
+    """A client for one agent role, with hardware-aware model routing and fallback (see core/routing.py).
+    With LLM_FALLBACK_PROVIDER set, a second provider takes over when the first one fails."""
+    s = get_settings()
+    primary = _routed(role, mode, risk, s.llm_provider)
+    fb = s.llm_fallback_provider
+    if fb and fb != s.llm_provider:
+        primary.fallback = _routed(role, mode, risk, fb)
+    return primary
+
+
+def providers_status() -> dict:
+    """For /api/health: which providers are configured. Booleans only, never a key."""
+    s = get_settings()
+    out = {}
+    for p, key in (("ollama", True), ("openai", bool(s.openai_api_key) or not is_hosted("openai")),
+                   ("anthropic", bool(s.anthropic_api_key)), ("gemini", bool(s.gemini_api_key))):
+        out[p] = {"configured": key, "hosted": is_hosted(p),
+                  "allowed": not is_hosted(p) or s.allow_hosted_code}
+    return out
 
 
 def embed(texts: list[str]) -> list[list[float]] | None:
@@ -367,16 +593,17 @@ def embed(texts: list[str]) -> list[list[float]] | None:
     if not texts:
         return []
     try:
-        if s.llm_provider == "ollama":
+        if s.llm_provider != "openai" or (is_hosted("openai") and not s.allow_hosted_code):
+            # local embeddings (also for anthropic/gemini, so code is not sent out just for retrieval)
             r = httpx.post(f"{s.ollama_base_url}/api/embed", json={"model": s.embed_model, "input": texts}, timeout=120)
             r.raise_for_status()
             return r.json()["embeddings"]
-        r = httpx.post(f"{s.openai_base_url}/embeddings", headers={"Authorization": f"Bearer {s.openai_api_key}"},
+        r = httpx.post(f"{s.openai_base_url}/embeddings", headers={"Authorization": f"Bearer {s.openai_api_key}"},  # opted in
                        json={"model": s.embed_model, "input": texts}, timeout=120)
         r.raise_for_status()
         return [d["embedding"] for d in r.json()["data"]]
     except Exception as e:  # embeddings are optional
-        log.info("embeddings unavailable (%s); using keyword retrieval", str(e)[:120])
+        log.info("embeddings unavailable (%s); using keyword retrieval", redact(str(e))[:120])
         return None
 
 

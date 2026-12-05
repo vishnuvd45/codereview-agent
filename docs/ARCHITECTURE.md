@@ -1,6 +1,6 @@
 # Architecture
 
-Status: Phases 1-4 complete (2026-12-05). This document describes the system as it is in the repository, not as planned.
+Status: Phases 1-5 complete (2026-12-05). This document describes the system as it is in the repository, not as planned.
 Planned work is in [DEVELOPMENT_ROADMAP.md](DEVELOPMENT_ROADMAP.md).
 
 ## 1. Stack inventory
@@ -9,7 +9,7 @@ Planned work is in [DEVELOPMENT_ROADMAP.md](DEVELOPMENT_ROADMAP.md).
 | --- | --- | --- |
 | Backend | Python 3.11+, FastAPI, Pydantic v2, server-sent events | `app/` |
 | Orchestration | LangGraph `StateGraph` (fan-out / fan-in, reducers) | `core/graph.py` |
-| Models | Ollama (default, local) or any OpenAI-compatible API; per-role models | `core/llm.py` |
+| Models | Ollama (default, local), OpenAI-compatible, Anthropic, Gemini; one routing table, fallback provider | `core/llm.py`, `core/routing.py` |
 | Static analysis | Ruff, Bandit, mypy (Python); eslint (JS); tsc (TS); go vet (Go); Semgrep (local rules); built-in rules. Missing tools reported as unavailable | `core/static.py`, `sandbox/semgrep/` |
 | Code quality | radon complexity / maintainability, function size, dead code | `core/quality.py` |
 | Fixes | fix agent + regression validation in an isolated copy | `core/fixes.py` |
@@ -142,6 +142,31 @@ Every run returns `stats`: mode, duration, written / collected / executed / pass
 failed phase, output bytes and truncation, the limits in force and (local POSIX runs only) CPU seconds and peak RSS.
 The review keeps the final run's stats plus repair count and outcome counts in `review.sandbox_stats`.
 Threat model and limits: [SECURITY.md](SECURITY.md).
+
+## 4b. Model providers (`core/llm.py`)
+
+```mermaid
+flowchart LR
+    A[agent role + mode + risk] --> RT[routing table<br/>role → tier]
+    RT -->|tier names of LLM_PROVIDER| P[RoutedClient: primary provider]
+    P -->|Ollama only: OOM / low memory| SM[smaller tier 7B → 3B → 1.5B]
+    P -->|LLMError after bounded retries| FB[RoutedClient: LLM_FALLBACK_PROVIDER]
+    P --> C[(answer cache)]
+```
+
+| Provider | Structured output | Key | Hosted (needs `ALLOW_HOSTED_CODE=true`) |
+| --- | --- | --- | --- |
+| ollama | Ollama `format` = JSON schema | — | no |
+| openai | `response_format: json_object` + schema in the system message | `Authorization: Bearer` | yes, unless the base URL is localhost |
+| anthropic | forced tool call (`tool_choice`), schema as `input_schema` | `x-api-key` header | yes |
+| gemini | `responseMimeType: application/json` + schema in the system instruction | `x-goog-api-key` header (never in the URL) | yes |
+
+Hosted calls: `LLM_RETRIES` (2) bounded retries on timeouts, connection errors, 5xx and invalid answers; HTTP 429
+waits for `Retry-After` (capped at `LLM_RETRY_MAX_WAIT`, else exponential backoff) and raises `RateLimitError` when
+exhausted; 401/403/404/400 fail at once. Keys are redacted from every error and log line; `/api/health` reports
+only booleans (`configured`, `hosted`, `allowed`). The opt-in is checked before a review starts and again whenever
+a client is created, so no request is sent without it. Embeddings stay local (Ollama) unless the provider is an
+opted-in OpenAI-compatible API.
 
 ## 5. API
 

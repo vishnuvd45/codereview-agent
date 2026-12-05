@@ -483,6 +483,10 @@ def run_review(filename: str, code: str, repo_dir: str | None = None, emit: Emit
     emit({"type": "log", "tag": "review", "msg": f"{filename} · {line_count(code)} lines · {language} · {opts.mode} mode"
           f" · risk {risk}", "level": "info"})
     if client is None:
+        from core.llm import check_allowed
+        check_allowed(get_settings().llm_provider)  # no code leaves the machine without ALLOW_HOSTED_CODE=true
+        if get_settings().llm_fallback_provider:
+            check_allowed(get_settings().llm_fallback_provider)
         emit({"type": "log", "tag": "routing", "level": "info",
               "msg": " · ".join(f"{r}={m}" for r, m in routes.items() if r in ("planner", "single", "bug", "security",
                                                                               "performance", "tests", "critic", "judge"))

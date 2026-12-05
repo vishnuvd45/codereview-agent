@@ -9,7 +9,7 @@ const SAMPLES = window.CRA_SAMPLES || {};
 const NODES = [
   { id: "retrieve", name: "Context (RAG)", meta: "related code from the repo" },
   { id: "static", name: "Static analysis", meta: "ruff · bandit · semgrep · rules (no AI, no guessing)" },
-  { id: "planner", name: "Planner", meta: "reads the file, briefs the team", role: "planner" },
+  { id: "planner", name: "Supervisor", meta: "picks the agents this file needs (planner model in deep mode)", role: "planner" },
   { id: "bug", name: "Bug hunter", meta: "logic errors, crashes, edge cases", role: "specialist", indent: true },
   { id: "security", name: "Security", meta: "secrets, injection, auth", role: "specialist", indent: true },
   { id: "performance", name: "Performance", meta: "wasted work at real sizes", role: "specialist", indent: true },
@@ -38,6 +38,20 @@ sampleSel.addEventListener("change", () => {
   code.value = s.code; fname.value = s.name; saveDraft(); sampleSel.value = "";
 });
 $("#clear").addEventListener("click", () => { code.value = ""; code.focus(); saveDraft(); });
+
+let estTimer = null;
+async function updateEstimate() {
+  const src = code.value;
+  if (!src.trim()) { $("#estimate").textContent = ""; return; }
+  try {
+    const e = await api("/api/estimate", { method: "POST", body: JSON.stringify({ filename: fname.value.trim() || "file.py", code: src, mode: $("#mode").value }) });
+    $("#estimate").textContent = `${e.complexity} file · ${e.lines} lines · agents: ${e.agents.join(", ")} · ~${e.model_calls} model calls · ${e.estimate}`;
+  } catch (err) { $("#estimate").textContent = ""; }
+}
+const queueEstimate = () => { clearTimeout(estTimer); estTimer = setTimeout(updateEstimate, 400); };
+[code, fname].forEach((el) => el.addEventListener("input", queueEstimate));
+$("#mode").addEventListener("change", () => { try { localStorage.setItem("cra-mode", $("#mode").value); } catch (e) {} updateEstimate(); });
+try { const m = localStorage.getItem("cra-mode"); if (m) $("#mode").value = m; } catch (e) {}
 
 function setStatus(text, cls) { $("#statusText").textContent = text; $("#status").className = "pill " + (cls || ""); }
 
@@ -76,7 +90,8 @@ async function loadHealth() {
     chips.push(`<span class="chip">Provider <b>${esc(h.provider)}</b></span>`);
     const models = [...new Set(Object.values(h.models))];
     chips.push(`<span class="chip">Models <b>${esc(models.join(", "))}</b></span>`);
-    chips.push(`<span class="chip${h.sandbox === "off" ? " bad" : ""}">Sandbox <b>${esc(h.sandbox)}</b></span>`);
+    chips.push(`<span class="chip${h.sandbox === "off" ? " bad" : ""}">Sandbox <b>${esc(h.sandbox)}${h.sandbox === "local" ? " (not isolated)" : ""}</b></span>`);
+    if (h.sandbox === "off" && h.sandbox_setting === "docker") chips.push(`<span class="chip bad">Tests off: <b>start Docker Desktop</b> (or SANDBOX_MODE=local for your own code)</span>`);
     const langs = Object.entries(h.test_languages || {});
     const on = langs.filter(([, m]) => m !== "off").map(([l]) => l), off = langs.filter(([, m]) => m === "off").map(([l]) => l);
     chips.push(`<span class="chip">Tests run for <b>${esc(on.join(", ") || "none")}</b></span>`);
@@ -154,7 +169,7 @@ async function startReview() {
   clearInterval(clock);
   clock = setInterval(() => { $("#clock").textContent = ((performance.now() - t0) / 1000).toFixed(1) + "s"; }, 100);
   try {
-    const { id } = await api("/api/reviews", { method: "POST", body: JSON.stringify({ filename: name, code: src, repo_path: repo.value.trim() || null }) });
+    const { id } = await api("/api/reviews", { method: "POST", body: JSON.stringify({ filename: name, code: src, repo_path: repo.value.trim() || null, mode: $("#mode").value }) });
     runId = id;
     es = new EventSource(`/api/reviews/${id}/events`);
     es.onmessage = (m) => { try { onEvent(JSON.parse(m.data)); } catch (e) { console.error(e); } };
@@ -170,10 +185,11 @@ function renderResults() {
   $("#results").classList.add("on");
   const risk = $("#risk"); risk.className = "risk " + r.risk; risk.textContent = "Merge risk: " + r.risk;
   $("#sumtxt").textContent = r.summary;
-  const high = r.findings.filter((f) => f.severity === "high").length;
+  const high = r.findings.filter((f) => f.severity === "high" || f.severity === "critical").length;
+  const c = r.counts || {};
   const passed = r.tests.filter((t) => t.ok).length;
   $("#stats").innerHTML = [
-    [r.findings.length, `comments (from ${r.raw_count} raw)`], [high, "high severity"],
+    [r.findings.length, `final (from ${c.total_raw ?? r.raw_count} raw: ${c.rejected_by_verifier || 0} rejected, ${c.removed_by_critic || 0} removed, ${c.merged_duplicates || 0} merged, ${c.restored || 0} restored)`], [high, "critical or high"],
     [r.tests.length ? `${passed}/${r.tests.length}` : "–", "tests passed"], [r.seconds.toFixed(1) + "s", "total time"]
   ].map(([v, l]) => `<div class="stat"><b>${esc(v)}</b><span>${esc(l)}</span></div>`).join("");
   $("#cvTitle").textContent = state.name;
@@ -196,7 +212,11 @@ function renderResults() {
       const fx = f.fix && !f._fixed && !f._stale
         ? `<div class="fx"><div class="fxh">Suggested fix</div>${old.map((o) => `<div class="o">- ${esc(o)}</div>`).join("")}${f.fix.split("\n").map((a) => `<div class="a">+ ${esc(a)}</div>`).join("")}</div><div><button class="btn" type="button" data-fix="${f._i}">Apply fix</button></div>` : "";
       const where = f.line === f.end_line ? `line ${f.line}` : `lines ${f.line}–${f.end_line}`;
-      html += `<div class="cm"><div class="cmh"><span class="sev ${esc(f.severity)}">${esc(f.severity)}</span><span class="cmt">${esc(f.title)}</span><span class="cmw">${esc(f.agent)} · ${where}</span>${f._fixed ? '<span class="tag">Fixed</span>' : ""}</div><div class="cmb"><p>${esc(f.message)}</p>${f.evidence ? `<div class="ev"><b>Evidence</b><span>${esc(f.evidence)}</span></div>` : ""}${fx}</div></div>`;
+      const badges = [`<span class="badge ${esc(f.status)}" title="verification status">${esc(f.status)} · ${esc(f.confidence)} confidence</span>`]
+        .concat(f.cwe ? [`<span class="badge" title="weakness id">${esc(f.cwe)}</span>`] : [])
+        .concat(f.owasp ? [`<span class="badge" title="OWASP Top 10">${esc(f.owasp.split(" ")[0])}</span>`] : [])
+        .concat(f.rule_id ? [`<span class="badge" title="rule">${esc(f.rule_id)}</span>`] : []).join("");
+      html += `<div class="cm"><div class="cmh"><span class="sev ${esc(f.severity)}">${esc(f.severity)}</span><span class="cmt">${esc(f.title)}</span><span class="cmw">${esc(f.agent)} · ${where}${f.id ? " · " + esc(f.id) : ""}</span>${f._fixed ? '<span class="tag">Fixed</span>' : ""}</div><div class="cmh" style="padding-top:6px">${badges}</div><div class="cmb"><p>${esc(f.message)}</p>${f.evidence ? `<div class="ev"><b>Evidence</b><span>${esc(f.evidence)}</span></div>` : ""}${fx}</div></div>`;
     });
   });
   $("#cv").innerHTML = html;
@@ -207,7 +227,7 @@ function renderResults() {
   $("#testsMeta").textContent = r.tests.length ? `${written ? written + " written · " : ""}${ran.length} ran · ${ranPassed} passed · ${r.sandbox_mode}` : r.sandbox_mode;
   $("#sandboxLog").textContent = r.sandbox_log || "No output.";
   $("#tests").innerHTML = r.tests.length
-    ? r.tests.map((t) => `<li class="tp"><b class="${t.ok ? "pass" : "fail"}">${t.ok ? "PASS" : "FAIL"}</b><span class="tn">${esc(t.name)}</span>${t.ok ? "" : `<span class="te">${esc(t.error)}</span>`}</li>`).join("")
+    ? r.tests.map((t) => `<li class="tp"><b class="${t.ok ? "pass" : "fail"}">${t.ok ? "PASS" : "FAIL"}</b><span class="tn">${esc(t.name)}${t.ok ? "" : `<span class="oc ${esc(t.outcome)}">${esc((t.outcome || "").replace("_", " "))}</span>`}</span>${t.ok ? "" : `<span class="te">${esc(t.error)}</span><span class="tr">${esc(t.reason || "")}</span>`}</li>`).join("")
     : `<li class="note">No tests ran for this file. See the Test writer line in the agent graph for the reason.</li>`;
   $("#testSrc").textContent = r.test_source || "No tests generated.";
   $("#rmMeta").textContent = r.removed.length ? `${r.removed.length} removed` : "";
@@ -268,4 +288,5 @@ $("#hist").addEventListener("click", async (e) => {
 
 loadHealth();
 loadHistory();
+updateEstimate();
 }

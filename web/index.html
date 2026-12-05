@@ -46,8 +46,15 @@
       <input id="repo" class="field mono wide" placeholder="/home/you/projects/shop-api" spellcheck="false" autocomplete="off">
     </div>
     <div class="act">
+      <label for="mode" class="sr">Review mode</label>
+      <select id="mode" class="field select">
+        <option value="fast">Fast · static + 1 AI call</option>
+        <option value="standard" selected>Standard · only needed agents</option>
+        <option value="deep">Deep · every agent</option>
+      </select>
       <button class="btn primary" id="run" type="button">Run review</button>
       <button class="btn" id="stop" type="button" hidden>Stop</button>
+      <span class="note" id="estimate"></span>
       <span class="note" id="hint">Ctrl + Enter to run. Any language is reviewed; tests run for Python, JavaScript, TypeScript, Java, Go, Ruby, PHP, C and C++.</span>
     </div>
   </section>

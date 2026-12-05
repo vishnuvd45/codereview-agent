@@ -8,6 +8,22 @@ Runs free on local open-source models with [Ollama](https://ollama.com). It can 
 
 ---
 
+## Documentation
+
+[Architecture](docs/ARCHITECTURE.md) · [Security](docs/SECURITY.md) · [Benchmark baseline](docs/BENCHMARK_BASELINE.md) ·
+[Implementation plan](docs/IMPLEMENTATION_PLAN.md) · [Roadmap](docs/DEVELOPMENT_ROADMAP.md) · [Phase log](docs/PHASE_LOG.md)
+
+## Review modes
+
+| Mode | What runs | Typical model calls |
+| --- | --- | --- |
+| **Fast** | static analysis + one combined AI reviewer + verifier | 1 |
+| **Standard** (default) | static analysis + only the specialists the file needs + tests + judge + critic | 3–6 |
+| **Deep** | everything, including a planner model | 6–8 |
+
+The supervisor picks agents from the code itself (no model call): a file with no SQL, shell, files, network,
+crypto or auth code skips the security agent. The UI shows the agents and an estimate before you start.
+
 ## Why this is different from "send the diff to an LLM"
 
 | Problem with single-prompt reviewers | What this project does |
@@ -69,7 +85,10 @@ cp .env.example .env          # Windows: copy .env.example .env
 
 Ruff and Bandit are installed by `pip install -r requirements.txt`. Semgrep is optional (Linux, macOS or WSL: `pip install semgrep`) and adds rules for JavaScript, TypeScript, Java, Go and PHP.
 
-### 3. (Recommended) Docker for the test sandbox
+### 3. Docker for the test sandbox (required to run tests on untrusted code)
+By default, generated tests run **only inside Docker**. If Docker is not running, tests are skipped and the review
+continues. To run tests on your own code without Docker, set `SANDBOX_MODE=local` in `.env` (not isolated).
+
 Install Docker Desktop and start it, then pull the sandbox images once (about 3 GB in total; pull only the languages you need):
 ```bash
 docker pull python:3.11-slim

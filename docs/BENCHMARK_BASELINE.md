@@ -30,7 +30,7 @@ Problems recorded from run 3, each now a regression test in `tests/test_regressi
 | 12 | Inference time | reduced: supervisor skips agents, modes; **needs a new laptop measurement** |
 | 13 | Token consumption | reduced: fewer calls, compact critic prompt; **needs a new laptop measurement** |
 | 14 | Sandbox isolation | fixed: Docker-only default, hardened container (test_14 ×2) |
-| 15 | Repository-level reasoning | open, Phase 3 |
+| 15 | Repository-level reasoning | fixed in Phase 3: symbol index, call graph, cross-file context (test_15); model benefit not yet measured |
 | 16 | Automatic fix verification | fixed in Phase 2: fix agent + regression validation (test_16) |
 
 ## B. Deterministic measurements (reproducible without a model)

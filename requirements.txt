@@ -12,3 +12,6 @@ bandit>=1.7
 # optional, for extra rules in JS/TS/Java/Go/PHP (Linux, macOS or WSL): semgrep
 pytest>=8.0
 radon>=6.0
+mypy>=1.10
+# optional: tree-sitter symbol index for JavaScript/TypeScript/Go/Java (regex is used without it)
+# tree-sitter-language-pack

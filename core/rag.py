@@ -15,7 +15,7 @@ from pathlib import Path
 
 import numpy as np
 
-from core.code_utils import is_reviewable
+from core.repo_index import PRIVATE_KEY, should_index
 from core.llm import embed
 from core.models import ContextChunk
 
@@ -68,14 +68,16 @@ def chunk_repo(root: str) -> list[ContextChunk]:
     for p in sorted(base.rglob("*")):
         if count >= MAX_FILES:
             break
-        if not p.is_file() or any(part in SKIP_DIRS for part in p.parts):
+        if not p.is_file():
             continue
         rel = p.relative_to(base).as_posix()
-        if not is_reviewable(rel) or p.stat().st_size > MAX_FILE_BYTES:
+        if not should_index(rel, p):  # dependency/build folders, large files, secret-file deny-list
             continue
         try:
             text = p.read_text(encoding="utf-8")
         except (UnicodeDecodeError, OSError):
+            continue
+        if PRIVATE_KEY.search(text):
             continue
         count += 1
         chunks.extend(chunk_python(rel, text) if rel.endswith(".py") else chunk_lines(rel, text))

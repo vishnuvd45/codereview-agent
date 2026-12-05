@@ -21,6 +21,9 @@ comments, forged webhooks, resource exhaustion, and wrong claims reaching a pull
 | Prompt injection via reviewed code | models only produce schema-validated JSON; every claim is checked against the code; models cannot run tools or change files | `core/llm.py`, `core/verify.py` |
 | XSS in the web UI | all model and code text is escaped before rendering | `web/app.js` (`esc`) |
 | Secrets committed | `.env` and `*.pem` are git-ignored | `.gitignore` |
+| Secrets read into prompts | secret-file deny-list and private-key content check before indexing | `core/repo_index.py` |
+| Prompt injection via repository context | retrieved code is labeled as untrusted data in every prompt | `core/prompts.py` |
+| Fix approval changing user code | approval only records a decision; patches are applied to in-memory copies and temp folders | `core/fixes.py`, `app/main.py` |
 
 ## Limitations (honest)
 
@@ -29,8 +32,12 @@ comments, forged webhooks, resource exhaustion, and wrong claims reaching a pull
 - Local mode (`SANDBOX_MODE=local`) is **not isolated**. It exists for reviewing your own code without Docker.
 - The web UI and API have no authentication yet: run them on localhost only (Phase 6 adds auth and rate limits).
 - Code sent to a hosted provider (`LLM_PROVIDER=openai`) leaves the machine. The default (Ollama) keeps code local.
-- RAG indexes the repo folder you point it at; it skips `.git`, dependency folders and files larger than 200 KB, but
-  does not yet exclude every secret file pattern (Phase 3 adds an explicit deny-list).
+- RAG and the repository index read the repo folder you point it at. They skip `.git`, dependency/build folders,
+  files larger than 200 KB, and a secret-file deny-list: `.env*`, `*.pem/.key/.crt/.p12/.pfx/.jks/.keystore/.kdbx/
+  .tfstate/.tfvars/.gpg/.asc`, `id_rsa`-style keys, `.npmrc`, `.pypirc`, `.netrc`, `.htpasswd`, `.git-credentials`,
+  `credentials*`, `*secret*`/`*secrets*` files, service-account JSON, and any file containing a
+  `-----BEGIN ... PRIVATE KEY-----` block. A secret stored in an ordinary source file (for example a hardcoded token in
+  `settings.py`) is still read: the static rules report it, but it may appear in prompt context.
 
 ## Reporting
 

@@ -3,12 +3,18 @@
 Sources (each optional, used when installed):
 - ruff      Python: unused imports and variables, undefined names, bug-prone patterns, missing type hints
 - bandit    Python: security issues (weak hashing, SQL built from strings, eval, shell, pickle...)
+- mypy      Python: type errors in annotated code (unannotated functions are not checked, to avoid noise)
 - semgrep   many languages, with the local rule file sandbox/semgrep/rules.yml (no network needed)
+- go vet    Go: printf mistakes, unreachable code, copied locks, bad struct tags ... (needs only the standard library)
+- tsc       TypeScript: type errors (missing third-party modules and Node globals are ignored)
+- eslint    JavaScript: correctness rules only (unreachable code, NaN comparison, duplicate keys ...), no style
 - rules     built-in checks for issues linters miss: connections never closed, division by an empty
             length, multi-step writes that are not atomic, amounts and balances never checked,
             inserts that allow duplicates, strings built with += in loops, secrets, SQL building
 
-Every result is a Finding with agent "Static: <tool>" and the tool's own message as evidence.
+Every result is a Finding with agent "Static: <tool>" and the tool's own message as evidence (one common schema).
+Tools that apply to the language but are not installed are reported as "unavailable" in the tool status,
+never silently skipped or claimed as run.
 The critic is not allowed to drop these, because they are facts about the code, not opinions.
 """
 import ast
@@ -29,9 +35,26 @@ EXT = {"python": "py", "javascript": "js", "typescript": "ts", "java": "java", "
        "php": "php", "c": "c", "cpp": "cpp", "csharp": "cs", "rust": "rs", "kotlin": "kt"}
 
 
+TOOL_BINARIES = {"ruff": "ruff", "bandit": "bandit", "semgrep": "semgrep", "mypy": "mypy", "go vet": "go",
+                 "tsc": "tsc", "eslint": "eslint"}
+# which tools apply to which language (radon lives in core/quality.py)
+APPLICABLE = {"python": ["bandit", "ruff", "mypy"], "javascript": ["eslint", "semgrep"],
+              "typescript": ["tsc", "semgrep"], "go": ["go vet", "semgrep"]}
+INSTALL_HINT = {"ruff": "pip install ruff", "bandit": "pip install bandit", "mypy": "pip install mypy",
+                "semgrep": "pip install semgrep (Linux/macOS/WSL)", "go vet": "install Go",
+                "tsc": "npm install -g typescript", "eslint": "npm install -g eslint"}
+
+
 @lru_cache
 def tools_available() -> dict[str, bool]:
-    return {t: bool(shutil.which(t)) for t in ("ruff", "bandit", "semgrep")}
+    return {t: bool(shutil.which(b)) for t, b in TOOL_BINARIES.items()}
+
+
+def applicable(language: str) -> list[str]:
+    tools = APPLICABLE.get(language)
+    if tools is None:
+        return ["semgrep"] if language in EXT else []
+    return tools
 
 
 def _f(tool, line, end, sev, title, message, evidence, fix="", rule_id="", cwe="") -> Finding:
@@ -138,6 +161,129 @@ def run_semgrep(path: Path) -> list[Finding]:
                r["extra"].get("metadata", {}).get("title", r["check_id"].split(".")[-1].replace("-", " ")),
                r["extra"]["message"], f"semgrep rule {r['check_id'].split('.')[-1]}",
                rule_id=f"semgrep:{r['check_id'].split('.')[-1]}") for r in items]
+
+
+MYPY_LINE = re.compile(r"^target\.py:(\d+):(?:\d+:)?\s*error:\s*(.+?)(?:\s+\[([\w-]+)\])?$")
+MYPY_SEVERITY = {"name-defined": "high", "attr-defined": "medium", "call-arg": "medium", "arg-type": "medium",
+                 "return-value": "medium", "index": "medium", "operator": "medium", "union-attr": "medium",
+                 "call-overload": "medium", "assignment": "low", "return": "medium", "misc": "low"}
+MYPY_IGNORE = {"import-untyped", "import-not-found", "import", "no-redef", "var-annotated", "annotation-unchecked"}
+
+
+def _cache_dir(name: str) -> str:
+    from app.config import get_settings
+    d = (Path(get_settings().cache_dir) / name).resolve()
+    d.mkdir(parents=True, exist_ok=True)
+    return str(d)
+
+
+def run_mypy(path: Path) -> list[Finding]:
+    out = _run(["mypy", "--ignore-missing-imports", "--follow-imports=skip", "--show-column-numbers",
+                "--no-error-summary", "--no-color-output", "--hide-error-context", "--no-pretty",
+                "--cache-dir", _cache_dir("mypy"), path.name], str(path.parent), timeout=120)
+    findings = []
+    for line in out.splitlines():
+        m = MYPY_LINE.match(line.strip())
+        if not m:
+            continue
+        row, msg, code = int(m.group(1)), m.group(2).strip(), m.group(3) or "misc"
+        if code in MYPY_IGNORE:
+            continue
+        findings.append(_f("mypy", row, row, MYPY_SEVERITY.get(code, "low"), f"Type error: {msg[:70]}", msg,
+                           f"mypy [{code}]: {msg}", rule_id=f"mypy:{code}"))
+    return findings
+
+
+GOVET_LINE = re.compile(r"^\.?/?target\.go:(\d+):(?:\d+:)?\s*(.+)$")
+GO_NEEDS_DEPS = re.compile(r"cannot find package|no required module|is not in std|cannot find module|missing go.sum")
+
+
+def run_go_vet(path: Path) -> tuple[list[Finding], str]:
+    work = path.parent
+    (work / "go.mod").write_text("module cra\n\ngo 1.22\n", encoding="utf-8")
+    import os
+    env = {**{k: v for k, v in os.environ.items() if not k.startswith(("GITHUB_", "AWS_", "OPENAI_", "ANTHROPIC_",
+                                                                         "GEMINI_", "AZURE_"))},
+           "GOFLAGS": "-mod=mod", "GOPROXY": "off", "GOTOOLCHAIN": "local", "CGO_ENABLED": "0",
+           "GOCACHE": _cache_dir("gocache"), "GOPATH": str(work / "gopath")}
+    try:
+        p = subprocess.run(["go", "vet", "./..."], cwd=str(work), capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=120, env=env)
+    except (subprocess.TimeoutExpired, OSError) as e:
+        return [], f"failed: {str(e)[:80]}"
+    text = (p.stdout or "") + (p.stderr or "")
+    if GO_NEEDS_DEPS.search(text):
+        return [], "skipped (the file imports packages outside the standard library)"
+    findings = []
+    for line in text.splitlines():
+        m = GOVET_LINE.match(line.strip().removeprefix("vet: "))
+        if m:
+            row, msg = int(m.group(1)), m.group(2).strip()
+            findings.append(_f("go vet", row, row, "medium", f"go vet: {msg[:70]}", msg, f"go vet: {msg}",
+                               rule_id="govet"))
+    if not findings and p.returncode != 0:
+        return [], f"failed: {' '.join(text.split())[:120]}"
+    return findings, "ran"
+
+
+TSC_LINE = re.compile(r"^target\.ts\((\d+),\d+\):\s*error\s+TS(\d+):\s*(.+)$")
+TSC_IGNORE = {"2307", "2580", "2591", "2792", "7016", "2875"}  # missing modules / Node types: environment, not code
+NODE_NAMES = re.compile(r"Cannot find name '(require|process|module|exports|__dirname|__filename|Buffer|global)'")
+
+
+def run_tsc(path: Path) -> tuple[list[Finding], str]:
+    out = _run(["tsc", "--noEmit", "--pretty", "false", "--skipLibCheck", "--target", "es2022",
+                "--lib", "es2022,dom", path.name], str(path.parent), timeout=120)
+    findings = []
+    global_errors = [l for l in out.splitlines() if re.match(r"^error TS\d+", l.strip())]
+    if global_errors:  # a compiler/config problem, not a finding: never claim the tool ran cleanly
+        return [], f"failed: {global_errors[0][:120]}"
+    for line in out.splitlines():
+        m = TSC_LINE.match(line.strip())
+        if not m or m.group(2) in TSC_IGNORE or NODE_NAMES.search(m.group(3)):
+            continue
+        row, code, msg = int(m.group(1)), m.group(2), m.group(3).strip()
+        findings.append(_f("tsc", row, row, "medium", f"Type error: {msg[:70]}", msg, f"tsc TS{code}: {msg}",
+                           rule_id=f"tsc:TS{code}"))
+    return findings, "ran"
+
+
+ESLINT_RULES = {"no-unreachable": "medium", "use-isnan": "medium", "no-dupe-keys": "medium", "no-dupe-args": "medium",
+                "no-self-compare": "medium", "no-unsafe-finally": "medium", "valid-typeof": "medium",
+                "no-unsafe-negation": "medium", "no-dupe-else-if": "medium", "no-cond-assign": "medium",
+                "no-constant-binary-expression": "medium", "no-fallthrough": "low", "no-self-assign": "low",
+                "no-unused-vars": "low", "no-loss-of-precision": "medium", "for-direction": "medium",
+                "getter-return": "medium", "no-compare-neg-zero": "medium", "no-sparse-arrays": "low"}
+
+
+def run_eslint(path: Path, code: str) -> tuple[list[Finding], str]:
+    module = bool(re.search(r"(?m)^\s*(import|export)\b", code))
+    rules = {r: "error" for r in ESLINT_RULES}
+    rules["no-unused-vars"] = ["error", {"vars": "local", "args": "none"}]
+    out = _run(["eslint", "--no-config-lookup", "--format", "json", "--no-warn-ignored",
+                "--parser-options", f"sourceType:{'module' if module else 'script'}",
+                "--parser-options", "ecmaVersion:latest", "--rule", json.dumps(rules), path.name],
+               str(path.parent), timeout=120)
+    try:
+        items = json.loads(out)
+    except json.JSONDecodeError:
+        return [], "failed: eslint gave no JSON output"
+    findings, lines = [], code.split("\n")
+    if any(m.get("fatal") for f in items for m in f.get("messages", [])):
+        return [], "skipped (eslint could not parse the file)"
+    for file in items:
+        for m in file.get("messages", []):
+            rule = m.get("ruleId")
+            if not rule or rule not in ESLINT_RULES:
+                continue  # parse errors (ruleId null) are not reported as findings
+            row = m.get("line", 1)
+            src_line = lines[row - 1] if 0 < row <= len(lines) else ""
+            if rule == "no-unused-vars" and src_line[:1].strip():
+                continue  # a top-level declaration in a pasted file is usually exported or used elsewhere
+            findings.append(_f("eslint", row, m.get("endLine", row) or row, ESLINT_RULES[rule],
+                               f"{m['message'].rstrip('.')[:70]}", m["message"], f"eslint {rule}: {m['message']}",
+                               rule_id=f"eslint:{rule}"))
+    return findings, "ran"
 
 
 # ---------------- built-in rules ----------------
@@ -389,30 +535,55 @@ def _dedupe(findings: list[Finding]) -> list[Finding]:
 
 def analyze(filename: str, language: str, code: str) -> tuple[list[Finding], list[str]]:
     """Returns (findings, tools used)."""
+    found, used, _ = analyze_with_status(filename, language, code)
+    return found, used
+
+
+def analyze_with_status(filename: str, language: str, code: str) -> tuple[list[Finding], list[str], dict[str, str]]:
+    """Returns (findings, tools used, status per applicable tool: ran | unavailable (...) | skipped (...) | failed)."""
     lines = code.split("\n")
     found: list[Finding] = []
     used: list[str] = []
+    status: dict[str, str] = {}
     avail = tools_available()
     with tempfile.TemporaryDirectory(prefix="cra-static-") as tmp:
         path = Path(tmp) / f"target.{EXT.get(language, 'txt')}"
         path.write_text(code, encoding="utf-8")
-        if language == "python":
-            if avail["bandit"]:
-                found += run_bandit(path)
-                used.append("bandit")
-            if avail["ruff"]:
-                found += run_ruff(path)
-                used.append("ruff")
-        if avail["semgrep"] and language in EXT and language != "python":  # bandit covers these for Python
-            found += run_semgrep(path)
-            used.append("semgrep")
+        for tool in applicable(language):
+            if not avail.get(tool):
+                status[tool] = f"unavailable ({INSTALL_HINT[tool]})"
+                continue
+            try:
+                if tool == "bandit":
+                    found += run_bandit(path)
+                elif tool == "ruff":
+                    found += run_ruff(path)
+                elif tool == "mypy":
+                    found += run_mypy(path)
+                elif tool == "semgrep":
+                    found += run_semgrep(path)
+                elif tool in ("tsc", "eslint", "go vet"):
+                    extra, st = (run_tsc(path) if tool == "tsc" else run_eslint(path, code) if tool == "eslint"
+                                 else run_go_vet(path))
+                    found += extra
+                    if st != "ran":
+                        status[tool] = st
+                        continue
+            except Exception as e:  # noqa: BLE001 - one broken tool must not stop the review
+                log.warning("%s failed: %s", tool, e)
+                status[tool] = f"failed: {str(e)[:80]}"
+                continue
+            status[tool] = "ran"
+            used.append(tool)
     if language == "python":
         found += _rules_python(code, lines)
     if language in ("c", "cpp"):
         found += _rules_c_like(lines)
     found += _rules_any_language(lines, language)
     used.append("rules")
-    rank = {"Static: bandit": 0, "Static: semgrep": 1, "Static: ruff": 2, "Static: rules": 3}
+    status["rules"] = "ran"
+    rank = {"Static: bandit": 0, "Static: semgrep": 1, "Static: ruff": 2, "Static: mypy": 3, "Static: tsc": 3,
+            "Static: go vet": 3, "Static: eslint": 3, "Static: rules": 4}
     findings = _dedupe(sorted(found, key=lambda f: (rank.get(f.agent, 9), f.line)))
     from core.policy import SEV_ORDER
     findings.sort(key=lambda f: (SEV_ORDER[f.severity], f.line))
@@ -421,4 +592,4 @@ def analyze(filename: str, language: str, code: str) -> tuple[list[Finding], lis
             f.rule_id = "ruff:ANN"
         if f.agent == "Static: rules" and not f.rule_id:
             f.rule_id = "rules:" + re.sub(r"[^a-z0-9]+", "-", re.sub(r"'[^']*'", "", f.title.lower())).strip("-")
-    return findings, used
+    return findings, used, status

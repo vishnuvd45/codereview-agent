@@ -20,8 +20,8 @@ from typing import Annotated, Callable, TypedDict
 from langgraph.graph import END, START, StateGraph
 
 from app.config import get_settings
-from core import (cache, fixes, policy, prompts, quality, rag, resources, routing, sandbox, static, supervisor,
-                  testcheck, verify)
+from core import (cache, fixes, policy, prompts, quality, rag, repo_index, resources, routing, sandbox, static,
+                  supervisor, testcheck, verify)
 from core.agents import clean_findings
 from core.code_utils import language_of, line_count
 from core.llm import LLMClient, get_client, model_for
@@ -63,6 +63,7 @@ class State(TypedDict, total=False):
     code: str
     repo_dir: str | None
     context: list[ContextChunk]
+    repo: dict
     plan: Plan | None
     findings: Annotated[list[Finding], operator.add]
     static_findings: list[Finding]
@@ -133,19 +134,31 @@ def retrieve_node(state: State, config) -> dict:
         repo = state.get("repo_dir")
         if not (repo and rt.options.use_rag and get_settings().rag_enabled):
             return {"context": [], "_status": "skip", "_note": "no repository given"}
+        s = get_settings()
+        rel = repo_index.relative_name(state["filename"], repo)
+        index = repo_index.build(repo, extra={rel: state["code"]})
         chunks = rag.chunk_repo(repo)
-        found = rag.retrieve(state["code"], state["filename"], chunks, k=get_settings().rag_top_k)
-        _log(config, "rag", f"indexed {len(chunks)} chunks · using {len(found)}: "
-             + ", ".join(f"{c.path}:{c.start}" for c in found))
-        return {"context": found, "_count": f"{len(found)} chunks"}
+        similar = rag.retrieve(state["code"], rel, chunks, k=s.rag_top_k)
+        found = repo_index.related(index, rel, s.repo_context_chars, similar)
+        st = index.stats
+        _log(config, "repo", f"{st['files']} files · {st['symbols']} symbols · {st['edges']} call edges · "
+             f"parsed {st['parsed']}, cached {st['cached']} · {st['denied']} secret files skipped · "
+             f"parsers {st['parsers']}")
+        _log(config, "rag", f"using {len(found)} chunks ({sum(len(c.text) for c in found)}/{s.repo_context_chars} chars): "
+             + ", ".join(f"{c.path}:{c.start} ({c.reason})" for c in found))
+        stats = {**st, "callees": len(index.callees_of(rel)), "callers": len(index.callers_of(rel))}
+        return {"context": found, "repo": stats, "_count": f"{len(found)} chunks"}
     return _run(config, "retrieve", work)
 
 
 def static_node(state: State, config) -> dict:
     def work():
-        found, used = static.analyze(state["filename"], state["language"], state["code"])
+        found, used, status = static.analyze_with_status(state["filename"], state["language"], state["code"])
         _log(config, "static", f"{', '.join(used)}: " + (" · ".join(f"L{f.line} {f.title}" for f in found) or "no issues"))
-        return {"static_findings": found, "static_tools": used,
+        missing = {t: v for t, v in status.items() if v != "ran"}
+        if missing:
+            _log(config, "static", "not run: " + " · ".join(f"{t} {v}" for t, v in missing.items()), "warn")
+        return {"static_findings": found, "static_tools": used, "tool_status": status,
                 "_count": f"{len(found)} finding{'s' if len(found) != 1 else ''}", "_note": " + ".join(used)}
     out = _run(config, "static", work)
     out.setdefault("static_findings", [])
@@ -367,7 +380,7 @@ def critic_node(state: State, config) -> dict:
         filename=filename, language=state["language"], risk=risk, summary=summary,
         findings=kept, removed=removed + rejected, raw_count=len(raw) + len(facts), tests=tests,
         test_source=state.get("test_source", ""), sandbox_mode=state.get("sandbox_mode", "off"),
-        sandbox_log=state.get("sandbox_log", ""), context=state.get("context", []),
+        sandbox_log=state.get("sandbox_log", ""), context=state.get("context", []), repo=state.get("repo", {}),
         static_tools=state.get("static_tools", []), agents_run=state.get("selected", []), counts=counts,
         tool_status=state.get("tool_status", {}),
     )

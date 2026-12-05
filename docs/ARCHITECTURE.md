@@ -1,6 +1,6 @@
 # Architecture
 
-Status: Phases 1-2 complete (2026-12-05). This document describes the system as it is in the repository, not as planned.
+Status: Phases 1-3 complete (2026-12-05). This document describes the system as it is in the repository, not as planned.
 Planned work is in [DEVELOPMENT_ROADMAP.md](DEVELOPMENT_ROADMAP.md).
 
 ## 1. Stack inventory
@@ -10,7 +10,10 @@ Planned work is in [DEVELOPMENT_ROADMAP.md](DEVELOPMENT_ROADMAP.md).
 | Backend | Python 3.11+, FastAPI, Pydantic v2, server-sent events | `app/` |
 | Orchestration | LangGraph `StateGraph` (fan-out / fan-in, reducers) | `core/graph.py` |
 | Models | Ollama (default, local) or any OpenAI-compatible API; per-role models | `core/llm.py` |
-| Static analysis | Ruff, Bandit, Semgrep (local rules), built-in AST/regex rules | `core/static.py`, `sandbox/semgrep/` |
+| Static analysis | Ruff, Bandit, mypy (Python); eslint (JS); tsc (TS); go vet (Go); Semgrep (local rules); built-in rules. Missing tools reported as unavailable | `core/static.py`, `sandbox/semgrep/` |
+| Code quality | radon complexity / maintainability, function size, dead code | `core/quality.py` |
+| Fixes | fix agent + regression validation in an isolated copy | `core/fixes.py` |
+| Repository intelligence | symbol index (Python ast; tree-sitter or regex for JS/TS/Go/Java), imports, call graph, file-hash cache, secret deny-list, cross-file retrieval | `core/repo_index.py` |
 | Verification | deterministic evidence checks, severity policy, test linking | `core/verify.py`, `core/policy.py` |
 | Test execution | per-language harnesses; Docker (default) or explicit local opt-in | `core/sandbox.py`, `sandbox/<lang>/` |
 | Test validation | syntax / name checks, repair loop, outcome classification, judge | `core/testcheck.py` |
@@ -78,6 +81,35 @@ Results are facts for the critic (it cannot drop them); per-check status is in `
 
 The supervisor decides from code signals (SQL, shell, files, network, secrets, loops, I/O) without a model call.
 
+### Static tools per language (`core/static.py`)
+
+| Language | Tools (when installed) |
+| --- | --- |
+| Python | bandit, ruff, mypy (annotated code only; missing third-party stubs ignored); radon in the quality agent |
+| JavaScript | eslint (correctness rules only, no config lookup), semgrep |
+| TypeScript | tsc `--noEmit` (missing modules / Node globals ignored), semgrep |
+| Go | go vet (standard-library files; files with outside imports are reported as skipped), semgrep |
+| others | semgrep, built-in rules |
+
+Every applicable tool gets a status in `review.tool_status`: `ran`, `unavailable (<how to install>)`,
+`skipped (<why>)` or `failed: <error>`. A tool that did not run is never listed as used. All findings share one
+schema (`Finding`), with `rule_id` = `<tool>:<code>` and status `confirmed`.
+
+### Repository intelligence (`core/repo_index.py`)
+
+```mermaid
+flowchart LR
+    F[repo files] -->|skip deps, >200 KB, deny-list .env / keys / secrets / private-key blocks| P[parse]
+    P -->|Python: ast · JS/TS/Go/Java: tree-sitter or regex| I[symbols · imports · calls]
+    I -->|file-hash cache data/cache/index| C[(cache)]
+    I --> G[call graph: imports first, then unique names]
+    G --> X[cross-file context: callees, callers, then hybrid RAG · REPO_CONTEXT_CHARS budget]
+```
+
+The reviewed file is indexed from the submitted text (it replaces the repo copy). Context order: definitions the
+file calls in other files, then functions in other files that call it, then hybrid RAG (embeddings + keywords).
+Each chunk carries a `reason`. Prompts label the context as untrusted data. Stats are in `review.repo`.
+
 ## 3. Evidence model
 
 Every finding has: `id`, file line range, `quote` (the exact code), `category`, `severity` (critical…info),
@@ -123,5 +155,6 @@ FastAPI also serves OpenAPI docs at `/docs`.
 ## 6. Known architectural limits (Phase 1)
 
 - Single-process server with in-memory run registry; SQLite history. No job queue yet (Phase 6).
-- RAG is in-memory per review; no persistent index or call graph (Phase 3).
+- Embeddings are cached in memory per process; the symbol index is cached on disk per file hash. No pgvector yet.
+- The call graph resolves calls through imports and unique names; calls on objects of unknown type are not resolved.
 - Frontend is a single page without a build step; dashboard sections are planned (Phase 8).

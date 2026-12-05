@@ -29,6 +29,12 @@ Last updated: 2026-12-05.
 | Regression validation (patched copy, tests + static before/after) | yes — real ruff/bandit/radon and real local test runs | pending (Docker sandbox path) |
 | Fix approve / reject API, Fixes card in the UI | API yes (`tests/test_api.py`); UI written, not browser-tested | pending |
 | Code quality agent (radon cc/mi, function size, dead code) | yes — real radon on real code | pending |
+| mypy / eslint / tsc / go vet with explicit tool status | yes — real tools in the cloud (mypy 1.x, eslint 10, tsc 7, go 1.2x) | pending (Windows: tools may be missing and are then reported unavailable) |
+| Static-only benchmark after Phase 3 tools: 82% recall, 84% precision, 0 hallucinations | **measured** in the cloud 2026-12-05 (unchanged) | pending |
+| Repository index: symbols, imports, call graph, file-hash cache | yes — real files (`test_15`, `tests/test_phase3.py`) | pending — not run on a large real repo |
+| tree-sitter parsing (optional) | yes when `tree-sitter-language-pack` is installed; regex path also tested | pending |
+| Secret-file deny-list | yes (unit + end-to-end: secrets never reach prompts) | pending |
+| Cross-file context in agent prompts (budgeted) | yes (prompt captured with a stub model) | pending — effect on model accuracy not measured |
 
 ## How to validate on the laptop
 

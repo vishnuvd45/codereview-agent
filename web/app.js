@@ -215,6 +215,8 @@ function renderResults() {
     ...(r.resources && r.resources.ram_peak_gb != null ? [[`${r.resources.ram_peak_gb} GB`, "peak RAM"]] : []),
     ...(r.model_switches ? [[r.model_switches, "model switches"]] : [])
   ].map(([v, l]) => `<div class="stat"><b>${esc(v)}</b><span>${esc(l)}</span></div>`).join("");
+  const ts = r.tool_status || {};
+  $("#toolsLine").textContent = Object.keys(ts).length ? "Tools: " + Object.entries(ts).map(([k, v]) => `${k} ${v === "ran" ? "✓" : "– " + v}`).join(" · ") : "";
   $("#cvTitle").textContent = state.name;
   const fixedN = r.findings.filter((f) => f._fixed).length, fixable = r.findings.filter((f) => f.fix).length;
   $("#fixNote").textContent = fixable ? `${fixedN} of ${fixable} fixes applied` : "";
@@ -257,9 +259,11 @@ function renderResults() {
   $("#removed").innerHTML = r.removed.length
     ? r.removed.map((x) => `<li${x.reason.startsWith("Verifier:") ? ' class="vr"' : ""}><s>${esc(x.title)}</s><div>${esc(x.agent)}${x.agent ? " · " : ""}${esc(x.reason)}</div></li>`).join("")
     : `<li class="note">Nothing removed.</li>`;
+  const repo = r.repo || {};
   $("#ctxMeta").textContent = r.context.length ? `${r.context.length} chunks` : "";
+  $("#ctxMeta").title = repo.files ? `${repo.files} files · ${repo.symbols} symbols · ${repo.edges} call edges · parsed ${repo.parsed}, cached ${repo.cached} · ${repo.denied} secret files skipped` : "";
   $("#context").innerHTML = r.context.length
-    ? r.context.map((c) => `<li class="ctx"><b>${esc(c.path)}:${c.start}-${c.end}</b><div>${esc(c.name)} · score ${esc(c.score)}</div></li>`).join("")
+    ? r.context.map((c) => `<li class="ctx"><b>${esc(c.path)}:${c.start}-${c.end}</b><div>${esc(c.name)}${c.reason ? " · " + esc(c.reason) : ` · score ${esc(c.score)}`}</div></li>`).join("")
     : `<li class="note">No repository context. Add a repo folder above, or review a GitHub PR, to give the agents related code.</li>`;
   renderFixes();
   if (r.errors && r.errors.length) r.errors.forEach((e) => log("warning", e, "warn"));

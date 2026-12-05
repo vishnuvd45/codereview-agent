@@ -52,6 +52,7 @@ class Settings:
     # RAG
     rag_enabled: bool
     rag_top_k: int
+    repo_context_chars: int    # budget for cross-file context in agent prompts (~4 chars per token)
     # GitHub App (optional: only needed for the PR bot)
     github_app_id: str
     github_private_key: str
@@ -114,6 +115,7 @@ def get_settings() -> Settings:
         fix_max_iterations=max(1, min(3, int(_env("FIX_MAX_ITERATIONS", "3")))),
         rag_enabled=_env("RAG_ENABLED", "true").lower() in ("1", "true", "yes"),
         rag_top_k=int(_env("RAG_TOP_K", "4")),
+        repo_context_chars=int(_env("REPO_CONTEXT_CHARS", "6000")),
         github_app_id=_env("GITHUB_APP_ID"),
         github_private_key=_private_key(),
         github_webhook_secret=_env("GITHUB_WEBHOOK_SECRET"),

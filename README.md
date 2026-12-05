@@ -44,9 +44,9 @@ crypto or auth code skips the security agent. The UI shows the agents and an est
 | Problem with single-prompt reviewers | What this project does |
 | --- | --- |
 | Too many vague or wrong comments | A **critic agent** merges duplicates and removes weak findings, then an **evidence verifier** (code, not AI) rejects claims the cited lines cannot support, for example "SQL injection" on a parameterized query |
-| LLMs miss obvious issues | **Static analysis** (Ruff, Bandit, Semgrep, built-in rules) finds them deterministically, and the critic is not allowed to drop these facts |
+| LLMs miss obvious issues | **Static analysis** (Ruff, Bandit, mypy, eslint, tsc, go vet, Semgrep, built-in rules; tools that are not installed are reported as unavailable) finds them deterministically, and the critic is not allowed to drop these facts |
 | Claims with no proof | AI-written tests **actually run** in a Docker sandbox in **9 languages**. Failing tests become evidence on the comment |
-| Reviews code in isolation | **RAG over the repo** (AST chunking + embeddings + keyword hybrid) gives agents the related code |
+| Reviews code in isolation | **Repository intelligence**: a symbol index and call graph (Python ast, tree-sitter or regex for JS/TS/Go/Java) give the agents the functions the file calls and the functions that call it, then hybrid RAG fills the rest, within a token budget. Secret files are never indexed |
 | One model does everything | **Specialists** (bugs, security, performance, tests) run **in parallel** with LangGraph, and each role can use a different model |
 | Suggested fixes nobody checked | A **fix agent** writes a minimal patch for each verified finding; a **regression check** applies it to an isolated copy, re-runs the generated tests and static analysis before/after, and marks it **verified** only when the failing test passes and nothing new breaks (≤ 3 attempts, failures fed back). You approve or reject; nothing is written to your repository |
 | Noise about style | A deterministic **code-quality agent** (radon complexity and maintainability, function size, dead code) reports only measured facts |
@@ -233,6 +233,8 @@ Everything is in `.env` (see `.env.example`):
 | `SANDBOX_MODE` | `docker` | `docker` (isolated), `local` (your own trusted code only), `off` |
 | `SANDBOX_MEMORY`, `SANDBOX_CPUS` | `512m`, `1` | Test container limits |
 | `RAG_ENABLED`, `RAG_TOP_K` | `true`, `4` | Repo context retrieval |
+| `REPO_CONTEXT_CHARS` | `6000` | Budget for cross-file context in prompts (about 1,500 tokens) |
+| `REPO_INDEX_TREE_SITTER` | `true` | Use tree-sitter for JS/TS/Go/Java when `tree-sitter-language-pack` is installed (regex otherwise) |
 | `FIX_MAX_FINDINGS`, `FIX_MAX_ITERATIONS` | `3`, `3` | Verified findings that get a patch, and attempts per patch |
 | `QUALITY_MAX_CC`, `QUALITY_MIN_MI`, `QUALITY_MAX_FUNC_LINES` | `10`, `20`, `60` | Code-quality thresholds |
 

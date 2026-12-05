@@ -151,6 +151,7 @@ class ContextChunk(BaseModel):
     name: str
     text: str
     score: float = 0.0
+    reason: str = ""          # why it was retrieved: called by / calls / similar code
 
 
 class Review(BaseModel):
@@ -178,6 +179,7 @@ class Review(BaseModel):
     static_tools: list[str] = Field(default_factory=list)
     profile: dict[str, dict] = Field(default_factory=dict)
     context: list[ContextChunk] = Field(default_factory=list)
+    repo: dict = Field(default_factory=dict)   # repository index stats: files, symbols, edges, parsed/cached, denied
     timings: dict[str, float] = Field(default_factory=dict)
     models: dict[str, str] = Field(default_factory=dict)
     errors: list[str] = Field(default_factory=list)

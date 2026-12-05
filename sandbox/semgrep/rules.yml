@@ -1,0 +1,76 @@
+# Local Semgrep rules (no network or account needed). Add your own here.
+rules:
+  - id: python-sql-built-from-strings
+    languages: [python]
+    severity: ERROR
+    message: SQL text is built from values and passed to execute(). Use a parameterized query.
+    metadata: {title: SQL injection}
+    pattern-either:
+      - pattern: $C.execute(f"...", ...)
+      - pattern: $C.execute("..." % $X, ...)
+      - pattern: $C.execute("..." + $X, ...)
+      - pattern: $C.execute("...".format(...), ...)
+  - id: python-yaml-unsafe-load
+    languages: [python]
+    severity: ERROR
+    message: yaml.load without a safe Loader can run arbitrary code. Use yaml.safe_load.
+    metadata: {title: Unsafe YAML load}
+    patterns:
+      - pattern: yaml.load($X)
+  - id: python-tls-verify-disabled
+    languages: [python]
+    severity: WARNING
+    message: TLS certificate checks are turned off (verify=False), which allows man-in-the-middle attacks.
+    metadata: {title: TLS verification disabled}
+    pattern: requests.$M(..., verify=False, ...)
+  - id: js-sql-built-from-strings
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: SQL text is built from values. Use placeholders with a parameter array.
+    metadata: {title: SQL injection}
+    pattern-either:
+      - pattern: $DB.query("..." + $X, ...)
+      - pattern: $DB.query(`...${$X}...`, ...)
+      - pattern: $DB.execute("..." + $X, ...)
+      - pattern: $DB.execute(`...${$X}...`, ...)
+  - id: js-jwt-decode-without-verify
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: jwt.decode() does not check the signature, so anyone can forge the token. Use jwt.verify().
+    metadata: {title: Token not verified}
+    pattern: jwt.decode(...)
+  - id: js-innerhtml-from-variable
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: Assigning non-constant HTML to innerHTML can allow cross-site scripting (XSS).
+    metadata: {title: Possible XSS}
+    patterns:
+      - pattern: $E.innerHTML = $X
+      - pattern-not: $E.innerHTML = "..."
+  - id: java-sql-built-from-strings
+    languages: [java]
+    severity: ERROR
+    message: SQL text is built with string concatenation. Use a PreparedStatement with ? placeholders.
+    metadata: {title: SQL injection}
+    pattern-either:
+      - pattern: $S.executeQuery("..." + $X)
+      - pattern: $S.executeUpdate("..." + $X)
+      - pattern: $S.execute("..." + $X)
+  - id: go-sql-built-from-strings
+    languages: [go]
+    severity: ERROR
+    message: SQL text is built from values. Use placeholders ($1 or ?) with arguments.
+    metadata: {title: SQL injection}
+    pattern-either:
+      - pattern: $DB.Query("..." + $X, ...)
+      - pattern: $DB.Exec("..." + $X, ...)
+      - pattern: $DB.Query(fmt.Sprintf(...), ...)
+      - pattern: $DB.Exec(fmt.Sprintf(...), ...)
+  - id: php-sql-built-from-strings
+    languages: [php]
+    severity: ERROR
+    message: SQL text is built from variables. Use prepared statements.
+    metadata: {title: SQL injection}
+    pattern-either:
+      - pattern: mysqli_query($C, "..." . $X)
+      - pattern: $DB->query("..." . $X)

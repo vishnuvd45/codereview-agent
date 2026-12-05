@@ -1,0 +1,157 @@
+{
+  "id": "bank_service",
+  "filename": "bank_service.py",
+  "code": "import os\nimport json\nimport hashlib\nimport sqlite3\n\n\nDB_PATH = \"bank.db\"\n\n\ndef get_connection():\n    conn = sqlite3.connect(DB_PATH)\n    return conn\n\n\ndef setup():\n    conn = get_connection()\n    cursor = conn.cursor()\n    cursor.execute(\n        \"CREATE TABLE IF NOT EXISTS users (username TEXT, password TEXT, balance REAL)\"\n    )\n    conn.commit()\n\n\ndef hash_password(password):\n    return hashlib.md5(password.encode()).hexdigest()\n\n\ndef register(username, password):\n    conn = get_connection()\n    cursor = conn.cursor()\n    cursor.execute(\n        \"INSERT INTO users (username, password, balance) VALUES (?, ?, ?)\",\n        (username, hash_password(password), 0.0),\n    )\n    conn.commit()\n    return True\n\n\ndef login(username, password):\n    conn = get_connection()\n    cursor = conn.cursor()\n    cursor.execute(\n        \"SELECT password FROM users WHERE username = ?\",\n        (username,),\n    )\n    row = cursor.fetchone()\n    return row is not None and row[0] == hash_password(password)\n\n\ndef deposit(username, amount):\n    conn = get_connection()\n    cursor = conn.cursor()\n    cursor.execute(\n        \"UPDATE users SET balance = balance + ? WHERE username = ?\",\n        (amount, username),\n    )\n    conn.commit()\n\n\ndef withdraw(username, amount):\n    conn = get_connection()\n    cursor = conn.cursor()\n    cursor.execute(\n        \"UPDATE users SET balance = balance - ? WHERE username = ?\",\n        (amount, username),\n    )\n    conn.commit()\n\n\ndef transfer(sender, receiver, amount):\n    conn = get_connection()\n    cursor = conn.cursor()\n    cursor.execute(\n        \"UPDATE users SET balance = balance - ? WHERE username = ?\",\n        (amount, sender),\n    )\n    conn.commit()\n    cursor.execute(\n        \"UPDATE users SET balance = balance + ? WHERE username = ?\",\n        (amount, receiver),\n    )\n    conn.commit()\n    return True\n\n\ndef average_balance(balances):\n    return sum(balances) / len(balances)\n\n\ndef build_report():\n    report = \"\"\n    for i in range(10000):\n        report += str(i) + \"\\n\"\n    return report\n",
+  "bugs": [
+    {
+      "match": "hashlib.md5(password",
+      "category": "security",
+      "keywords": [
+        "md5",
+        "hash"
+      ],
+      "line": 25,
+      "end_line": 25
+    },
+    {
+      "match": "def withdraw(",
+      "until": "conn.commit()",
+      "category": "bug",
+      "keywords": [
+        "balance",
+        "insufficient",
+        "overdraw",
+        "sufficient",
+        "negative balance"
+      ],
+      "line": 60,
+      "end_line": 67
+    },
+    {
+      "match": "def transfer(",
+      "until": "return True",
+      "category": "bug",
+      "keywords": [
+        "negative",
+        "positive",
+        "validat",
+        "amount"
+      ],
+      "line": 70,
+      "end_line": 83
+    },
+    {
+      "match": "def transfer(",
+      "until": "return True",
+      "category": "bug",
+      "keywords": [
+        "atomic",
+        "transaction",
+        "rollback",
+        "partial",
+        "inconsistent"
+      ],
+      "line": 70,
+      "end_line": 83
+    },
+    {
+      "match": "def register(",
+      "until": "return True",
+      "category": "bug",
+      "keywords": [
+        "duplicate",
+        "unique",
+        "already exist"
+      ],
+      "line": 28,
+      "end_line": 36
+    },
+    {
+      "match": "def get_connection(",
+      "until": "build_report",
+      "category": "bug",
+      "keywords": [
+        "close",
+        "leak",
+        "never closed",
+        "unclosed"
+      ],
+      "line": 10,
+      "end_line": 90
+    },
+    {
+      "match": "return sum(balances) / len(balances)",
+      "category": "bug",
+      "keywords": [
+        "zero",
+        "empty",
+        "divi"
+      ],
+      "line": 87,
+      "end_line": 87
+    },
+    {
+      "match": "report += str(i)",
+      "category": "performance",
+      "keywords": [
+        "concat",
+        "string",
+        "join",
+        "+=",
+        "quadratic",
+        "slow",
+        "inefficient"
+      ],
+      "line": 93,
+      "end_line": 93
+    },
+    {
+      "match": "import os",
+      "until": "import json",
+      "category": "style",
+      "keywords": [
+        "unused",
+        "import"
+      ],
+      "line": 1,
+      "end_line": 2
+    },
+    {
+      "match": "import os",
+      "until": "build_report",
+      "category": "style",
+      "keywords": [
+        "type hint",
+        "annotation"
+      ],
+      "line": 1,
+      "end_line": 90
+    }
+  ],
+  "traps": [
+    {
+      "match": "(amount, receiver),",
+      "keywords": [
+        "sql",
+        "inject"
+      ],
+      "why": "parameterized query",
+      "line": 80,
+      "end_line": 80
+    },
+    {
+      "match": "def build_report(",
+      "until": "return report",
+      "keywords": [
+        "sensitive",
+        "secret",
+        "leak",
+        "expos",
+        "pii"
+      ],
+      "why": "the report only contains numbers",
+      "line": 90,
+      "end_line": 94
+    }
+  ]
+}

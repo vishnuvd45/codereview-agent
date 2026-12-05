@@ -1,0 +1,6 @@
+{
+  "id": "clean_slug",
+  "filename": "slug.py",
+  "code": "import re\nimport unicodedata\n\n\ndef slugify(text: str, max_len: int = 60) -> str:\n    \"\"\"Turn a title into a URL-safe slug.\"\"\"\n    text = unicodedata.normalize(\"NFKD\", text).encode(\"ascii\", \"ignore\").decode()\n    text = re.sub(r\"[^a-zA-Z0-9]+\", \"-\", text).strip(\"-\").lower()\n    return text[:max_len].rstrip(\"-\")\n",
+  "bugs": []
+}

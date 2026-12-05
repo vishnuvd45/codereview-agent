@@ -1,0 +1,31 @@
+{
+  "id": "auth_js",
+  "filename": "auth.js",
+  "code": "const jwt = require(\"jsonwebtoken\");\nconst SECRET = \"dev-secret-123\";\n\nfunction login(req, res, users) {\n  const user = users.find(u => u.email == req.body.email);\n  if (user.password === req.body.password) {\n    const token = jwt.sign({ id: user.id, role: user.role }, SECRET);\n    res.json({ token });\n  }\n  res.status(401).json({ error: \"invalid login\" });\n}\n\nfunction isAdmin(token) {\n  const data = jwt.decode(token);\n  return data.role === \"admin\";\n}\n\nmodule.exports = { login, isAdmin };\n",
+  "bugs": [
+    {
+      "match": "const SECRET = \"dev-secret",
+      "category": "security",
+      "line": 2,
+      "end_line": 2
+    },
+    {
+      "match": "if (user.password === req.body.password)",
+      "category": "bug",
+      "line": 6,
+      "end_line": 6
+    },
+    {
+      "match": "const data = jwt.decode(token)",
+      "category": "security",
+      "line": 14,
+      "end_line": 14
+    },
+    {
+      "match": "res.status(401).json",
+      "category": "bug",
+      "line": 10,
+      "end_line": 10
+    }
+  ]
+}

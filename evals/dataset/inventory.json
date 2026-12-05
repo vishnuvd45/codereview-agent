@@ -1,0 +1,19 @@
+{
+  "id": "inventory",
+  "filename": "inventory.py",
+  "code": "def stock_report(db, skus):\n    report = {}\n    for sku in skus:\n        row = db.execute(\"SELECT qty FROM stock WHERE sku = '%s'\" % sku).fetchone()\n        report[sku] = row[0]\n    return report\n",
+  "bugs": [
+    {
+      "match": "db.execute(\"SELECT qty FROM stock WHERE sku = '%s'\" % sku)",
+      "category": "security",
+      "line": 4,
+      "end_line": 4
+    },
+    {
+      "match": "report[sku] = row[0]",
+      "category": "bug",
+      "line": 5,
+      "end_line": 5
+    }
+  ]
+}

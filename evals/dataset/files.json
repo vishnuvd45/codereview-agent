@@ -1,0 +1,25 @@
+{
+  "id": "files",
+  "filename": "files.py",
+  "code": "import os\nimport pickle\nimport subprocess\n\nBASE = \"/srv/uploads\"\n\n\ndef read_upload(name):\n    with open(os.path.join(BASE, name)) as f:\n        return f.read()\n\n\ndef load_session(raw_bytes):\n    return pickle.loads(raw_bytes)\n\n\ndef compress(filename):\n    subprocess.run(f\"gzip {filename}\", shell=True, check=True)\n",
+  "bugs": [
+    {
+      "match": "open(os.path.join(BASE, name))",
+      "category": "security",
+      "line": 9,
+      "end_line": 9
+    },
+    {
+      "match": "pickle.loads(raw_bytes)",
+      "category": "security",
+      "line": 14,
+      "end_line": 14
+    },
+    {
+      "match": "subprocess.run(f\"gzip",
+      "category": "security",
+      "line": 18,
+      "end_line": 18
+    }
+  ]
+}

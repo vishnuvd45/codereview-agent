@@ -1,0 +1,107 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CodeReview Agent</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%238fd3ff'/%3E%3Cpath d='M8 7l-4 5 4 5M16 7l4 5-4 5' fill='none' stroke='%230a2540' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Hanken+Grotesk:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+
+<header class="band"><div class="wrap top">
+  <div class="brand">
+    <div class="mark" aria-hidden="true"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#0a2540" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M8 6l-5 6 5 6"/><path d="M16 6l5 6-5 6"/><path d="M13.5 4l-3 16"/></svg></div>
+    <div>
+      <h1>CodeReview Agent</h1>
+      <p class="sub">Multi-agent code review for any language: a planner, four specialists in parallel, AI-written tests run in a sandbox, and a critic that removes noise.</p>
+    </div>
+  </div>
+  <span class="pill" id="status"><i></i><span id="statusText">Connecting…</span></span>
+</div></header>
+
+<div class="band slim"><div class="wrap">
+  <div class="health" id="health" role="status"></div>
+</div></div>
+
+<main class="band" style="padding-top:12px"><div class="wrap bench">
+  <section class="card" aria-label="Code to review">
+    <div class="cardh">
+      <div class="tools">
+        <label for="fname" class="note">File</label>
+        <input id="fname" class="field mono" value="orders.py" spellcheck="false" autocomplete="off">
+      </div>
+      <div class="tools">
+        <label for="sample" class="sr">Load a sample</label>
+        <select id="sample" class="field select"></select>
+        <button class="btn ghost" id="clear" type="button">Clear</button>
+      </div>
+    </div>
+    <label for="code" class="sr">Code</label>
+    <textarea id="code" class="ed" spellcheck="false" autocomplete="off"></textarea>
+    <div class="repo">
+      <label for="repo" class="note">Repo folder for context (optional)</label>
+      <input id="repo" class="field mono wide" placeholder="/home/you/projects/shop-api" spellcheck="false" autocomplete="off">
+    </div>
+    <div class="act">
+      <button class="btn primary" id="run" type="button">Run review</button>
+      <button class="btn" id="stop" type="button" hidden>Stop</button>
+      <span class="note" id="hint">Ctrl + Enter to run. Any language is reviewed; tests run for Python, JavaScript, TypeScript, Java, Go, Ruby, PHP, C and C++.</span>
+    </div>
+  </section>
+
+  <div class="side">
+    <section class="card" aria-label="Agent graph">
+      <div class="cardh"><h2>Agent graph</h2><span class="note mono">LangGraph · parallel</span></div>
+      <ul class="nodes" id="nodes"></ul>
+    </section>
+    <section class="card" aria-label="Live trace">
+      <div class="cardh"><h2>Live trace</h2><span class="note mono" id="clock">0.0s</span></div>
+      <div class="trace" id="trace" aria-live="polite"><div class="tl"><span class="t">--</span><span class="g">idle</span><span class="m">Waiting for a review run.</span></div></div>
+    </section>
+  </div>
+</div></main>
+
+<section class="band res" id="results" style="padding-top:0"><div class="wrap">
+  <div class="card"><div class="sum">
+    <div><span class="risk" id="risk"></span><p class="sumtxt" id="sumtxt"></p></div>
+    <div class="stats" id="stats"></div>
+  </div></div>
+  <div class="rgrid">
+    <section class="card" aria-label="Annotated code">
+      <div class="cardh"><h2 id="cvTitle">Review</h2><div class="tools"><span class="note" id="fixNote"></span><button class="btn" id="copy" type="button">Copy code</button><button class="btn" id="rerun" type="button">Re-run on fixed code</button></div></div>
+      <div class="cv" id="cv"></div>
+    </section>
+    <div class="side">
+      <section class="card" aria-label="Sandbox tests">
+        <div class="cardh"><h2>Sandbox tests</h2><span class="note mono" id="testsMeta"></span></div>
+        <ul class="list" id="tests"></ul>
+        <details class="src"><summary>Show generated test code</summary><pre id="testSrc"></pre></details>
+        <details class="src"><summary>Show sandbox output (stdout, stderr, exit code)</summary><pre id="sandboxLog"></pre></details>
+      </section>
+      <section class="card" aria-label="Removed by critic">
+        <div class="cardh"><h2>Removed by critic and verifier</h2><span class="note mono" id="rmMeta"></span></div>
+        <ul class="list rm" id="removed"></ul>
+      </section>
+      <section class="card" aria-label="Context from RAG">
+        <div class="cardh"><h2>Context from RAG</h2><span class="note mono" id="ctxMeta"></span></div>
+        <ul class="list" id="context"></ul>
+      </section>
+    </div>
+  </div>
+</div></section>
+
+<section class="band" style="padding-top:0"><div class="wrap">
+  <section class="card" aria-label="Review history">
+    <div class="cardh"><h2>History</h2><button class="btn ghost" id="refreshHist" type="button">Refresh</button></div>
+    <div class="scroll"><table class="hist"><thead><tr><th>When</th><th>File</th><th>Source</th><th>Risk</th><th class="num">Comments</th><th class="num">Time</th></tr></thead><tbody id="hist"></tbody></table></div>
+  </section>
+</div></section>
+
+<p class="foot" id="foot">CodeReview Agent · runs on your own machine</p>
+<script src="/static/samples.js"></script>
+<script src="/static/app.js"></script>
+</body>
+</html>

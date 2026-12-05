@@ -1,0 +1,6 @@
+{
+  "id": "clean_config_js",
+  "filename": "config.js",
+  "code": "function requireEnv(name) {\n  const value = process.env[name];\n  if (!value) {\n    throw new Error(`Missing environment variable ${name}`);\n  }\n  return value;\n}\n\nmodule.exports = {\n  port: Number(process.env.PORT || 3000),\n  databaseUrl: requireEnv(\"DATABASE_URL\"),\n};\n",
+  "bugs": []
+}

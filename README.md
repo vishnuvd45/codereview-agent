@@ -1,0 +1,240 @@
+# CodeReview Agent
+
+**A multi-agent AI code reviewer for any language that runs on your own machine.** Static analysis tools (Ruff, Bandit, Semgrep and built-in rules) and four AI specialists review in parallel, AI-written tests run in an isolated sandbox to prove bugs, a critic removes noise, and a deterministic verifier rejects any claim the code does not support. It works three ways: a live web console, a command-line tool, and a GitHub App that reviews pull requests with one-click fix suggestions.
+
+Runs free on local open-source models with [Ollama](https://ollama.com). It can also use any OpenAI-compatible API (Groq, Gemini, OpenRouter).
+
+![CI](https://github.com/YOUR_USERNAME/codereview-agent/actions/workflows/ci.yml/badge.svg)
+
+---
+
+## Why this is different from "send the diff to an LLM"
+
+| Problem with single-prompt reviewers | What this project does |
+| --- | --- |
+| Too many vague or wrong comments | A **critic agent** merges duplicates and removes weak findings, then an **evidence verifier** (code, not AI) rejects claims the cited lines cannot support, for example "SQL injection" on a parameterized query |
+| LLMs miss obvious issues | **Static analysis** (Ruff, Bandit, Semgrep, built-in rules) finds them deterministically, and the critic is not allowed to drop these facts |
+| Claims with no proof | AI-written tests **actually run** in a Docker sandbox in **9 languages**. Failing tests become evidence on the comment |
+| Reviews code in isolation | **RAG over the repo** (AST chunking + embeddings + keyword hybrid) gives agents the related code |
+| One model does everything | **Specialists** (bugs, security, performance, tests) run **in parallel** with LangGraph, and each role can use a different model |
+| "It seems to work" | An **eval suite** with planted bugs measures recall, precision and false alarms, and compares against a single-agent baseline |
+
+## Architecture
+
+```mermaid
+flowchart LR
+    A[PR webhook / Web UI / CLI] --> R[Retrieve<br/>RAG over repo]
+    R --> ST[Static analysis<br/>ruff, bandit, semgrep, rules]
+    R --> P[Planner]
+    P --> B[Bug hunter]
+    P --> S[Security]
+    P --> F[Performance]
+    P --> T[Test writer]
+    T --> X[Sandbox<br/>9 languages, no network]
+    B --> C[Critic]
+    S --> C
+    F --> C
+    X --> C
+    ST --> C
+    C --> V[Evidence verifier<br/>rejects unsupported claims]
+    V --> O[Review<br/>inline comments + proof + fixes]
+```
+
+- **LangGraph** state graph: the four branches fan out from the planner and join at the critic. Findings merge through a reducer.
+- **Structured outputs**: every agent must answer in a Pydantic schema (enforced by Ollama's JSON-schema mode), validated and retried on failure.
+- **Evidence first**: every final comment carries proof: a tool result (for example `bandit B324`), a failing test, or the code the claim is about. Facts from tools and failing tests can't be removed by the critic, and AI claims the code can't support are rejected with a reason you can see.
+- **Fault tolerant**: if one agent fails, the review still finishes. If the critic fails, verified raw findings are shown with a note.
+- **Live streaming**: every node reports progress through server-sent events, so the web UI shows the graph working in real time.
+
+## Quick start (about 10 minutes)
+
+### 1. Install the models (one time)
+Install Ollama from https://ollama.com, then:
+```bash
+ollama pull qwen2.5-coder:7b
+ollama pull nomic-embed-text
+```
+> Tip: to let the specialists really run at the same time on your GPU, set the environment variable `OLLAMA_NUM_PARALLEL=4` before starting Ollama.
+
+### 2. Get the code
+```bash
+git clone https://github.com/YOUR_USERNAME/codereview-agent.git
+cd codereview-agent
+python -m venv venv
+# Windows PowerShell:  venv\Scripts\activate
+# macOS / Linux / WSL: source venv/bin/activate
+pip install -r requirements.txt
+cp .env.example .env          # Windows: copy .env.example .env
+```
+
+Ruff and Bandit are installed by `pip install -r requirements.txt`. Semgrep is optional (Linux, macOS or WSL: `pip install semgrep`) and adds rules for JavaScript, TypeScript, Java, Go and PHP.
+
+### 3. (Recommended) Docker for the test sandbox
+Install Docker Desktop and start it, then pull the sandbox images once (about 3 GB in total; pull only the languages you need):
+```bash
+docker pull python:3.11-slim
+docker pull node:22-slim
+docker pull eclipse-temurin:21-jdk
+docker pull golang:1.23
+docker pull ruby:3.3-slim
+docker pull php:8.3-cli
+docker pull gcc:14
+```
+Without Docker, tests run with the tools installed on your machine (python, node, javac, go, ruby, php, gcc), with a timeout.
+
+### 4. Run
+```bash
+uvicorn app.main:app --port 8000
+```
+Open **http://localhost:8000**. The bar at the top shows the models, the sandbox mode and whether Ollama is ready. If something is missing, it tells you the exact command to fix it.
+
+Press **Run review** on the sample file, or paste your own.
+
+## Languages
+
+Every language is reviewed by the planner, the specialists and the critic. For 9 languages the test writer's tests also **run** in the sandbox:
+
+| Language | Sandbox image | Test style the agent writes |
+| --- | --- | --- |
+| Python | `python:3.11-slim` | `def test_x(): assert ...` |
+| JavaScript | `node:22-slim` | `test("x", () => assert.strictEqual(...))` |
+| TypeScript | `node:22-slim` | same as JavaScript (types are stripped) |
+| Java | `eclipse-temurin:21-jdk` | `public static void testX()` with `Check.eq(...)` |
+| Go | `golang:1.23` | standard `func TestX(t *testing.T)` |
+| Ruby | `ruby:3.3-slim` | `test "x" do assert_equal ... end` |
+| PHP | `php:8.3-cli` | `test('x', function () { assert_equal(...); })` |
+| C | `gcc:14` | `TEST(x) { CHECK_EQ_INT(...); }` |
+| C++ | `gcc:14` | `TEST(x) { CHECK(...); }` (exceptions count as failures) |
+
+Other languages (Rust, C#, Kotlin, Swift and more) are still fully reviewed. Only the test run is skipped, and the agent graph shows the reason.
+
+Each test has its own 3-second limit, so an infinite loop fails that test instead of hanging the review. Crashes (division by zero, null access, segfaults, panics) are reported as failures with the line number. Code that needs a library the sandbox doesn't have is labeled "environment problem, not a bug", so the critic does not report it.
+
+## Using it
+
+### Web console
+- Paste a file and press **Run review** (Ctrl + Enter).
+- Watch the **agent graph** and the **live trace** as each agent works.
+- Each comment shows **evidence** and a **suggested fix**. **Apply fix** edits the code in place. **Re-run on fixed code** reviews it again.
+- **Repo folder** (optional): point at a local repo to give the agents related code through RAG.
+- **History** keeps every review (SQLite).
+
+### Command line
+```bash
+python cli.py path/to/file.py
+python cli.py path/to/file.py --repo .     # with RAG context
+python cli.py path/to/file.py --json       # JSON output (exit code 1 if risk is high, useful in CI)
+```
+
+### GitHub App (reviews every pull request)
+1. Expose your local server: go to https://smee.io, start a channel, then run
+   `npx smee-client --url https://smee.io/YOUR_CHANNEL --target http://localhost:8000/webhook`
+2. GitHub → Settings → Developer settings → GitHub Apps → **New GitHub App**
+   - Webhook URL: your smee URL. Webhook secret: a long random string.
+   - Repository permissions: **Pull requests: Read & write**, **Contents: Read-only**
+   - Subscribe to: **Pull request**
+3. Create it, **generate a private key** (save as `private-key.pem` in the project folder), and **install** it on a repo.
+4. In `.env` set `GITHUB_APP_ID`, `GITHUB_PRIVATE_KEY_PATH=./private-key.pem`, `GITHUB_WEBHOOK_SECRET`, then restart.
+
+Open a PR. The bot fetches the PR commit, reviews up to 5 changed files with repo context, and posts **one review**: inline comments on changed lines, GitHub **suggestion blocks** you can commit with one click, and a summary with merge risk, test results and how many findings the critic removed.
+
+## Evaluation
+
+`evals/` has 12 files with 33 planted bugs (logic, security, performance, quality), clean files to measure false alarms, and **traps**: correct code that weak reviewers wrongly flag (a parameterized query called "SQL injection", a loop of numbers called "sensitive data"). Hitting a trap counts as a **hallucination**.
+
+```bash
+python evals/run_evals.py              # full pipeline
+python evals/run_evals.py --compare    # full vs no-critic vs single-agent vs static-only
+```
+A comment counts as correct only if it is within 2 lines of a planted bug **and** talks about that issue.
+
+Measured without any model (deterministic, reproducible):
+
+| Mode | Recall | Precision | Hallucinations | False alarms on clean files |
+| --- | ---: | ---: | ---: | ---: |
+| static-only | 79% | 86% | 0 | 1 |
+
+**Run the full pipeline on your machine and add your numbers:**
+
+| Mode | Recall | Precision | F1 | Hallucinations | False alarms on clean files | Avg s/file |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| full | _run it_ | | | | | |
+| no-critic | | | | | | |
+| single | | | | | | |
+
+The `bank_service` case reproduces a real failed run (10 target issues, 2 traps). A replay of that run, with the AI making the same mistakes, is part of the test suite: the final review finds 10/10 issues with 0 hallucinations, and all 4 failing tests are attached as proof.
+
+## Speed
+
+Each agent's time is split into **generating** and **waiting in the Ollama queue**. You can see it in the agent graph and the trace. If agents mostly wait, Ollama is answering one request at a time:
+
+```powershell
+setx OLLAMA_NUM_PARALLEL 4      # Windows; then quit and reopen Ollama
+export OLLAMA_NUM_PARALLEL=4    # macOS/Linux, before `ollama serve`
+```
+Other levers: each answer has a length cap per role, the context window is sized to the file, the model stays loaded for 30 minutes, and a smaller model can be used for the planner and test writer (`MODEL_PLANNER`, `MODEL_TESTS`).
+
+## Configuration
+
+Everything is in `.env` (see `.env.example`):
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `LLM_PROVIDER` | `ollama` | `ollama` (local, free) or `openai` (any OpenAI-compatible API) |
+| `MODEL_DEFAULT` | `qwen2.5-coder:7b` | Model for every role |
+| `MODEL_PLANNER`, `MODEL_SPECIALIST`, `MODEL_TESTS`, `MODEL_CRITIC` | default | **Model routing**: a small fast model for planning, a stronger one for the critic |
+| `SANDBOX_MODE` | `auto` | `docker` (isolated), `local` (subprocess), `off`, or `auto` |
+| `RAG_ENABLED`, `RAG_TOP_K` | `true`, `4` | Repo context retrieval |
+
+A fast hosted demo with a free tier, for example Groq:
+```
+LLM_PROVIDER=openai
+OPENAI_BASE_URL=https://api.groq.com/openai/v1
+OPENAI_API_KEY=...
+MODEL_DEFAULT=llama-3.3-70b-versatile
+RAG_ENABLED=false
+```
+
+## Project structure
+
+```
+app/            FastAPI server: web UI, review API + live events, GitHub webhook, history (SQLite)
+core/graph.py   LangGraph pipeline (nodes, fan-out/fan-in, cancel, timings)
+core/prompts.py Prompts for every agent
+core/llm.py     Ollama + OpenAI-compatible clients with schema validation, retries, timing (queue vs generate)
+core/static.py  Ruff, Bandit, Semgrep and built-in rules (deterministic findings)
+core/verify.py  Evidence verifier, protected facts, test-to-finding linking, verified summary
+core/rag.py     AST chunking, embeddings with cache, hybrid retrieval
+core/sandbox.py Test runner for 9 languages: Docker or local, limits, timeouts, result parsing
+sandbox/        Test harnesses that run inside the sandbox (one per language)
+web/            Web console (plain HTML/CSS/JS, no build step)
+evals/          Dataset with planted bugs + scoring script
+tests/          49 tests: graph, parallelism, sandbox in 9 languages, static analysis, verifier, bad-run replay, RAG, API, webhook, evals
+cli.py          Command-line reviewer
+```
+
+## Tests
+
+```bash
+pytest -q
+```
+Tests use a stand-in model, so they run in seconds without Ollama. CI runs them on every push.
+
+## Security notes
+- The webhook checks GitHub's HMAC signature. The app token is read-only for code.
+- AI-written tests run in a container with **no network**, limited memory, CPU and processes, and a read-only file system.
+- Secrets are never committed (`.env` and `*.pem` are git-ignored), and secret-like environment variables are not passed to local test runs.
+
+## Troubleshooting
+
+| Message | Fix |
+| --- | --- |
+| "Ollama is not reachable" | Open the Ollama app, or run `ollama serve` |
+| "Missing models" | Run the `ollama pull ...` command shown in the bar |
+| Reviews are slow | Use a smaller model for planner/tests (`MODEL_PLANNER=qwen2.5-coder:3b`), set `OLLAMA_NUM_PARALLEL=4`, or use a hosted provider |
+| Sandbox shows `local` | Start Docker Desktop to get the isolated sandbox |
+| "No tests for go, c, ..." | Start Docker Desktop (and pull the images above), or install that language's tools |
+| Tests show "load file: ModuleNotFoundError" | The file imports a package that isn't in the sandbox image; the critic treats this as an environment issue, not a bug |
+
+## License
+MIT

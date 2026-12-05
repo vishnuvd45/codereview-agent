@@ -1,0 +1,87 @@
+"""All settings come from environment variables (or a .env file). See .env.example."""
+import os
+from dataclasses import dataclass
+from functools import lru_cache
+
+from dotenv import load_dotenv
+
+load_dotenv()
+
+
+def _env(name: str, default: str = "") -> str:
+    return os.getenv(name, default).strip()
+
+
+@dataclass(frozen=True)
+class Settings:
+    # LLM
+    llm_provider: str          # "ollama" or "openai" (any OpenAI-compatible API: Groq, Gemini, OpenRouter...)
+    ollama_base_url: str
+    openai_base_url: str
+    openai_api_key: str
+    model_default: str
+    model_planner: str
+    model_specialist: str
+    model_tests: str
+    model_critic: str
+    embed_model: str
+    llm_timeout: float
+    llm_num_ctx: int
+    # Sandbox
+    sandbox_mode: str          # auto | docker | local | off
+    sandbox_image: str
+    sandbox_timeout: int
+    # RAG
+    rag_enabled: bool
+    rag_top_k: int
+    # GitHub App (optional: only needed for the PR bot)
+    github_app_id: str
+    github_private_key: str
+    github_webhook_secret: str
+    max_pr_files: int
+    # Storage
+    db_path: str
+
+    @property
+    def github_enabled(self) -> bool:
+        return bool(self.github_app_id and self.github_private_key and self.github_webhook_secret)
+
+
+def _private_key() -> str:
+    key = _env("GITHUB_PRIVATE_KEY")
+    if key:
+        return key.replace("\\n", "\n")
+    path = _env("GITHUB_PRIVATE_KEY_PATH")
+    if path and os.path.exists(path):
+        with open(path) as f:
+            return f.read()
+    return ""
+
+
+@lru_cache
+def get_settings() -> Settings:
+    default = _env("MODEL_DEFAULT", "qwen2.5-coder:7b")
+    return Settings(
+        llm_provider=_env("LLM_PROVIDER", "ollama").lower(),
+        ollama_base_url=_env("OLLAMA_BASE_URL", "http://localhost:11434").rstrip("/"),
+        openai_base_url=_env("OPENAI_BASE_URL", "https://api.groq.com/openai/v1").rstrip("/"),
+        openai_api_key=_env("OPENAI_API_KEY"),
+        model_default=default,
+        model_planner=_env("MODEL_PLANNER") or default,
+        model_specialist=_env("MODEL_SPECIALIST") or default,
+        model_tests=_env("MODEL_TESTS") or default,
+        model_critic=_env("MODEL_CRITIC") or default,
+        embed_model=_env("EMBED_MODEL", "nomic-embed-text"),
+        llm_timeout=float(_env("LLM_TIMEOUT", "300")),
+        llm_num_ctx=int(_env("LLM_NUM_CTX", "16384")),
+        sandbox_mode=_env("SANDBOX_MODE", "auto").lower(),
+        sandbox_image=_env("SANDBOX_IMAGE", "python:3.11-slim"),
+        sandbox_timeout=int(_env("SANDBOX_TIMEOUT", "30")),
+        rag_enabled=_env("RAG_ENABLED", "true").lower() in ("1", "true", "yes"),
+        rag_top_k=int(_env("RAG_TOP_K", "4")),
+        github_app_id=_env("GITHUB_APP_ID"),
+        github_private_key=_private_key(),
+        github_webhook_secret=_env("GITHUB_WEBHOOK_SECRET"),
+        max_pr_files=int(_env("MAX_PR_FILES", "5")),
+        db_path=_env("DB_PATH", "data/reviews.db"),
+    )

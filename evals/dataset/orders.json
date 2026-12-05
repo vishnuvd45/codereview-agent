@@ -1,0 +1,31 @@
+{
+  "id": "orders",
+  "filename": "orders.py",
+  "code": "import sqlite3\n\nAPI_KEY = \"sk-live-9f2a71c0\"\n\n\ndef average_order(totals):\n    return sum(totals) / len(totals)\n\n\ndef find_order(db, order_id):\n    query = f\"SELECT * FROM orders WHERE id = {order_id}\"\n    return db.execute(query).fetchone()\n\n\ndef top_customers(orders, n=3):\n    \"\"\"Return the n customers who spent the most.\"\"\"\n    totals = {}\n    for o in orders:\n        totals[o[\"customer\"]] = totals.get(o[\"customer\"], 0) + o[\"total\"]\n    ranked = sorted(totals.items(), key=lambda kv: kv[1])\n    return [name for name, _ in ranked[:n]]\n",
+  "bugs": [
+    {
+      "match": "API_KEY = \"sk-live",
+      "category": "security",
+      "line": 3,
+      "end_line": 3
+    },
+    {
+      "match": "return sum(totals) / len(totals)",
+      "category": "bug",
+      "line": 7,
+      "end_line": 7
+    },
+    {
+      "match": "query = f\"SELECT",
+      "category": "security",
+      "line": 11,
+      "end_line": 11
+    },
+    {
+      "match": "ranked = sorted(",
+      "category": "bug",
+      "line": 20,
+      "end_line": 20
+    }
+  ]
+}

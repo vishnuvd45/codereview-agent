@@ -1,0 +1,68 @@
+"""Helpers the graph nodes use to clean and check what the models return."""
+import re
+
+from core.models import CriticFinding, Finding, RawFinding
+
+SEV_ORDER = {"high": 0, "medium": 1, "low": 2}
+NUM_PREFIX = re.compile(r"^\s*\d+\|\s?")
+CODE_CHARS = set("()=[]{}'\"_.,+-*/<>%#@")
+
+
+def _is_prose(line: str) -> bool:
+    """'Use parameterized queries. Replace line 10 with:' is advice, not code."""
+    t = line.strip().rstrip(":")
+    words = t.split()
+    return len(words) >= 4 and t[:1].isupper() and not (CODE_CHARS & set(t.replace(". ", " ").rstrip(".")))
+
+
+def _clean_fix(fix: str, original: list[str]) -> str:
+    if not fix or not fix.strip():
+        return ""
+    lines = fix.rstrip().split("\n")
+    if all(NUM_PREFIX.match(l) or not l.strip() for l in lines):  # model copied the line numbers
+        lines = [NUM_PREFIX.sub("", l) for l in lines]
+    lines = [l for l in lines if not _is_prose(l)]
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    fixed = "\n".join(lines).rstrip()
+    if not fixed.strip():
+        return ""
+    if fixed.strip() == "\n".join(original).strip():
+        return ""  # "fix" that changes nothing
+    return fixed
+
+
+def clean_findings(raw: list[RawFinding | CriticFinding], code: str, agent: str | None = None) -> list[Finding]:
+    """Clamp line numbers to the file, drop empty or duplicate findings, sort by severity."""
+    src = code.rstrip("\n").split("\n")
+    n = len(src)
+    out: list[Finding] = []
+    seen = set()
+    for f in raw:
+        if not f.title.strip():
+            continue
+        start = max(1, min(n, int(f.line or 1)))
+        end = max(start, min(n, int(f.end_line or start)))
+        if end - start > 40:  # a "finding" spanning a whole file is not a line comment
+            end = start
+        key = (start, f.title.strip().lower())
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(Finding(
+            agent=agent or getattr(f, "agent", "") or "Reviewer",
+            line=start, end_line=end, severity=f.severity,
+            title=f.title.strip()[:100], message=f.message.strip(),
+            evidence=getattr(f, "evidence", "") or "",
+            fix=_clean_fix(f.fix, src[start - 1:end]),
+        ))
+    out.sort(key=lambda x: (SEV_ORDER[x.severity], x.line))
+    return out
+
+
+def overall_risk(findings: list[Finding]) -> str:
+    if any(f.severity == "high" for f in findings):
+        return "high"
+    if any(f.severity == "medium" for f in findings):
+        return "medium"
+    return "low"

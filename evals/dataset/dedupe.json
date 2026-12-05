@@ -1,0 +1,19 @@
+{
+  "id": "dedupe",
+  "filename": "dedupe.py",
+  "code": "def unique_emails(users):\n    seen = []\n    result = []\n    for u in users:\n        email = u[\"email\"].lower()\n        if email not in seen:\n            seen.append(email)\n            result.append(u)\n    return result\n\n\ndef word_counts(path, words):\n    counts = {}\n    for w in words:\n        text = open(path).read()\n        counts[w] = text.count(w)\n    return counts\n",
+  "bugs": [
+    {
+      "match": "if email not in seen:",
+      "category": "performance",
+      "line": 6,
+      "end_line": 6
+    },
+    {
+      "match": "text = open(path).read()",
+      "category": "performance",
+      "line": 15,
+      "end_line": 15
+    }
+  ]
+}

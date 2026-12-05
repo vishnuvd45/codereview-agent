@@ -1,0 +1,14 @@
+# Runs the app in a container. Ollama keeps running on your machine (host).
+services:
+  app:
+    build: .
+    ports:
+      - "8000:8000"
+    env_file: .env
+    environment:
+      OLLAMA_BASE_URL: http://host.docker.internal:11434
+      SANDBOX_MODE: local   # the container itself is the sandbox boundary here
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ./data:/app/data

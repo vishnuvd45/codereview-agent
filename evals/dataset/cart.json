@@ -1,0 +1,25 @@
+{
+  "id": "cart",
+  "filename": "cart.py",
+  "code": "def add_item(item, cart=[]):\n    cart.append(item)\n    return cart\n\n\ndef cart_total(cart):\n    total = 0\n    for i in range(1, len(cart)):\n        total += cart[i][\"price\"] * cart[i][\"qty\"]\n    return total\n\n\ndef load_price(lookup, sku):\n    try:\n        return lookup[sku]\n    except:\n        return 0\n",
+  "bugs": [
+    {
+      "match": "def add_item(item, cart=[]):",
+      "category": "bug",
+      "line": 1,
+      "end_line": 1
+    },
+    {
+      "match": "for i in range(1, len(cart)):",
+      "category": "bug",
+      "line": 8,
+      "end_line": 8
+    },
+    {
+      "match": "    except:",
+      "category": "bug",
+      "line": 16,
+      "end_line": 16
+    }
+  ]
+}

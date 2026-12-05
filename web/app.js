@@ -1,0 +1,271 @@
+{
+"use strict";
+const $ = (s) => document.querySelector(s);
+const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const norm = (s) => s.replace(/\r\n/g, "\n").replace(/\s+$/, "") + "\n";
+
+const SAMPLES = window.CRA_SAMPLES || {};
+
+const NODES = [
+  { id: "retrieve", name: "Context (RAG)", meta: "related code from the repo" },
+  { id: "static", name: "Static analysis", meta: "ruff · bandit · semgrep · rules (no AI, no guessing)" },
+  { id: "planner", name: "Planner", meta: "reads the file, briefs the team", role: "planner" },
+  { id: "bug", name: "Bug hunter", meta: "logic errors, crashes, edge cases", role: "specialist", indent: true },
+  { id: "security", name: "Security", meta: "secrets, injection, auth", role: "specialist", indent: true },
+  { id: "performance", name: "Performance", meta: "wasted work at real sizes", role: "specialist", indent: true },
+  { id: "tests", name: "Test writer", meta: "writes tests for intended behaviour", role: "tests", indent: true },
+  { id: "sandbox", name: "Sandbox runner", meta: "runs the tests in isolation", indent: true },
+  { id: "critic", name: "Critic", meta: "verifies, merges, removes noise", role: "critic" }
+];
+
+let health = null, es = null, runId = null, t0 = 0, clock = null, finished = true;
+let state = { nodes: {}, code: "", name: "", review: null };
+
+const code = $("#code"), fname = $("#fname"), repo = $("#repo");
+code.value = SAMPLES.python ? SAMPLES.python.code : "";
+try { const d = JSON.parse(localStorage.getItem("cra-draft") || "null"); if (d) { code.value = d.code; fname.value = d.name; repo.value = d.repo || ""; } } catch (e) {}
+const saveDraft = () => { try { localStorage.setItem("cra-draft", JSON.stringify({ code: code.value, name: fname.value, repo: repo.value })); } catch (e) {} };
+[code, fname, repo].forEach((el) => el.addEventListener("input", saveDraft));
+code.addEventListener("keydown", (e) => {
+  if (e.key === "Tab" && !e.shiftKey) { e.preventDefault(); code.setRangeText("    ", code.selectionStart, code.selectionEnd, "end"); saveDraft(); }
+  if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); startReview(); }
+});
+const sampleSel = $("#sample");
+sampleSel.innerHTML = `<option value="">Load a sample…</option>` +
+  Object.entries(SAMPLES).map(([k, s]) => `<option value="${esc(k)}">${esc(s.label)} · ${esc(s.name)}</option>`).join("");
+sampleSel.addEventListener("change", () => {
+  const s = SAMPLES[sampleSel.value]; if (!s) return;
+  code.value = s.code; fname.value = s.name; saveDraft(); sampleSel.value = "";
+});
+$("#clear").addEventListener("click", () => { code.value = ""; code.focus(); saveDraft(); });
+
+function setStatus(text, cls) { $("#statusText").textContent = text; $("#status").className = "pill " + (cls || ""); }
+
+function renderNodes() {
+  $("#nodes").innerHTML = NODES.map((n) => {
+    const st = state.nodes[n.id] || { status: "wait" };
+    const model = n.role && health ? health.models[n.role] : "";
+    const p = st.profile;
+    const speed = p && p.model != null ? ` · ${p.model}s generating${p.queued ? `, ${p.queued}s queued` : ""}` : "";
+    const meta = (st.note || (model ? `${model} · ${n.meta}` : n.meta)) + speed;
+    const res = st.status === "done" ? `${st.count ? esc(st.count) + " · " : ""}${(st.ms / 1000).toFixed(1)}s`
+      : st.status === "start" ? "running…" : st.status === "error" ? "failed" : st.status === "skip" ? "skipped" : "waiting";
+    return `<li class="node ${st.status}${n.indent ? " indent" : ""}"><span class="dot"></span><div><div class="nname">${esc(n.name)}</div><div class="nmeta">${esc(meta)}</div></div><span class="nres">${res}</span></li>`;
+  }).join("");
+}
+
+function log(tag, msg, level) {
+  const t = t0 ? ((performance.now() - t0) / 1000).toFixed(1) + "s" : "--";
+  const el = document.createElement("div");
+  el.className = "tl " + (level || "");
+  el.innerHTML = `<span class="t">${t}</span><span class="g">${esc(tag)}</span><span class="m">${esc(msg)}</span>`;
+  const tr = $("#trace"); tr.appendChild(el); tr.scrollTop = tr.scrollHeight;
+}
+
+async function api(path, opts) {
+  const r = await fetch(path, Object.assign({ headers: { "Content-Type": "application/json" } }, opts));
+  const body = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(body.detail || `HTTP ${r.status}`);
+  return body;
+}
+
+async function loadHealth() {
+  try {
+    health = await api("/api/health");
+    const h = health, chips = [];
+    chips.push(`<span class="chip">Provider <b>${esc(h.provider)}</b></span>`);
+    const models = [...new Set(Object.values(h.models))];
+    chips.push(`<span class="chip">Models <b>${esc(models.join(", "))}</b></span>`);
+    chips.push(`<span class="chip${h.sandbox === "off" ? " bad" : ""}">Sandbox <b>${esc(h.sandbox)}</b></span>`);
+    const langs = Object.entries(h.test_languages || {});
+    const on = langs.filter(([, m]) => m !== "off").map(([l]) => l), off = langs.filter(([, m]) => m === "off").map(([l]) => l);
+    chips.push(`<span class="chip">Tests run for <b>${esc(on.join(", ") || "none")}</b></span>`);
+    if (off.length) chips.push(`<span class="chip bad">No tests for <b>${esc(off.join(", "))}</b> · start Docker Desktop</span>`);
+    const st = Object.entries(h.static_tools || {}).filter(([, ok]) => ok).map(([t]) => t);
+    chips.push(`<span class="chip">Static tools <b>${esc(st.concat(["rules"]).join(", "))}</b></span>`);
+    chips.push(`<span class="chip">RAG <b>${h.rag ? "on" : "off"}</b></span>`);
+    chips.push(`<span class="chip">GitHub bot <b>${h.github_app ? "configured" : "not configured"}</b></span>`);
+    let warn = "";
+    if (h.provider === "ollama" && h.ollama) {
+      if (!h.ollama.reachable) warn = `Ollama is not reachable. Start it (open the Ollama app, or run <code>ollama serve</code>), then refresh.`;
+      else if (h.ollama.missing_models.length) warn = `Missing models. Run: ${h.ollama.missing_models.map((m) => `<code>ollama pull ${esc(m)}</code>`).join(" ")}`;
+      else if (h.rag && !h.ollama.embed_model_ready) chips.push(`<span class="chip bad">Embeddings <b>run: ollama pull ${esc(h.embed_model)}</b></span>`);
+    } else if (h.provider !== "ollama" && !h.ready) warn = "Set OPENAI_API_KEY in .env for the hosted provider.";
+    $("#health").innerHTML = chips.join("") + (warn ? `<div class="warnbox">${warn}</div>` : "");
+    setStatus(h.ready ? "Ready" : "Setup needed", h.ready ? "" : "err");
+    $("#foot").textContent = `CodeReview Agent · ${h.provider} · ${models.join(", ")} · sandbox: ${h.sandbox}`;
+  } catch (e) {
+    setStatus("Server offline", "err");
+    $("#health").innerHTML = `<div class="warnbox">Cannot reach the server: ${esc(e.message)}</div>`;
+  }
+  renderNodes();
+}
+
+function finish(status, label) {
+  finished = true;
+  if (es) { es.close(); es = null; }
+  clearInterval(clock);
+  if (t0) $("#clock").textContent = ((performance.now() - t0) / 1000).toFixed(1) + "s";
+  $("#run").disabled = false; $("#run").textContent = "Run review"; $("#stop").hidden = true;
+  setStatus(label, status === "done" ? "done" : "err");
+  loadHistory();
+}
+
+function onEvent(ev) {
+  if (ev.type === "node") {
+    state.nodes[ev.node] = Object.assign(state.nodes[ev.node] || {}, ev);
+    renderNodes();
+  } else if (ev.type === "log") {
+    log(ev.tag, ev.msg, ev.level === "info" ? "" : ev.level);
+  } else if (ev.type === "result") {
+    state.review = ev.review;
+    renderResults();
+    const n = ev.review.findings.length;
+    finish("done", `Done · ${n} comment${n === 1 ? "" : "s"}`);
+    $("#results").scrollIntoView({ behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
+  } else if (ev.type === "end") {
+    log(ev.status, ev.msg, "error");
+    finish(ev.status, ev.status === "cancelled" ? "Stopped" : "Failed");
+  }
+}
+
+async function pollUntilDone(id) {
+  for (let i = 0; i < 600 && !finished && id === runId; i++) {
+    await new Promise((r) => setTimeout(r, 2000));
+    try {
+      const r = await api(`/api/reviews/${id}`);
+      if (r.status === "done" && r.review) { onEvent({ type: "result", review: r.review }); return; }
+      if (r.status !== "running") { onEvent({ type: "end", status: r.status, msg: "Review ended: " + r.status }); return; }
+    } catch (e) { /* keep waiting */ }
+  }
+}
+
+async function startReview() {
+  if (!finished) return;
+  const src = norm(code.value);
+  if (!src.trim()) { $("#hint").textContent = "Paste some code first."; code.focus(); return; }
+  const name = fname.value.trim() || "file.py";
+  state = { nodes: {}, code: src, name, review: null };
+  $("#trace").innerHTML = ""; renderNodes();
+  $("#results").classList.remove("on");
+  $("#run").disabled = true; $("#run").textContent = "Reviewing…"; $("#stop").hidden = false;
+  setStatus("Reviewing " + name, "run");
+  finished = false; t0 = performance.now();
+  clearInterval(clock);
+  clock = setInterval(() => { $("#clock").textContent = ((performance.now() - t0) / 1000).toFixed(1) + "s"; }, 100);
+  try {
+    const { id } = await api("/api/reviews", { method: "POST", body: JSON.stringify({ filename: name, code: src, repo_path: repo.value.trim() || null }) });
+    runId = id;
+    es = new EventSource(`/api/reviews/${id}/events`);
+    es.onmessage = (m) => { try { onEvent(JSON.parse(m.data)); } catch (e) { console.error(e); } };
+    es.onerror = () => { if (!finished && es) { es.close(); es = null; log("stream", "live stream interrupted, waiting for the result…", "warn"); pollUntilDone(id); } };
+  } catch (e) {
+    log("error", e.message, "error");
+    finish("error", "Failed");
+  }
+}
+
+function renderResults() {
+  const r = state.review; if (!r) return;
+  $("#results").classList.add("on");
+  const risk = $("#risk"); risk.className = "risk " + r.risk; risk.textContent = "Merge risk: " + r.risk;
+  $("#sumtxt").textContent = r.summary;
+  const high = r.findings.filter((f) => f.severity === "high").length;
+  const passed = r.tests.filter((t) => t.ok).length;
+  $("#stats").innerHTML = [
+    [r.findings.length, `comments (from ${r.raw_count} raw)`], [high, "high severity"],
+    [r.tests.length ? `${passed}/${r.tests.length}` : "–", "tests passed"], [r.seconds.toFixed(1) + "s", "total time"]
+  ].map(([v, l]) => `<div class="stat"><b>${esc(v)}</b><span>${esc(l)}</span></div>`).join("");
+  $("#cvTitle").textContent = state.name;
+  const fixedN = r.findings.filter((f) => f._fixed).length, fixable = r.findings.filter((f) => f.fix).length;
+  $("#fixNote").textContent = fixable ? `${fixedN} of ${fixable} fixes applied` : "";
+
+  const lines = state.code.replace(/\n$/, "").split("\n");
+  const byEnd = {}, mark = {};
+  r.findings.forEach((f, i) => {
+    f._i = i;
+    (byEnd[f.end_line] = byEnd[f.end_line] || []).push(f);
+    for (let n = f.line; n <= f.end_line; n++) mark[n] = f._fixed ? "fixed" : "hit " + f.severity;
+  });
+  let html = "";
+  lines.forEach((l, i) => {
+    const no = i + 1;
+    html += `<div class="ln ${mark[no] || ""}"><span class="n">${no}</span><span class="c">${esc(l) || " "}</span></div>`;
+    (byEnd[no] || []).forEach((f) => {
+      const old = lines.slice(f.line - 1, f.end_line);
+      const fx = f.fix && !f._fixed && !f._stale
+        ? `<div class="fx"><div class="fxh">Suggested fix</div>${old.map((o) => `<div class="o">- ${esc(o)}</div>`).join("")}${f.fix.split("\n").map((a) => `<div class="a">+ ${esc(a)}</div>`).join("")}</div><div><button class="btn" type="button" data-fix="${f._i}">Apply fix</button></div>` : "";
+      const where = f.line === f.end_line ? `line ${f.line}` : `lines ${f.line}–${f.end_line}`;
+      html += `<div class="cm"><div class="cmh"><span class="sev ${esc(f.severity)}">${esc(f.severity)}</span><span class="cmt">${esc(f.title)}</span><span class="cmw">${esc(f.agent)} · ${where}</span>${f._fixed ? '<span class="tag">Fixed</span>' : ""}</div><div class="cmb"><p>${esc(f.message)}</p>${f.evidence ? `<div class="ev"><b>Evidence</b><span>${esc(f.evidence)}</span></div>` : ""}${fx}</div></div>`;
+    });
+  });
+  $("#cv").innerHTML = html;
+
+  const phases = ["load file", "load tests", "collect tests"];
+  const ran = r.tests.filter((t) => !phases.includes(t.name)), ranPassed = ran.filter((t) => t.ok).length;
+  const written = (state.nodes.tests && state.nodes.tests.count) || "";
+  $("#testsMeta").textContent = r.tests.length ? `${written ? written + " written · " : ""}${ran.length} ran · ${ranPassed} passed · ${r.sandbox_mode}` : r.sandbox_mode;
+  $("#sandboxLog").textContent = r.sandbox_log || "No output.";
+  $("#tests").innerHTML = r.tests.length
+    ? r.tests.map((t) => `<li class="tp"><b class="${t.ok ? "pass" : "fail"}">${t.ok ? "PASS" : "FAIL"}</b><span class="tn">${esc(t.name)}</span>${t.ok ? "" : `<span class="te">${esc(t.error)}</span>`}</li>`).join("")
+    : `<li class="note">No tests ran for this file. See the Test writer line in the agent graph for the reason.</li>`;
+  $("#testSrc").textContent = r.test_source || "No tests generated.";
+  $("#rmMeta").textContent = r.removed.length ? `${r.removed.length} removed` : "";
+  $("#removed").innerHTML = r.removed.length
+    ? r.removed.map((x) => `<li${x.reason.startsWith("Verifier:") ? ' class="vr"' : ""}><s>${esc(x.title)}</s><div>${esc(x.agent)}${x.agent ? " · " : ""}${esc(x.reason)}</div></li>`).join("")
+    : `<li class="note">Nothing removed.</li>`;
+  $("#ctxMeta").textContent = r.context.length ? `${r.context.length} chunks` : "";
+  $("#context").innerHTML = r.context.length
+    ? r.context.map((c) => `<li class="ctx"><b>${esc(c.path)}:${c.start}-${c.end}</b><div>${esc(c.name)} · score ${esc(c.score)}</div></li>`).join("")
+    : `<li class="note">No repository context. Add a repo folder above, or review a GitHub PR, to give the agents related code.</li>`;
+  if (r.errors && r.errors.length) r.errors.forEach((e) => log("warning", e, "warn"));
+}
+
+$("#cv").addEventListener("click", (e) => {
+  const b = e.target.closest("[data-fix]"); if (!b) return;
+  const r = state.review, f = r.findings[Number(b.dataset.fix)]; if (!f || f._fixed) return;
+  const lines = state.code.replace(/\n$/, "").split("\n");
+  const add = f.fix.split("\n"), delta = add.length - (f.end_line - f.line + 1);
+  lines.splice(f.line - 1, f.end_line - f.line + 1, ...add);
+  r.findings.forEach((o) => {
+    if (o === f) return;
+    if (o.line > f.end_line) { o.line += delta; o.end_line += delta; }
+    else if (o.end_line >= f.line) o._stale = true;
+  });
+  f.end_line = f.line + add.length - 1; f._fixed = true;
+  state.code = lines.join("\n") + "\n"; code.value = state.code; saveDraft();
+  renderResults();
+});
+$("#rerun").addEventListener("click", () => { window.scrollTo({ top: 0, behavior: "smooth" }); startReview(); });
+$("#copy").addEventListener("click", async () => {
+  try { await navigator.clipboard.writeText(state.code); $("#copy").textContent = "Copied"; } catch (e) { $("#copy").textContent = "Copy failed"; }
+  setTimeout(() => { $("#copy").textContent = "Copy code"; }, 1500);
+});
+$("#run").addEventListener("click", startReview);
+$("#stop").addEventListener("click", () => { if (runId) api(`/api/reviews/${runId}/cancel`, { method: "POST" }).catch(() => {}); });
+
+async function loadHistory() {
+  try {
+    const rows = await api("/api/reviews");
+    $("#hist").innerHTML = rows.length ? rows.map((r) => {
+      const when = new Date(r.created * 1000).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+      return `<tr><td>${esc(when)}</td><td><button type="button" data-open="${esc(r.id)}">${esc(r.filename)}</button></td><td>${esc(r.source)}</td><td>${esc(r.risk || r.status)}</td><td class="num">${esc(r.comments)}</td><td class="num">${esc((r.seconds || 0).toFixed(1))}s</td></tr>`;
+    }).join("") : `<tr><td colspan="6" class="note">No reviews yet.</td></tr>`;
+  } catch (e) { /* history is optional */ }
+}
+$("#refreshHist").addEventListener("click", loadHistory);
+$("#hist").addEventListener("click", async (e) => {
+  const b = e.target.closest("[data-open]"); if (!b) return;
+  try {
+    const r = await api(`/api/reviews/${b.dataset.open}`);
+    if (!r.review) return;
+    code.value = r.code; fname.value = r.filename; saveDraft();
+    state = { nodes: {}, code: norm(r.code), name: r.filename, review: r.review };
+    renderNodes(); renderResults();
+    $("#results").scrollIntoView({ behavior: "smooth" });
+  } catch (err) { log("error", err.message, "error"); }
+});
+
+loadHealth();
+loadHistory();
+}

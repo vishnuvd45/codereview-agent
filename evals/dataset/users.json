@@ -1,0 +1,19 @@
+{
+  "id": "users",
+  "filename": "users.py",
+  "code": "import hashlib\n\n\ndef hash_password(password):\n    return hashlib.md5(password.encode()).hexdigest()\n\n\ndef is_admin(user):\n    return user[\"role\"] is \"admin\"\n\n\ndef find_user(users, email):\n    for u in users:\n        if u[\"email\"] == email:\n            return u\n",
+  "bugs": [
+    {
+      "match": "hashlib.md5(password",
+      "category": "security",
+      "line": 5,
+      "end_line": 5
+    },
+    {
+      "match": "user[\"role\"] is \"admin\"",
+      "category": "bug",
+      "line": 9,
+      "end_line": 9
+    }
+  ]
+}

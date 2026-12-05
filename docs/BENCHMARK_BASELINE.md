@@ -41,6 +41,7 @@ Eval suite: 12 files, 33 planted bugs, 2 traps, 3 clean files (`python evals/run
 
 | Mode | Recall | Precision | F1 | Hallucinations | False alarms on clean files |
 | --- | ---: | ---: | ---: | ---: | ---: |
+| static-only (2026-12-05, after Phases 2-5: + mypy, eslint, tsc, go vet) | 82% | 84% | 0.83 | 0 | 1 |
 | static-only (2026-12-04, after Phase 1) | 82% | 84% | 0.83 | 0 | 1 |
 | static-only (2026-12-04, before Phase 1) | 79% | 86% | 0.82 | 0 | 1 |
 
@@ -49,7 +50,9 @@ replaced by a stub that returns the same two hallucinations, misses the same bug
 Result: 10/10 target issues, 0 hallucinations, precision ≥ 80%, both hallucinations rejected with reasons.
 This measures the deterministic layers, not model quality.
 
-Test suite: 64 passed, 2 skipped (planned phases), on 2026-12-04.
+Test suite: 64 passed, 2 skipped (planned phases), on 2026-12-04. 114 passed, 0 skipped, on 2026-12-05 (after Phases 2-5).
+Environment for the 2026-12-05 row: Linux, Python 3.13, ruff 0.16.9, bandit, semgrep, mypy 2.3.1, radon 6.0.1,
+eslint 10.1.0, tsc 7.0.2, go 1.24.7. The code-quality agent adds no findings on any of the 12 eval files.
 
 ## C. Measurements still needed (on the laptop, with a real model)
 

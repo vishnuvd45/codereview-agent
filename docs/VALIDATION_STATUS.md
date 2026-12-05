@@ -36,9 +36,9 @@ Last updated: 2026-12-05.
 | GitHub App webhook | yes (signed payload tests) | pending |
 | Fix agent (reviewer fix first, fix model on failure, ≤3 attempts) | yes (stub models; `test_16`, `tests/test_fixes.py`) | pending — real 7B fix quality not measured |
 | Regression validation (patched copy, tests + static before/after) | yes — real ruff/bandit/radon and real local test runs | pending (Docker sandbox path) |
-| Fix approve / reject API, Fixes card in the UI | API yes (`tests/test_api.py`); UI written, not browser-tested | pending |
+| Fix approve / reject API, Fixes card in the UI | API yes (`tests/test_api.py`); UI checked in headless Chromium with stub-model data (renders, approve works, no JS errors) | pending |
 | Code quality agent (radon cc/mi, function size, dead code) | yes — real radon on real code | pending |
-| mypy / eslint / tsc / go vet with explicit tool status | yes — real tools in the cloud (mypy 1.x, eslint 10, tsc 7, go 1.2x) | pending (Windows: tools may be missing and are then reported unavailable) |
+| mypy / eslint / tsc / go vet with explicit tool status | yes — real tools in the cloud (mypy 2.3.1, eslint 10.1.0, tsc 7.0.2, go 1.24.7) | pending (Windows: tools may be missing and are then reported unavailable) |
 | Static-only benchmark after Phase 3 tools: 82% recall, 84% precision, 0 hallucinations | **measured** in the cloud 2026-12-05 (unchanged) | pending |
 | Repository index: symbols, imports, call graph, file-hash cache | yes — real files (`test_15`, `tests/test_phase3.py`) | pending — not run on a large real repo |
 | tree-sitter parsing (optional) | yes when `tree-sitter-language-pack` is installed; regex path also tested | pending |

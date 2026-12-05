@@ -8,6 +8,7 @@ from core.models import (CriticFinding, CriticResult, Finding, Plan, RawFinding,
                          TestResult, TestSuite)
 from core.sandbox import run_tests_report
 from core.static import analyze
+from core.testcheck import Verdict, Verdicts
 from core.verify import protect, verify
 from evals.run_evals import score_case
 
@@ -53,7 +54,7 @@ def test_critic_cannot_drop_tool_facts():
 def test_sandbox_runs_real_database_tests_and_reports_counts():
     report = run_tests_report(CODE, BANK_TESTS, module_name="bank_service", language="python")
     by = {t.name: t.ok for t in report.results}
-    assert report.written == 5 and len(report.results) == 5 and report.exit_code == 0
+    assert report.written == 5 and len(report.results) == 5 and report.exit_code == 1  # tests failed -> non-zero
     assert by == {"test_negative_transfer_rejected": False, "test_withdraw_more_than_balance": False,
                   "test_duplicate_username": False, "test_average_empty": False, "test_login": True}
 
@@ -75,11 +76,17 @@ def test_written_but_not_collected_is_reported():
 
 class BadRun:
     """Reproduces the reported real run: 2 hallucinations, missed bugs, critic dropping a real finding."""
+    judge_says = "source_bug"
 
     def __init__(self, role):
         self.model, self.usage = f"sim-{role}", Usage()
 
     def generate(self, prompt, schema):
+        if schema is Verdicts:
+            names = [n for n in ("test_negative_transfer_rejected", "test_withdraw_more_than_balance",
+                                 "test_duplicate_username") if n in prompt]
+            return Verdicts(verdicts=[Verdict(name=n, verdict=self.judge_says, reason="docstring: Amount must be positive")
+                                      for n in names])
         r, rep = ln("(amount, receiver),"), ln("report += str(i)")
         if schema is Plan:
             return Plan(purpose="bank service", risk_areas=["sql"])
@@ -112,3 +119,36 @@ def test_replay_of_bad_real_run_now_meets_targets():
     proofs = [f for f in review.findings if "failing test" in f.evidence]
     assert len(proofs) == 4  # every failing test is attached to the finding it proves
     assert sum(r.reason.startswith("Verifier:") for r in review.removed) == 2
+
+
+class BadRunWrongTests(BadRun):
+    judge_says = "invalid_test"
+
+
+def test_failing_tests_judged_invalid_are_never_used_as_proof():
+    review = run_review("bank_service.py", CODE, client=BadRunWrongTests)
+    outcomes = {t.name: t.outcome for t in review.tests}
+    assert outcomes["test_negative_transfer_rejected"] == "invalid_test"
+    assert outcomes["test_average_empty"] == "source_bug"  # crashed inside the code: proven without a judge
+    assert outcomes["test_login"] == "passed"
+    proofs = [f for f in review.findings if "failing test" in f.evidence]
+    assert [f.line for f in proofs] == [ln("return sum(balances) / len(balances)")]
+
+
+def test_counts_are_consistent():
+    review = run_review("bank_service.py", CODE, client=BadRun)
+    c = review.counts
+    assert c["final"] == len(review.findings)
+    assert c["total_raw"] == c["static"] + c["ai_raw"]
+    assert c["rejected_by_verifier"] == sum(r.reason.startswith("Verifier:") for r in review.removed)
+    assert c["total_raw"] - c["rejected_by_verifier"] - c["removed_by_critic"] - c["merged_duplicates"] + c["restored"] == c["final"]
+
+
+def test_every_finding_has_policy_fields():
+    review = run_review("bank_service.py", CODE, client=BadRun)
+    for f in review.findings:
+        assert f.id.startswith("CR-") and f.status in ("confirmed", "supported") and f.confidence
+    md5 = next(f for f in review.findings if "MD5" in f.title)
+    assert md5.cwe in ("CWE-327", "CWE-916") and md5.owasp.startswith("A02")  # tool-provided CWE wins and md5.severity == "high"
+    typehints = next(f for f in review.findings if "type hints" in f.title)
+    assert typehints.severity == "info"

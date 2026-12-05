@@ -33,7 +33,7 @@ def test_ui_and_health():
 
 def test_review_flow_with_events_and_history(monkeypatch, fake):
     monkeypatch.setattr(graph, "get_client", lambda r: FakeLLM(r, delay=0.05))
-    rid = client.post("/api/reviews", json={"filename": "helpers.py", "code": SAMPLE}).json()["id"]
+    rid = client.post("/api/reviews", json={"filename": "helpers.py", "code": SAMPLE, "mode": "deep"}).json()["id"]
     done = wait_done(rid)
     assert done["status"] == "done" and len(done["review"]["findings"]) == 3
 

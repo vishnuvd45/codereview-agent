@@ -69,7 +69,10 @@ Rules:
 - fix: ONLY the replacement code for lines line..end_line, with correct indentation. No explanations in fix.
   Use "" if the fix needs changes elsewhere.
 
-Answer with JSON: {{"findings": [{{"line", "end_line", "severity", "title", "message", "fix"}}]}}"""
+- quote: copy the exact code of the problem line from the listing, without the line number. It is used to
+  check your line number, and a finding whose quote is not in the file is discarded.
+
+Answer with JSON: {{"findings": [{{"quote", "line", "end_line", "severity", "title", "message", "fix"}}]}}"""
 
 
 TEST_FORMATS = {
@@ -137,13 +140,32 @@ Rules:
 Answer with JSON: {{"tests": "<test source code>"}}"""
 
 
+def test_repair_prompt(filename, language, code, tests, errors) -> str:
+    return f"""The tests you wrote for this file are invalid. Fix the TESTS (not the code under test).
+
+{file_block(filename, language, code)}
+
+Current tests:
+{tests}
+
+Problems found when validating or running them:
+{chr(10).join("- " + e for e in errors[:10])}
+
+Test format ({language}):
+{TEST_FORMATS.get(language, "")}
+
+Keep every valid test unchanged. Fix wrong names, missing imports, wrong argument counts and setup mistakes.
+Delete a test if you cannot make it correct. Answer with JSON: {{"tests": "<complete fixed test source>"}}"""
+
+
 def critic_prompt(filename, language, code, raw, tests, test_source, sandbox_note, facts=()) -> str:
     raw_json = [
         {"id": f"F{i + 1}", "agent": f.agent, "line": f.line, "end_line": f.end_line, "severity": f.severity,
-         "title": f.title, "message": f.message, "fix": f.fix}
+         "title": f.title, "message": f.message[:300], "fix": f.fix[:300]}
         for i, f in enumerate(raw)
     ]
-    test_json = [t.model_dump() for t in tests]
+    # compact: only failing tests, with their classified outcome (saves tokens)
+    test_json = [{"name": t.name, "outcome": t.outcome, "error": t.error[:200]} for t in tests if not t.ok]
     fact_json = [{"tool": f.agent.replace("Static: ", ""), "line": f.line, "title": f.title, "evidence": f.evidence}
                  for f in facts]
     return f"""You are the critic in a multi-agent code review. You decide what gets posted on the pull request.
@@ -153,9 +175,7 @@ def critic_prompt(filename, language, code, raw, tests, test_source, sandbox_not
 Facts from static analysis tools (always true; they are added to the review automatically, so do not
 repeat them, but use them to judge the AI findings): {fact_json}
 Raw findings from the AI specialists: {raw_json}
-Sandbox test results ({sandbox_note}): {test_json}
-Generated tests:
-{test_source or "none"}
+Failing sandbox tests ({sandbox_note} sandbox; outcome source_bug = proven bug, invalid_test = the test was wrong): {test_json}
 
 Rules:
 - Check every finding against the code. Keep only findings that are real, specific and correct.
@@ -166,15 +186,12 @@ Rules:
 - Remove a finding ONLY if it is wrong, a duplicate, or pure style. List every removed finding with a one-line reason.
 - Do NOT remove a real problem because it is minor or "fixable": give it severity low instead.
 - Performance problems are valid findings (agent "Performance"). Keep real ones.
-- A failing test that shows a real bug is strong evidence: put it in the evidence of the matching finding,
-  or add a new finding with agent "Test runner" if none covers it.
-- A failing test whose expectation is wrong is NOT a bug. A "load file" error caused by a missing
-  third-party package or library is an environment problem, NOT a bug. A "load tests" error means the
-  generated tests are broken: ignore them.
+- A test with outcome source_bug is strong evidence: put it in the evidence of the matching finding.
+- Tests with any other outcome (invalid_test, inconclusive, dependency, environment) are NOT evidence of a bug.
 - evidence: concrete proof (the code fragment, the failing test and its error, or where bad input comes from).
 - fix: ONLY the replacement code for lines line..end_line with correct indentation (no explanations), or "".
-- Keep the line numbers from the code listing. At most 10 kept findings, most severe first.
-- risk: high if any kept finding is high, otherwise medium if any is medium, otherwise low.
+- Keep the line numbers from the code listing and copy the problem line into "quote". At most 10 kept findings.
+- severity: critical, high, medium, low or info. risk: the worst severity among kept findings.
 
 Answer with JSON: risk, summary (2-3 sentences for the PR author), kept, removed."""
 
@@ -186,5 +203,5 @@ def single_agent_prompt(filename, language, code) -> str:
 
 {file_block(filename, language, code)}
 
-Use exact line numbers from the left column. No style advice. At most 8 findings.
-Answer with JSON: {{"findings": [{{"line", "end_line", "severity", "title", "message", "fix"}}]}}"""
+Use exact line numbers from the left column, and copy the problem line into "quote". No style advice. At most 8 findings.
+Answer with JSON: {{"findings": [{{"quote", "line", "end_line", "severity", "title", "message", "fix"}}]}}"""

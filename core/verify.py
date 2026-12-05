@@ -10,20 +10,24 @@ import re
 from core.models import Finding, RemovedFinding, TestResult
 
 CATEGORIES = [
-    ("sql", r"sql|inject.*quer|quer.*inject"),
+    ("unused", r"unused (import|variable)"),
+    ("typehint", r"type hint|annotation"),
+    ("sql", r"sql[ -]?injection|\bsql\b[^.]*\b(built|concaten|format|interpolat|string value)|"
+            r"inject\w*[^.]*\bquer|quer\w*[^.]*\binject|string-based query"),
     ("command", r"command injection|shell|os\.system|subprocess"),
+    ("path", r"path traversal|directory traversal"),
     ("secret", r"hard-?coded|secret|api key|credential|token in source|password in source"),
     ("hash", r"md5|sha-?1|weak hash|hashing"),
     ("sensitive", r"sensitive|pii|personal data|data exposure|exposes|leak(s|ed|ing)? (data|information)"),
     ("xss", r"xss|cross-site|innerhtml"),
     ("divzero", r"division by zero|divide by zero|zerodivision|divid\w* by (the )?(len|length|count|zero)"),
-    ("unused", r"unused (import|variable)"),
     ("eval", r"\beval\b|code execution"),
     ("deserialize", r"pickle|deserializ|yaml\.load"),
-    ("typehint", r"type hint|annotation"),
     ("resource", r"never closed|not closed|unclosed|leak(s|ed)? (resource|connection|file)|connection leak"),
     ("atomic", r"atomic|transaction|rollback|partial(ly)? (update|write)|inconsistent"),
+    ("unique", r"unique constraint|no unique|not unique|uniqueness"),
     ("duplicate", r"duplicate"),
+    ("quadratic", r"quadratic|o\(n\^?2\)|o\(n²\)|nested loop|membership test.*list"),
     ("validation", r"validat|negative (amount|value|number|transfer)|must be positive|not checked to be positive"),
     ("balance", r"balance|insufficient|overdraw|sufficient|stock|inventory"),
     ("strbuild", r"string built|concatenat|\+= in a loop|quadratic|string builder|join"),
@@ -31,7 +35,7 @@ CATEGORIES = [
 ]
 
 SQL_WORDS = re.compile(r"(?i)\b(select|insert|update|delete|where|values)\b")
-INTERPOLATION = re.compile(r"""f["'][^"'\n]*\{|["'`]\s*\+\s*[\w(]|[\w)]\s*\+\s*["'`]|["']\s*%\s*[\w(]|\.format\(|\$\{|["']\s*\.\s*\$""")
+INTERPOLATION = re.compile(r"""\bf"[^"\n]*\{|\bf'[^'\n]*\{|["'`]\s*\+\s*[\w(]|[\w)]\s*\+\s*["'`]|["']\s*%\s*[\w(]|\.format\(|\$\{|["']\s*\.\s*\$""")
 PLACEHOLDER = re.compile(r"""\?|%s|:\w+|\$\d""")
 SENSITIVE_NAMES = re.compile(r"(?i)pass|secret|token|key|ssn|social|credit|card|cvv|email|phone|address|birth|dob|"
                              r"salary|account|iban|auth|session|cookie|credential|private|medical|health")
@@ -53,8 +57,10 @@ def _window(lines: list[str], f: Finding, before: int = 2, after: int = 3) -> st
 
 def check(f: Finding, lines: list[str]) -> str | None:
     """None if the claim is supported; otherwise the reason it is rejected."""
-    if f.agent.startswith("Static:") or "test" in f.evidence.lower() and "fail" in f.evidence.lower():
+    if f.agent.startswith("Static:") or f.status == "confirmed":
         return None
+    if f.quote.startswith("__MISSING__"):
+        return f"the quoted code \"{f.quote[11:60]}\" is not in the file"
     exact = "\n".join(lines[f.line - 1:f.end_line])
     near = _window(lines, f)
     if not exact.strip():
@@ -91,15 +97,34 @@ def check(f: Finding, lines: list[str]) -> str | None:
     return None
 
 
+POSITIVE = {
+    "sql": lambda near: bool(SQL_WORDS.search(near) and INTERPOLATION.search(near)),
+    "command": lambda near: bool(SHELL_MARKS.search(near)),
+    "hash": lambda near: bool(re.search(r"(?i)md5|sha-?1\b", near)),
+    "eval": lambda near: bool(re.search(r"\beval\(|\bexec\(", near)),
+    "deserialize": lambda near: bool(re.search(r"pickle\.loads?|yaml\.load\(|unserialize\(|ObjectInputStream", near)),
+    "secret": lambda near: bool(re.search(r"(?i)(key|secret|token|passw\w*)\s*[:=]\s*[\"'][^\"'\s?%:$]{6,}", near)),
+    "divzero": lambda near: bool(re.search(r"/\s*(len\(|\w+\.length|count\(|\w+\.size\(|\w+\b)", near)),
+}
+
+
 def verify(findings: list[Finding], code: str) -> tuple[list[Finding], list[RemovedFinding]]:
+    """Reject unsupported claims; mark AI claims whose code shows the needed pattern as 'supported'."""
     lines = code.rstrip("\n").split("\n")
     kept, removed = [], []
     for f in findings:
         reason = check(f, lines)
         if reason:
+            f.status = "rejected"
             removed.append(RemovedFinding(agent=f.agent, title=f.title, reason=f"Verifier: {reason}"))
-        else:
-            kept.append(f)
+            continue
+        if f.quote.startswith("__MISSING__"):
+            f.quote = ""
+        if f.status == "unverified":
+            test = POSITIVE.get(category(f))
+            if test and test(_window(lines, f, 1, 2)):
+                f.status = "supported"
+        kept.append(f)
     return kept, removed
 
 
@@ -111,12 +136,12 @@ def _related(a: str, b: str) -> bool:
 def _covered(f: Finding, findings: list[Finding]) -> Finding | None:
     cat = category(f)
     words = set(re.findall(r"[a-z]{5,}", f.title.lower()))
-    names = set(re.findall(r"'(\w+)'", f.title))
+    names = set(re.findall(r"'([\w.]+)'", f.title))
     for g in findings:
         overlap = g.line - 2 <= f.end_line and f.line <= g.end_line + 2
         if not overlap:
             continue
-        gnames = set(re.findall(r"'(\w+)'", g.title))
+        gnames = set(re.findall(r"'([\w.]+)'", g.title))
         if names and gnames and not names & gnames:
             continue  # about different things (e.g. unused 'os' vs unused 'json')
         gcat = category(g)
@@ -161,7 +186,7 @@ def attach_test_evidence(findings: list[Finding], tests: list[TestResult], test_
     """A failing test without a line number becomes evidence on the finding about the same function and issue."""
     funcs = _functions(code)
     for t in tests:
-        if t.ok or t.name in ("load file", "load tests", "collect tests") or t.error.startswith("not run"):
+        if t.ok or t.outcome != "source_bug":
             continue
         if any(t.name in f.evidence for f in findings):
             continue
@@ -179,6 +204,7 @@ def attach_test_evidence(findings: list[Finding], tests: list[TestResult], test_
                 best, best_score = f, score
         if best is not None and best_score > 1:
             best.evidence = (best.evidence + "; " if best.evidence else "") + f"failing test {t.name}: {t.error}"
+            best.status = "confirmed"
 
 
 def summarize(findings: list[Finding], rejected: int, tests: list[TestResult]) -> str:
@@ -186,13 +212,16 @@ def summarize(findings: list[Finding], rejected: int, tests: list[TestResult]) -
     if not findings:
         text = "No problems found."
     else:
-        counts = {s: sum(f.severity == s for f in findings) for s in ("high", "medium", "low")}
+        counts = {s: sum(f.severity == s for f in findings) for s in ("critical", "high", "medium", "low", "info")}
         parts = [f"{n} {s}" for s, n in counts.items() if n]
         top = [f.title for f in findings[:3]]
         text = f"{len(findings)} issues ({', '.join(parts)}). Most important: " + "; ".join(top) + "."
-    failing = [t for t in tests if not t.ok and t.name not in ("load file", "load tests", "collect tests")]
-    if failing:
-        text += f" {len(failing)} generated test{'s' if len(failing) != 1 else ''} failed, confirming real bugs."
+    bugs = [t for t in tests if t.outcome == "source_bug"]
+    bad = [t for t in tests if t.outcome in ("invalid_test", "inconclusive")]
+    if bugs:
+        text += f" {len(bugs)} generated test{'s' if len(bugs) != 1 else ''} failed because of the code, confirming real bugs."
+    if bad:
+        text += f" {len(bad)} failing test{'s were' if len(bad) != 1 else ' was'} judged invalid or inconclusive and not used as proof."
     if rejected:
         text += f" The verifier rejected {rejected} AI claim{'s' if rejected != 1 else ''} the code does not support."
     return text
@@ -212,20 +241,23 @@ def protect(kept: list[Finding], static: list[Finding], tests: list[TestResult],
             match.evidence = f"{match.evidence}; {f.evidence}"
     n = len(code.rstrip("\n").split("\n"))
     for t in tests:
-        if t.ok or t.name in ("load file", "load tests") or t.error.startswith("not run"):
+        if t.ok or t.outcome != "source_bug":
             continue
         m = re.search(r"line (\d+)\)", t.error)
         if not m:
             continue
         ln = min(max(1, int(m.group(1))), n)
         probe = Finding(agent="Test runner", line=ln, end_line=ln, severity="medium", title=f"Test {t.name} fails",
-                        message=t.error, evidence=f"failing test {t.name}: {t.error}")
+                        message=t.error, evidence=f"failing test {t.name}: {t.error}", status="confirmed",
+                        rule_id="sandbox-test")
         match = _covered(probe, out)
         if match is None:
             out.append(probe)
-        elif t.name not in match.evidence:
-            match.evidence = (match.evidence + "; " if match.evidence else "") + f"failing test {t.name}: {t.error}"
+        else:
+            if t.name not in match.evidence:
+                match.evidence = (match.evidence + "; " if match.evidence else "") + f"failing test {t.name}: {t.error}"
+            match.status = "confirmed"
     if test_source:
         attach_test_evidence(out, tests, test_source, code)
-    sev = {"high": 0, "medium": 1, "low": 2}
-    return sorted(out, key=lambda f: (sev[f.severity], f.line))
+    from core.policy import SEV_ORDER
+    return sorted(out, key=lambda f: (SEV_ORDER[f.severity], f.line))

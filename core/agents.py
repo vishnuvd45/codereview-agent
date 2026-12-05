@@ -3,7 +3,7 @@ import re
 
 from core.models import CriticFinding, Finding, RawFinding
 
-SEV_ORDER = {"high": 0, "medium": 1, "low": 2}
+from core.policy import SEV_ORDER, overall_risk as _policy_risk  # noqa: E402
 NUM_PREFIX = re.compile(r"^\s*\d+\|\s?")
 CODE_CHARS = set("()=[]{}'\"_.,+-*/<>%#@")
 
@@ -32,8 +32,21 @@ def _clean_fix(fix: str, original: list[str]) -> str:
     return fixed
 
 
+def anchor_line(quote: str, reported: int, src: list[str]) -> int | None:
+    """Find the line the model quoted, closest to the line it reported. None if the quote is not in the file."""
+    q = NUM_PREFIX.sub("", quote or "").strip()
+    if len(q) < 3:
+        return reported
+    exact = [i + 1 for i, l in enumerate(src) if l.strip() == q]
+    partial = [i + 1 for i, l in enumerate(src) if len(q) >= 8 and q in l]
+    hits = exact or partial
+    if not hits:
+        return None
+    return min(hits, key=lambda i: abs(i - reported))
+
+
 def clean_findings(raw: list[RawFinding | CriticFinding], code: str, agent: str | None = None) -> list[Finding]:
-    """Clamp line numbers to the file, drop empty or duplicate findings, sort by severity."""
+    """Anchor line numbers to the quoted code, clamp to the file, drop empty or duplicate findings."""
     src = code.rstrip("\n").split("\n")
     n = len(src)
     out: list[Finding] = []
@@ -43,6 +56,11 @@ def clean_findings(raw: list[RawFinding | CriticFinding], code: str, agent: str 
             continue
         start = max(1, min(n, int(f.line or 1)))
         end = max(start, min(n, int(f.end_line or start)))
+        quote = getattr(f, "quote", "") or ""
+        anchored = anchor_line(quote, start, src)
+        missing_quote = anchored is None
+        if anchored and anchored != start:
+            end, start = min(n, end + anchored - start), anchored
         if end - start > 40:  # a "finding" spanning a whole file is not a line comment
             end = start
         key = (start, f.title.strip().lower())
@@ -55,14 +73,11 @@ def clean_findings(raw: list[RawFinding | CriticFinding], code: str, agent: str 
             title=f.title.strip()[:100], message=f.message.strip(),
             evidence=getattr(f, "evidence", "") or "",
             fix=_clean_fix(f.fix, src[start - 1:end]),
+            quote="__MISSING__" + quote if missing_quote else quote.strip(),
         ))
     out.sort(key=lambda x: (SEV_ORDER[x.severity], x.line))
     return out
 
 
 def overall_risk(findings: list[Finding]) -> str:
-    if any(f.severity == "high" for f in findings):
-        return "high"
-    if any(f.severity == "medium" for f in findings):
-        return "medium"
-    return "low"
+    return _policy_risk(findings)

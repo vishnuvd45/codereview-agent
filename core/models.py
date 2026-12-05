@@ -7,7 +7,11 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-Severity = Literal["high", "medium", "low"]
+Severity = Literal["critical", "high", "medium", "low", "info"]
+Confidence = Literal["high", "medium", "low"]
+# confirmed: proven by a tool rule or a failing test | supported: the code shows the pattern the claim needs
+# unverified: an AI claim with no independent evidence | rejected: the code contradicts the claim
+Status = Literal["confirmed", "supported", "unverified", "rejected"]
 
 
 # ---------- what the LLM returns ----------
@@ -26,6 +30,7 @@ class Plan(BaseModel):
 
 
 class RawFinding(BaseModel):
+    quote: str = Field(default="", description="The exact code of the problem line, copied from the listing WITHOUT the line number")
     line: int = Field(description="First line of the problem, from the numbered listing")
     end_line: int = Field(description="Last line of the problem (same as line for one line)")
     severity: Severity
@@ -72,6 +77,14 @@ class Finding(BaseModel):
     message: str
     evidence: str = ""
     fix: str = ""
+    id: str = ""
+    category: str = "other"
+    confidence: Confidence = "medium"
+    status: Status = "unverified"
+    rule_id: str = ""
+    cwe: str = ""
+    owasp: str = ""
+    quote: str = ""
 
 
 class TestResult(BaseModel):
@@ -79,6 +92,9 @@ class TestResult(BaseModel):
     name: str
     ok: bool
     error: str = ""
+    # passed | source_bug | invalid_test | environment | dependency | timeout | skipped | inconclusive
+    outcome: str = ""
+    reason: str = ""
 
 
 class ContextChunk(BaseModel):
@@ -102,6 +118,9 @@ class Review(BaseModel):
     test_source: str = ""
     sandbox_mode: str = "off"
     sandbox_log: str = ""
+    mode: str = "standard"
+    agents_run: list[str] = Field(default_factory=list)
+    counts: dict[str, int] = Field(default_factory=dict)
     static_tools: list[str] = Field(default_factory=list)
     profile: dict[str, dict] = Field(default_factory=dict)
     context: list[ContextChunk] = Field(default_factory=list)

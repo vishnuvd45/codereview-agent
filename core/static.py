@@ -34,9 +34,11 @@ def tools_available() -> dict[str, bool]:
     return {t: bool(shutil.which(t)) for t in ("ruff", "bandit", "semgrep")}
 
 
-def _f(tool, line, end, sev, title, message, evidence, fix="") -> Finding:
+def _f(tool, line, end, sev, title, message, evidence, fix="", rule_id="", cwe="") -> Finding:
+    # tool rules are confirmed facts; built-in heuristic rules are strong evidence ("supported")
+    status = "supported" if tool == "rules" else "confirmed"
     return Finding(agent=f"Static: {tool}", line=line, end_line=max(line, end), severity=sev, title=title,
-                   message=message, evidence=evidence, fix=fix)
+                   message=message, evidence=evidence, fix=fix, status=status, rule_id=rule_id, cwe=cwe)
 
 
 # ---------------- external tools ----------------
@@ -72,17 +74,40 @@ def run_ruff(path: Path) -> list[Finding]:
             ann.append(row)
             continue
         sev = RUFF_SEVERITY.get(code, "medium" if code.startswith("B") else "low")
-        title = RUFF_TITLES.get(code, d["message"].split(".")[0][:70])
+        title = RUFF_TITLES.get(code, re.split(r"\.(\s|$)", d["message"])[0][:70])
         name = re.search(r"`([^`]+)`", d["message"])
         if name and code in ("F401", "F841", "F821", "F811"):
             title = f"{title} '{name.group(1).split('.')[-1]}'"
         findings.append(_f("ruff", row, d.get("end_location", {}).get("row", row), sev, title, d["message"],
-                           f"ruff {code}: {d['message']}"))
+                           f"ruff {code}: {d['message']}", rule_id=f"ruff:{code}"))
     if ann:  # one finding, not one per argument
         findings.append(_f("ruff", min(ann), min(ann), "low", "Missing type hints",
                            f"{len(ann)} function arguments or return values have no type hints, which makes "
                            "the code harder to check and maintain.", f"ruff ANN rules: {len(ann)} missing annotations"))
     return findings
+
+
+IDENTITY_COL = re.compile(r"(?i)^(user_?name|login|e?mail|email_address|handle|slug|sku|code|account(_?(no|number|id))?|"
+                          r"phone|external_id|uuid|name|nickname|title)$")
+SQL_TEXT = re.compile(r"(?i)\b(select|insert|update|delete|where|values|from|set)\b")
+PLACEHOLDER_VALUES = {"?", "%s", "", "password", "passwd", "pwd", "pass", "secret", "token", "password_hash",
+                      "hashed_password", "new_password", "old_password", "none", "null"}
+
+
+def looks_like_placeholder_secret(value: str) -> bool:
+    """SQL text, column names and placeholders are not hardcoded credentials."""
+    v = value.strip()
+    return (v.lower() in PLACEHOLDER_VALUES or bool(SQL_TEXT.search(v)) or v.startswith((":", "$", "{", "%("))
+            or bool(re.fullmatch(r"[A-Z_][A-Z0-9_]*", v)) or len(v) < 4)
+
+
+def _bandit_false_positive(r: dict) -> bool:
+    if r.get("test_id") in ("B105", "B106", "B107"):
+        m = re.search(r"Possible hardcoded password: '(.*)'", r.get("issue_text", ""))
+        line = r.get("code", "")
+        if (m and looks_like_placeholder_secret(m.group(1))) or SQL_TEXT.search(line) and re.search(r"[\"'].*\b(where|set|values)\b", line, re.I):
+            return True
+    return False
 
 
 def run_bandit(path: Path) -> list[Finding]:
@@ -94,8 +119,9 @@ def run_bandit(path: Path) -> list[Finding]:
     sev = {"HIGH": "high", "MEDIUM": "medium", "LOW": "low"}
     return [_f("bandit", r["line_number"], (r.get("line_range") or [r["line_number"]])[-1],
                sev.get(r["issue_severity"], "medium"), r["issue_text"].split(".")[0][:80], r["issue_text"],
-               f"bandit {r['test_id']} ({r['test_name']}), confidence {r['issue_confidence'].lower()}")
-            for r in items]
+               f"bandit {r['test_id']} ({r['test_name']}), confidence {r['issue_confidence'].lower()}",
+               rule_id=f"bandit:{r['test_id']}", cwe=f"CWE-{r['issue_cwe']['id']}" if r.get("issue_cwe") else "")
+            for r in items if not _bandit_false_positive(r)]
 
 
 def run_semgrep(path: Path) -> list[Finding]:
@@ -110,7 +136,8 @@ def run_semgrep(path: Path) -> list[Finding]:
     sev = {"ERROR": "high", "WARNING": "medium", "INFO": "low"}
     return [_f("semgrep", r["start"]["line"], r["end"]["line"], sev.get(r["extra"].get("severity"), "medium"),
                r["extra"].get("metadata", {}).get("title", r["check_id"].split(".")[-1].replace("-", " ")),
-               r["extra"]["message"], f"semgrep rule {r['check_id'].split('.')[-1]}") for r in items]
+               r["extra"]["message"], f"semgrep rule {r['check_id'].split('.')[-1]}",
+               rule_id=f"semgrep:{r['check_id'].split('.')[-1]}") for r in items]
 
 
 # ---------------- built-in rules ----------------
@@ -118,7 +145,7 @@ def run_semgrep(path: Path) -> list[Finding]:
 SECRET = re.compile(r"""(?i)\b\w*(api[_-]?key|secret|token|passw(?:or)?d|pwd|credential)\w*\s*[:=]\s*["']([^"'\s]{6,})["']""")
 WEAK_HASH = re.compile(r"""(?i)(hashlib\.(md5|sha1)\b|createHash\(\s*["'](md5|sha1)|getInstance\(\s*"(MD5|SHA-?1)"|\bmd5\(|\bsha1\()""")
 SQL_KW = re.compile(r"""(?i)["'`][^"'`]*\b(select\s.+\bfrom|insert\s+into|update\s+\w+\s+set|delete\s+from)\b""")
-SQL_INTERP = re.compile(r"""f["'][^"']*\{|["'`]\s*\+\s*\w|\w\s*\+\s*["'`]|%\s*\(?\w|\.format\(|\$\{""")
+SQL_INTERP = re.compile(r"""\bf"[^"\n]*\{|\bf'[^'\n]*\{|["'`]\s*\+\s*\w|\w\s*\+\s*["'`]|%\s*\(?\w|\.format\(|\$\{""")
 SHELL = re.compile(r"""shell\s*=\s*True|os\.system\(|child_process|\bexecSync\(|Runtime\.getRuntime\(\)\.exec|\bsystem\(|\bpassthru\(|\bshell_exec\(""")
 EVAL = re.compile(r"""(?<![\w.])eval\(""")
 LOOP = re.compile(r"""^\s*(for|while)\b|\bforEach\(""")
@@ -135,7 +162,9 @@ def _rules_any_language(lines: list[str], language: str) -> list[Finding]:
         if s.startswith(("#", "//", "*", "/*")):
             continue
         m = SECRET.search(line)
-        if m and not re.search(r"(?i)example|changeme|your[_-]|xxx|<.*>|\{\{", m.group(2)):
+        inside_string = m and line[:m.start()].count('"') % 2 == 1 or m and line[:m.start()].count("'") % 2 == 1
+        if (m and not inside_string and not looks_like_placeholder_secret(m.group(2))
+                and not re.search(r"(?i)example|changeme|your[_-]|xxx|<.*>|\{\{", m.group(2))):
             out.append(_f("rules", i, i, "high", "Hardcoded secret",
                           "A secret is written in the source code. Anyone with access to the repo can read it, "
                           "and it stays in git history.", f"line {i} assigns a literal to '{m.group(1)}'"))
@@ -257,6 +286,62 @@ def _rules_python(code: str, lines: list[str]) -> list[Finding]:
                           "fails, the earlier change is kept and the data becomes inconsistent.",
                           f"{len(writes)} writes, {commits} commits, no transaction/rollback in {fn.name}()"))
 
+    # lookup columns (WHERE col = ?) that are inserted but have no UNIQUE constraint
+    for t in re.finditer(r"(?is)create\s+table\s+(?:if\s+not\s+exists\s+)?(\w+)\s*\((.*?)\)\s*[\"']", code):
+        table, cols = t.group(1), t.group(2)
+        unique_cols = set()
+        for col_def in re.split(r",(?![^()]*\))", cols):
+            cd = col_def.strip()
+            m = re.match(r"(\w+)\s+\w+.*\b(unique|primary\s+key)\b", cd, re.I)
+            if m:
+                unique_cols.add(m.group(1).lower())
+            mu = re.match(r"(?i)(?:constraint\s+\w+\s+)?(?:unique|primary\s+key)\s*\(([^)]*)\)", cd)
+            if mu:
+                unique_cols |= {c.strip().lower() for c in mu.group(1).split(",")}
+        lookups = {c.lower() for c in re.findall(rf"(?is)from\s+{table}\b[^\"']*?where\s+(\w+)\s*=", code)}
+        lookups |= {c.lower() for c in re.findall(rf"(?is)update\s+{table}\b[^\"']*?where\s+(\w+)\s*=", code)}
+        for col in sorted(lookups - unique_cols):
+            if not IDENTITY_COL.search(col) or not re.search(rf"(?i)\b{col}\b\s+\w+", cols):
+                continue
+            ln = code[:t.start()].count("\n") + 1
+            out.append(_f("rules", ln, ln, "medium", f"No UNIQUE constraint on '{table}.{col}'",
+                          f"Rows are looked up by '{col}' (WHERE {col} = ...), but the column has no UNIQUE constraint. "
+                          f"Two rows with the same {col} can exist, so lookups and updates can hit the wrong or several "
+                          "rows. A check in code is not enough under concurrent requests; add UNIQUE in the schema.",
+                          f"CREATE TABLE {table} declares no UNIQUE/PRIMARY KEY on '{col}'; queries filter by it"))
+
+    # quadratic work: nested loops over collections, or list membership / list.count inside a loop
+    for fn in funcs:
+        for loop in [n for n in ast.walk(fn) if isinstance(n, (ast.For, ast.While))]:
+            inner = [n for n in ast.walk(loop) if n is not loop and isinstance(n, (ast.For, ast.comprehension))]
+            outer_iter = getattr(loop, "iter", None)
+            for n in inner:
+                it = n.iter
+                if (isinstance(outer_iter, (ast.Name, ast.Attribute, ast.Call)) and isinstance(it, (ast.Name, ast.Attribute, ast.Call))
+                        and not (isinstance(it, ast.Call) and getattr(it.func, "id", "") == "range" and it.args
+                                 and isinstance(it.args[-1], ast.Constant))):
+                    out.append(_f("rules", loop.lineno, n.lineno if hasattr(n, "lineno") else loop.lineno, "low",
+                                  "Quadratic time: nested loops over collections",
+                                  f"'{fn.name}' loops over a collection inside another loop, which is O(n²). For large "
+                                  "inputs use a set or dict lookup, or sort once.",
+                                  f"nested loop at lines {loop.lineno} and {getattr(n, 'lineno', loop.lineno)} in {fn.name}()"))
+                    break
+            for n in ast.walk(loop):
+                if isinstance(n, ast.Compare) and any(isinstance(op, (ast.In, ast.NotIn)) for op in n.ops):
+                    target = n.comparators[0]
+                    if isinstance(target, ast.Name) and re.search(rf"\b{target.id}\s*=\s*\[", body_of(fn)):
+                        out.append(_f("rules", n.lineno, n.lineno, "low", "Quadratic time: list membership in a loop",
+                                      f"'{target.id}' is a list, so '{ast.unparse(n)[:40]}' scans it on every iteration "
+                                      "(O(n²) overall). Use a set for membership checks.",
+                                      f"line {n.lineno}: membership test on list '{target.id}' inside a loop in {fn.name}()"))
+                        break
+                if (isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr in ("count", "index", "remove")
+                        and isinstance(n.func.value, ast.Name) and re.search(rf"\b{n.func.value.id}\s*=\s*\[|{n.func.value.id}\s*:\s*list", body_of(fn))):
+                    out.append(_f("rules", n.lineno, n.lineno, "low", f"Quadratic time: list.{n.func.attr}() in a loop",
+                                  f"list.{n.func.attr}() scans the whole list and runs on every iteration (O(n²)).",
+                                  f"line {n.lineno}: {n.func.value.id}.{n.func.attr}() inside a loop in {fn.name}()"))
+                    break
+
     # INSERT into a table that has no UNIQUE key, with no existence check first
     for t in re.finditer(r"(?is)create\s+table\s+(?:if\s+not\s+exists\s+)?(\w+)\s*\((.*?)\)\s*[\"']", code):
         table, cols = t.group(1), t.group(2)
@@ -290,10 +375,10 @@ def _dedupe(findings: list[Finding]) -> list[Finding]:
     out: list[Finding] = []
     for f in findings:
         cat = category(f)
-        names = set(re.findall(r"'(\w+)'", f.title))
+        names = set(re.findall(r"'([\w.]+)'", f.title))
 
         def same_thing(g):
-            other = set(re.findall(r"'(\w+)'", g.title))
+            other = set(re.findall(r"'([\w.]+)'", g.title))
             return not (names and other and not names & other)
         dup = any(abs(f.line - g.line) <= 1 and same_thing(g) and (f.title == g.title or (cat != "other" and cat == category(g)))
                   for g in out)
@@ -329,5 +414,11 @@ def analyze(filename: str, language: str, code: str) -> tuple[list[Finding], lis
     used.append("rules")
     rank = {"Static: bandit": 0, "Static: semgrep": 1, "Static: ruff": 2, "Static: rules": 3}
     findings = _dedupe(sorted(found, key=lambda f: (rank.get(f.agent, 9), f.line)))
-    findings.sort(key=lambda f: ({"high": 0, "medium": 1, "low": 2}[f.severity], f.line))
+    from core.policy import SEV_ORDER
+    findings.sort(key=lambda f: (SEV_ORDER[f.severity], f.line))
+    for f in findings:
+        if f.agent == "Static: ruff" and not f.rule_id:
+            f.rule_id = "ruff:ANN"
+        if f.agent == "Static: rules" and not f.rule_id:
+            f.rule_id = "rules:" + re.sub(r"[^a-z0-9]+", "-", re.sub(r"'[^']*'", "", f.title.lower())).strip("-")
     return findings, used

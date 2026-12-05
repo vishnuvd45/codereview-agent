@@ -9,10 +9,11 @@ import json
 import sys
 from pathlib import Path
 
-from core.graph import run_review
+from core.graph import Options, run_review
 from core.llm import LLMError
 
-C = {"high": "\033[91m", "medium": "\033[93m", "low": "\033[96m", "dim": "\033[2m", "b": "\033[1m", "x": "\033[0m"}
+C = {"critical": "\033[95m", "high": "\033[91m", "medium": "\033[93m", "low": "\033[96m", "info": "\033[37m",
+     "dim": "\033[2m", "b": "\033[1m", "x": "\033[0m"}
 
 
 def main() -> int:
@@ -20,6 +21,7 @@ def main() -> int:
     ap.add_argument("file")
     ap.add_argument("--repo", help="repository folder for RAG context")
     ap.add_argument("--json", action="store_true", help="print the review as JSON")
+    ap.add_argument("--mode", choices=["fast", "standard", "deep"], default="standard")
     args = ap.parse_args()
 
     path = Path(args.file)
@@ -38,7 +40,7 @@ def main() -> int:
             print(f"{C['dim']}  {e['node']:<12} {e['status']:<6} {extra}{C['x']}")
 
     try:
-        review = run_review(name, code, repo_dir=args.repo, emit=emit)
+        review = run_review(name, code, repo_dir=args.repo, emit=emit, options=Options(mode=args.mode))
     except LLMError as e:
         print(f"LLM error: {e}", file=sys.stderr)
         return 1
@@ -67,7 +69,7 @@ def main() -> int:
         for t in review.tests:
             if not t.ok:
                 print(f"  FAIL {t.name}: {t.error}")
-    return 1 if review.risk == "high" else 0
+    return 1 if review.risk in ("critical", "high") else 0
 
 
 if __name__ == "__main__":

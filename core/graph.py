@@ -21,7 +21,7 @@ from typing import Annotated, Callable, TypedDict
 from langgraph.graph import END, START, StateGraph
 
 from app.config import get_settings
-from core import prompts, rag, sandbox, static, verify
+from core import policy, prompts, rag, sandbox, static, supervisor, testcheck, verify
 from core.agents import clean_findings, overall_risk
 from core.code_utils import language_of, line_count
 from core.llm import LLMClient, get_client, model_for
@@ -38,6 +38,7 @@ class Cancelled(Exception):
 
 @dataclass
 class Options:
+    mode: str = "standard"   # fast | standard | deep (see core/supervisor.py)
     use_rag: bool = True
     use_tests: bool = True
     use_critic: bool = True
@@ -69,6 +70,7 @@ class State(TypedDict, total=False):
     tests: list[TestResult]
     sandbox_mode: str
     sandbox_log: str
+    selected: list[str]
     review: Review
     errors: Annotated[list[str], operator.add]
     timings: Annotated[dict, _merge]
@@ -149,16 +151,32 @@ def static_node(state: State, config) -> dict:
 
 
 def planner_node(state: State, config) -> dict:
+    """Supervisor: chooses the agents for this review; in deep mode also asks the planner model for a brief."""
     def work():
-        p = prompts.planner_prompt(state["filename"], state["language"], state["code"], state.get("context"))
-        cl = _rt(config).client("planner")
-        plan = cl.generate(p, Plan)
-        _log(config, "planner", plan.purpose)
-        if plan.risk_areas:
-            _log(config, "planner", "risk areas: " + ", ".join(plan.risk_areas[:5]))
-        return {"plan": plan, "_count": f"{len(plan.risk_areas[:5])} areas", "_profile": _stats(cl)}
+        rt = _rt(config)
+        sp = supervisor.plan(state["code"], state["language"], rt.options.mode)
+        if not rt.options.use_tests:
+            sp.agents = [a for a in sp.agents if a not in ("tests", "judge")]
+        if not rt.options.use_critic:
+            sp.agents = [a for a in sp.agents if a != "critic"]
+        _log(config, "supervisor", f"{sp.mode} mode · {sp.complexity} file ({sp.lines} lines) · agents: "
+             f"{', '.join(a for a in sp.agents if a != 'judge')} · ~{sp.model_calls} model calls")
+        for agent, why in sp.reasons.items():
+            if why.startswith("skipped"):
+                _log(config, "supervisor", f"{agent}: {why}")
+        out = {"selected": sp.agents, "plan": None, "_count": f"{len(sp.agents)} agents"}
+        if "planner" in sp.agents:
+            cl = rt.client("planner")
+            out["plan"] = cl.generate(prompts.planner_prompt(state["filename"], state["language"], state["code"],
+                                                             state.get("context")), Plan)
+            _log(config, "planner", out["plan"].purpose)
+            out["_profile"] = _stats(cl)
+        else:
+            out["_note"] = f"{sp.mode} mode · planned without a model call"
+        return out
     out = _run(config, "planner", work)
     out.setdefault("plan", None)
+    out.setdefault("selected", ["bug", "critic"])
     return out
 
 
@@ -167,11 +185,16 @@ def make_specialist(kind: str):
 
     def node(state: State, config) -> dict:
         def work():
-            p = prompts.specialist_prompt(kind, state["filename"], state["language"], state["code"],
-                                          state.get("plan"), state.get("context"))
-            cl = _rt(config).client("specialist")
+            rt = _rt(config)
+            if kind not in state.get("selected", []):
+                return {"_status": "skip", "_note": "not needed for this file (supervisor)"}
+            combined = rt.options.mode == "fast" and kind == "bug"
+            p = (prompts.single_agent_prompt(state["filename"], state["language"], state["code"]) if combined else
+                 prompts.specialist_prompt(kind, state["filename"], state["language"], state["code"],
+                                           state.get("plan"), state.get("context")))
+            cl = rt.client("specialist")
             res = cl.generate(p, SpecialistResult)
-            found = clean_findings(res.findings, state["code"], agent=name)
+            found = clean_findings(res.findings, state["code"], agent="Reviewer" if combined else name)
             _log(config, kind, " · ".join(f"L{f.line} {f.title}" for f in found) or "no findings")
             return {"findings": found, "_count": f"{len(found)} finding{'s' if len(found) != 1 else ''}",
                     "_profile": _stats(cl)}
@@ -183,10 +206,10 @@ def test_writer_node(state: State, config) -> dict:
     def work():
         rt = _rt(config)
         lang = state["language"]
-        if not rt.options.use_tests:
-            return {"test_source": "", "_status": "skip", "_note": "tests disabled"}
         if lang not in sandbox.SUPPORTED or sandbox.mode_for(lang) == "off":
             return {"test_source": "", "_status": "skip", "_note": sandbox.why_off(lang)}
+        if "tests" not in state.get("selected", []):
+            return {"test_source": "", "_status": "skip", "_note": "not run in this mode"}
         cl = rt.client("tests")
         suite = cl.generate(
             prompts.test_writer_prompt(state["filename"], lang, state["code"], state.get("plan")), TestSuite)
@@ -198,26 +221,57 @@ def test_writer_node(state: State, config) -> dict:
     return out
 
 
+MAX_TEST_REPAIRS = 2
+
+
 def sandbox_node(state: State, config) -> dict:
+    """Validate the generated tests, run them, repair broken tests (max 2 tries), classify every failure."""
     def work():
-        if not state.get("test_source"):
+        rt = _rt(config)
+        tests_src = state.get("test_source") or ""
+        if not tests_src:
             return {"tests": [], "sandbox_mode": "off", "sandbox_log": "", "_status": "skip", "_note": "no tests to run"}
+        lang, code = state["language"], state["code"]
         module = state["filename"].replace("\\", "/").rsplit("/", 1)[-1].rsplit(".", 1)[0]
-        report = sandbox.run_tests_report(state["code"], state["test_source"], state.get("repo_dir"), module,
-                                          language=state["language"])
+        log_parts, attempts = [], 0
+        while True:
+            problems = []
+            if lang == "python":
+                tests_src, problems = testcheck.prepare_python(code, tests_src)
+            report = sandbox.run_tests_report(code, tests_src, state.get("repo_dir"), module, language=lang)
+            log_parts.append(f"--- attempt {attempts + 1} (exit code {report.exit_code})\n{report.log}")
+            errors = testcheck.needs_repair(report.results, problems)
+            if not errors or attempts >= MAX_TEST_REPAIRS:
+                break
+            attempts += 1
+            _log(config, "tests", f"generated tests are invalid ({'; '.join(errors)[:200]}): repair {attempts}/{MAX_TEST_REPAIRS}", "warn")
+            fixed = rt.client("tests").generate(prompts.test_repair_prompt(state["filename"], lang, code, tests_src,
+                                                                           errors), TestSuite)
+            tests_src = fixed.tests
         results = report.results
+        testcheck.classify(results, code)
+        unsure = [r for r in results if r.outcome == "inconclusive"]
+        if unsure and "judge" in state.get("selected", []):
+            items = [(r, verify._test_body(tests_src, r.name)) for r in unsure]
+            try:
+                verdicts = rt.client("critic").generate(testcheck.judge_prompt(state["filename"], code, items),
+                                                        testcheck.Verdicts)
+                testcheck.apply_verdicts(results, verdicts)
+            except Exception as e:  # the judge is optional; failures stay inconclusive
+                _log(config, "judge", f"test judge failed: {str(e)[:150]}", "warn")
+        counts = testcheck.outcome_counts(results)
         ran = [r for r in results if r.name not in sandbox.PHASES]
-        failed = [r for r in ran if not r.ok]
-        phase_errors = [r for r in results if r.name in sandbox.PHASES]
-        if report.log:
-            _log(config, "sandbox", "output: " + " | ".join(report.log.splitlines()[-4:])[:300])
-        _log(config, "sandbox", f"[{report.mode}] {report.written} written · {len(ran)} ran · "
-             f"{len(ran) - len(failed)} passed · {len(failed)} failed · exit code {report.exit_code}",
-             "warn" if failed or phase_errors else "info")
-        for r in phase_errors + failed:
-            _log(config, "sandbox", f"{r.name}: {r.error}", "warn")
-        return {"tests": results, "sandbox_mode": report.mode, "sandbox_log": report.log,
-                "_count": f"{len(ran) - len(failed)}/{len(ran)} passed", "_note": f"{report.mode} sandbox"}
+        passed = sum(r.ok for r in ran)
+        _log(config, "sandbox", f"[{report.mode}] {sandbox.count_tests(tests_src, lang)} written · {len(ran)} ran · "
+             f"{passed} passed · outcomes {counts} · exit code {report.exit_code}"
+             + (f" · {attempts} repair(s)" if attempts else ""), "warn" if passed < len(ran) else "info")
+        for r in results:
+            if not r.ok:
+                _log(config, "sandbox", f"{r.name} [{r.outcome}]: {r.error[:160]} — {r.reason}", "warn")
+        return {"tests": results, "sandbox_mode": report.mode, "sandbox_log": "\n".join(log_parts)[-4000:],
+                "test_source": tests_src,
+                "_count": f"{passed}/{len(ran)} passed", "_note": f"{report.mode} sandbox"
+                + (f" · {attempts} repair(s)" if attempts else "")}
     out = _run(config, "sandbox", work)
     out.setdefault("tests", [])
     out.setdefault("sandbox_mode", "off")
@@ -229,55 +283,73 @@ def critic_node(state: State, config) -> dict:
     raw = state.get("findings", [])
     facts = state.get("static_findings", [])
     tests = state.get("tests", [])
-    code = state["code"]
+    code, filename = state["code"], state["filename"]
     rejected: list[RemovedFinding] = []
+    # verify the AI findings BEFORE the critic: findings the code supports may not be removed by it
+    raw_checked, raw_rejected = verify.verify([f.model_copy() for f in raw], code)
+    supported = [f for f in raw_checked if f.status in ("supported", "confirmed")]
+    restored: list[Finding] = []
 
     def finalize(kept: list[Finding]) -> list[Finding]:
         checked, dropped = verify.verify(kept, code)
-        rejected.extend(dropped)
-        return verify.protect(checked, facts, tests, code, state.get("test_source", ""))[:15]
+        rejected.extend(d for d in dropped if d.title not in {r.title for r in rejected})
+        for f in supported:
+            if verify._covered(f, checked) is None:
+                f.evidence = (f.evidence + "; " if f.evidence else "") + "restored: the code shows the pattern this claim needs"
+                checked.append(f)
+                restored.append(f)
+        final = verify.protect(checked, facts, tests, code, state.get("test_source", ""))
+        return policy.apply(final, filename, code)[:20]
 
     def work():
         rt = _rt(config)
-        failing = [t for t in tests if not t.ok]
-        if not raw and not failing:
+        source_bugs = [t for t in tests if t.outcome == "source_bug"]
+        if not raw and not source_bugs:
             final = finalize([])
-            summary = ("No problems found." if not final else
-                       f"The static analysis tools found {len(final)} issue(s); the AI specialists found none.")
-            if tests:
-                summary += f" All {len(tests)} generated tests passed."
-            return {"_result": (overall_risk(final) if final else "low", summary, final, []), "_count": f"0 → {len(final)}"}
-        if not rt.options.use_critic:
-            final = finalize(raw)
-            return {"_result": (overall_risk(final), "Critic disabled: showing verified raw findings.", final, []),
-                    "_status": "skip", "_note": "disabled"}
-        note = f"{state.get('sandbox_mode', 'off')} sandbox"
+            return {"_result": (policy.overall_risk(final), verify.summarize(final, 0, tests), final, []),
+                    "_count": f"0 → {len(final)}", "_status": "done" if "critic" in state.get("selected", []) else "skip"}
+        if "critic" not in state.get("selected", []):
+            rejected.extend(raw_rejected)
+            final = finalize(raw_checked)
+            return {"_result": (policy.overall_risk(final), verify.summarize(final, len(rejected), tests), final, []),
+                    "_status": "skip", "_note": "verifier only in this mode"}
         cl = rt.client("critic")
-        res = cl.generate(
-            prompts.critic_prompt(state["filename"], state["language"], code, raw, tests,
-                                  state.get("test_source", ""), note, facts), CriticResult)
+        res = cl.generate(prompts.critic_prompt(filename, state["language"], code, raw, tests, "", state.get("sandbox_mode", "off"),
+                                                facts), CriticResult)
         final = finalize(clean_findings(res.kept, code))
-        _log(config, "critic", f"{len(raw)} AI findings → {len(res.kept)} kept by critic · "
-             f"{len(rejected)} rejected by verifier · {len(final)} final (with {len(facts)} tool facts)")
+        removed = [r for r in res.removed if r.title not in {f.title for f in restored}]
+        _log(config, "critic", f"{len(raw)} AI findings → {len(res.kept)} kept by critic · {len(rejected)} rejected by "
+             f"verifier · {len(restored)} restored · {len(final)} final (with {len(facts)} tool facts)")
         for r in rejected:
             _log(config, "verifier", f"rejected '{r.title}': {r.reason[10:]}", "warn")
-        summary = res.summary if not rejected and len(final) == len(res.kept) else \
+        for f in restored:
+            _log(config, "verifier", f"restored '{f.title}': the critic removed it, but the code supports it", "warn")
+        summary = res.summary if not rejected and not restored and len(final) == len(res.kept) else \
             verify.summarize(final, len(rejected), tests)
-        return {"_result": (overall_risk(final) if final else res.risk, summary, final, list(res.removed)),
+        return {"_result": (policy.overall_risk(final), summary, final, removed),
                 "_count": f"{len(raw) + len(facts)} → {len(final)}", "_profile": _stats(cl)}
 
     out = _run(config, "critic", work)
     result = out.pop("_result", None)
     if result is None:  # critic failed: verified raw findings + facts
-        final = finalize(raw)
-        result = (overall_risk(final), "The critic failed, so verified raw findings are shown without filtering.", final, [])
+        final = finalize(raw_checked)
+        rejected.extend(raw_rejected)
+        result = (policy.overall_risk(final), "The critic failed, so verified raw findings are shown without filtering.", final, [])
     risk, summary, kept, removed = result
+    removed = [r if isinstance(r, RemovedFinding) else RemovedFinding(**r) for r in removed]
+    counts = {
+        "static": len(facts), "ai_raw": len(raw), "total_raw": len(raw) + len(facts),
+        "rejected_by_verifier": len(rejected), "removed_by_critic": len(removed), "restored": len(restored),
+        "final": len(kept),
+    }
+    counts["merged_duplicates"] = max(0, counts["total_raw"] - counts["final"] - counts["rejected_by_verifier"]
+                                      - counts["removed_by_critic"] + counts["restored"])
     review = Review(
-        filename=state["filename"], language=state["language"], risk=risk, summary=summary,
-        findings=kept, removed=[r if isinstance(r, RemovedFinding) else RemovedFinding(**r) for r in removed] + rejected,
-        raw_count=len(raw) + len(facts), tests=tests, test_source=state.get("test_source", ""),
-        sandbox_mode=state.get("sandbox_mode", "off"), sandbox_log=state.get("sandbox_log", ""),
-        context=state.get("context", []), static_tools=state.get("static_tools", []),
+        filename=filename, language=state["language"], risk=risk, summary=summary,
+        findings=kept, removed=removed + rejected, raw_count=len(raw) + len(facts), tests=tests,
+        test_source=state.get("test_source", ""), sandbox_mode=state.get("sandbox_mode", "off"),
+        sandbox_log=state.get("sandbox_log", ""), context=state.get("context", []),
+        static_tools=state.get("static_tools", []), agents_run=state.get("selected", []), counts=counts,
     )
     out["review"] = review
     return out
@@ -343,6 +415,7 @@ def run_review(filename: str, code: str, repo_dir: str | None = None, emit: Emit
               "msg": f"agents waited {queued:.0f}s in the Ollama queue vs {generating:.0f}s generating: Ollama is "
                      "answering one request at a time. Set OLLAMA_NUM_PARALLEL=4 and restart Ollama."})
     review.errors = final.get("errors", [])
+    review.mode = rt.options.mode
     review.seconds = round(time.perf_counter() - start, 2)
     review.models = {role: getattr(c, "model", "") for role, c in clients.items()}
     tokens = sum(c.usage.prompt_tokens + c.usage.output_tokens for c in clients.values() if hasattr(c, "usage"))
@@ -359,7 +432,8 @@ def run_single_agent(filename: str, code: str, client: Callable[[str], LLMClient
     language = language_of(filename)
     res = (client or get_client)("specialist").generate(prompts.single_agent_prompt(filename, language, code),
                                                          SpecialistResult)
-    found = clean_findings(res.findings, code, agent="Single agent")
-    return Review(filename=filename, language=language, risk=overall_risk(found), summary="single-agent baseline",
+    found, _ = verify.verify(clean_findings(res.findings, code, agent="Single agent"), code)
+    found = policy.apply(found, filename, code)
+    return Review(filename=filename, language=language, risk=policy.overall_risk(found), summary="single-agent baseline",
                   findings=found, raw_count=len(found), seconds=round(time.perf_counter() - start, 2),
                   models={"specialist": model_for("specialist")})

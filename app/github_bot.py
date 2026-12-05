@@ -22,7 +22,7 @@ from core.models import Finding, Review
 
 log = logging.getLogger(__name__)
 TAG = "<!-- codereview-agent -->"
-ICON = {"high": "🔴", "medium": "🟠", "low": "🟡"}
+ICON = {"critical": "⛔", "high": "🔴", "medium": "🟠", "low": "🟡", "info": "⚪"}
 
 
 def _integration() -> GithubIntegration:
@@ -38,7 +38,8 @@ def _fetch_commit(clone_url: str, sha: str, token: str, dest: str) -> None:
 
 
 def comment_body(f: Finding, suggestion: bool) -> str:
-    parts = [f"{ICON[f.severity]} **{f.title}** · {f.severity} · _{f.agent}_", "", f.message]
+    tags = " · ".join(x for x in (f.cwe, f.owasp, f"confidence {f.confidence}", f.status) if x)
+    parts = [f"{ICON[f.severity]} **{f.title}** · {f.severity} · _{f.agent}_", f"<sub>{tags}</sub>", "", f.message]
     if f.evidence:
         parts += ["", f"**Evidence:** {f.evidence}"]
     if f.fix and suggestion:
@@ -68,7 +69,8 @@ def place_comments(review: Review, patch: str) -> tuple[list[dict], list[Finding
 
 
 def summary_body(reviews: list[Review], other: list[tuple[str, Finding]], inline_count: int, skipped: int) -> str:
-    risk = "high" if any(r.risk == "high" for r in reviews) else "medium" if any(r.risk == "medium" for r in reviews) else "low"
+    from core.policy import SEV_ORDER
+    risk = min((r.risk for r in reviews), key=lambda x: SEV_ORDER.get(x, 9), default="low")
     lines = [TAG, "## CodeReview Agent", f"**Merge risk:** {ICON[risk]} {risk} · **inline comments:** {inline_count}", ""]
     for r in reviews:
         passed = sum(t.ok for t in r.tests)

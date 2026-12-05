@@ -28,7 +28,8 @@ class Settings:
     llm_timeout: float
     llm_num_ctx: int
     # Sandbox
-    sandbox_mode: str          # auto | docker | local | off
+    sandbox_mode: str          # docker (default) | local (explicit opt-in, trusted code only) | off
+    review_mode: str           # fast | standard | deep (default for new reviews)
     sandbox_image: str
     sandbox_timeout: int
     # RAG
@@ -74,7 +75,8 @@ def get_settings() -> Settings:
         embed_model=_env("EMBED_MODEL", "nomic-embed-text"),
         llm_timeout=float(_env("LLM_TIMEOUT", "300")),
         llm_num_ctx=int(_env("LLM_NUM_CTX", "16384")),
-        sandbox_mode=_env("SANDBOX_MODE", "auto").lower(),
+        sandbox_mode=_env("SANDBOX_MODE", "docker").lower(),
+        review_mode=_env("REVIEW_MODE", "standard").lower(),
         sandbox_image=_env("SANDBOX_IMAGE", "python:3.11-slim"),
         sandbox_timeout=int(_env("SANDBOX_TIMEOUT", "30")),
         rag_enabled=_env("RAG_ENABLED", "true").lower() in ("1", "true", "yes"),

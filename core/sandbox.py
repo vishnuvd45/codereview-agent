@@ -221,16 +221,19 @@ def _local_ok(lang: Lang) -> bool:
 
 
 def mode_for(language: str) -> str:
-    """docker | local | off for this language, based on SANDBOX_MODE and what is installed."""
+    """docker | local | off for this language.
+
+    Untrusted code runs only in Docker by default. If Docker is not running, tests are turned off: there is
+    no silent fallback to running code on this machine. SANDBOX_MODE=local is an explicit opt-in for code
+    you trust (your own files).
+    """
     lang = LANGS.get(language)
     setting = get_settings().sandbox_mode
     if not lang or setting == "off":
         return "off"
-    if setting in ("auto", "docker") and docker_available():
-        return "docker"
-    if setting in ("auto", "local") and _local_ok(lang):
-        return "local"
-    return "off"
+    if setting == "local":
+        return "local" if _local_ok(lang) else "off"
+    return "docker" if docker_available() else "off"
 
 
 def sandbox_mode() -> str:
@@ -242,8 +245,12 @@ def why_off(language: str) -> str:
     lang = LANGS.get(language)
     if not lang:
         return f"tests are not supported for {language} yet"
-    if get_settings().sandbox_mode == "off":
+    setting = get_settings().sandbox_mode
+    if setting == "off":
         return "sandbox is turned off (SANDBOX_MODE=off)"
+    if setting != "local":
+        return ("Docker is not running, and untrusted code is never run directly on this machine. Start Docker "
+                "Desktop, or set SANDBOX_MODE=local to run tests here (only for code you trust)")
     if language == "typescript" and shutil.which("node"):
         return "TypeScript tests need Node.js 22.13 or newer (or Docker Desktop)"
     if lang.posix_only and os.name == "nt":
@@ -364,6 +371,17 @@ ENV_ERROR = re.compile(
     r"Failed opening required|Class \"[\w\\]+\" not found", re.I)
 
 
+MAX_OUTPUT_CHARS = 200_000
+
+
+def _bounded(text: str) -> str:
+    """Cap output a test run can produce (a test printing in a loop must not fill memory)."""
+    if len(text) <= MAX_OUTPUT_CHARS:
+        return text
+    marker = next((l for l in reversed(text.splitlines()) if l.startswith(MARKER)), "")
+    return text[:MAX_OUTPUT_CHARS // 2] + "\n[... output truncated ...]\n" + text[-MAX_OUTPUT_CHARS // 4:] + ("\n" + marker if marker else "")
+
+
 def _fill(argv: list[str], out_dir: str) -> list[str]:
     return [a.replace("{out}", out_dir).replace("{python}", sys.executable) for a in argv]
 
@@ -386,7 +404,7 @@ def _run_local(lang: Lang, steps: list[Step], work: Path, repo_dir, module_name,
             raise RuntimeError(f"tests timed out after {timeout}s (possible infinite loop)")
         except FileNotFoundError as e:
             raise RuntimeError(f"tool not found: {e}")
-        text = (p.stdout or "") + (p.stderr or "")
+        text = _bounded((p.stdout or "") + (p.stderr or ""))
         if step.phase != "run" and p.returncode != 0:
             return f"{FAIL}{step.phase}\n{text}", p.returncode
         log_text += text
@@ -406,8 +424,10 @@ def _run_docker(lang: Lang, steps: list[Step], work: Path, repo_dir, module_name
             log_file = f"/tmp/step{i}.log"
             script.append(f"{cmd} > {log_file} 2>&1 || {{ echo '{FAIL}{step.phase}'; tail -c 2000 {log_file}; exit 0; }}")
     name = f"cra-{uuid.uuid4().hex[:10]}"
-    cmd = ["docker", "run", "--rm", "--name", name, "--network", "none", "--memory", "1g", "--cpus", "2",
-           "--pids-limit", "256", "--read-only", "--tmpfs", "/tmp:rw,exec,size=1g",
+    cmd = ["docker", "run", "--rm", "--name", name, "--network", "none", "--memory", "1g", "--memory-swap", "1g",
+           "--cpus", "2", "--pids-limit", "256", "--read-only", "--tmpfs", "/tmp:rw,exec,size=1g,mode=1777",
+           "--user", "65534:65534", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+           "-e", "HOME=/tmp",
            "-e", "PYTHONDONTWRITEBYTECODE=1", "-e", f"MODULE_NAME={module_name}",
            "-v", f"{work}:/work:ro", "-w", "/work"]
     for k, v in lang.env.items():
@@ -423,4 +443,4 @@ def _run_docker(lang: Lang, steps: list[Step], work: Path, repo_dir, module_name
         raise RuntimeError(f"tests timed out after {timeout}s (possible infinite loop)")
     if p.returncode == 125:
         raise RuntimeError("docker could not start the sandbox: " + _clean(p.stderr)[-300:])
-    return (p.stdout or "") + (p.stderr or ""), p.returncode
+    return _bounded((p.stdout or "") + (p.stderr or "")), p.returncode

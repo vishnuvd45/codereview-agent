@@ -14,7 +14,7 @@ from app import store
 from app.config import get_settings
 from app.runs import manager
 from app.security import is_valid_signature
-from core import sandbox, static
+from core import sandbox, static, supervisor
 from core.llm import check_ollama, model_for
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -42,6 +42,8 @@ def health():
         "models": {r: model_for(r) for r in ("planner", "specialist", "tests", "critic")},
         "embed_model": s.embed_model,
         "sandbox": sandbox.sandbox_mode(),
+        "sandbox_setting": s.sandbox_mode,
+        "review_mode": s.review_mode,
         "test_languages": sandbox.languages_status(),
         "static_tools": static.tools_available(),
         "rag": s.rag_enabled,
@@ -61,6 +63,7 @@ class ReviewRequest(BaseModel):
     filename: str = Field(min_length=1, max_length=200)
     code: str = Field(min_length=1)
     repo_path: str | None = Field(default=None, description="Optional local repo folder used for RAG context")
+    mode: str = Field(default="", description="fast | standard | deep (empty = REVIEW_MODE setting)")
 
 
 @app.post("/api/reviews")
@@ -72,8 +75,27 @@ def create_review(req: ReviewRequest):
         repo = os.path.expanduser(req.repo_path.strip())
         if not os.path.isdir(repo):
             raise HTTPException(400, f"Repo folder not found: {repo}")
-    run = manager.start(req.filename.strip(), req.code, repo)
-    return {"id": run.id}
+    mode = (req.mode or get_settings().review_mode).lower()
+    if mode not in supervisor.MODES:
+        raise HTTPException(400, f"mode must be one of {', '.join(supervisor.MODES)}")
+    run = manager.start(req.filename.strip(), req.code, repo, mode)
+    return {"id": run.id, "mode": mode}
+
+
+class EstimateRequest(BaseModel):
+    filename: str = Field(min_length=1, max_length=200)
+    code: str = Field(min_length=1)
+    mode: str = ""
+
+
+@app.post("/api/estimate")
+def estimate(req: EstimateRequest):
+    """Shown before a review starts: which agents will run, why, and roughly how long it takes."""
+    from core.code_utils import language_of
+    sp = supervisor.plan(req.code, language_of(req.filename), (req.mode or get_settings().review_mode).lower())
+    return {"mode": sp.mode, "complexity": sp.complexity, "lines": sp.lines, "functions": sp.functions,
+            "agents": [a for a in sp.agents if a != "judge"], "reasons": sp.reasons, "model_calls": sp.model_calls,
+            "estimate": sp.estimate_seconds}
 
 
 @app.get("/api/reviews/{run_id}/events")

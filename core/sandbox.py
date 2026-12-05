@@ -424,8 +424,8 @@ def _run_docker(lang: Lang, steps: list[Step], work: Path, repo_dir, module_name
             log_file = f"/tmp/step{i}.log"
             script.append(f"{cmd} > {log_file} 2>&1 || {{ echo '{FAIL}{step.phase}'; tail -c 2000 {log_file}; exit 0; }}")
     name = f"cra-{uuid.uuid4().hex[:10]}"
-    cmd = ["docker", "run", "--rm", "--name", name, "--network", "none", "--memory", "1g", "--memory-swap", "1g",
-           "--cpus", "2", "--pids-limit", "256", "--read-only", "--tmpfs", "/tmp:rw,exec,size=1g,mode=1777",
+    cmd = ["docker", "run", "--rm", "--name", name, "--network", "none", "--memory", get_settings().sandbox_memory,
+           "--memory-swap", get_settings().sandbox_memory, "--cpus", get_settings().sandbox_cpus, "--pids-limit", "256", "--read-only", "--tmpfs", "/tmp:rw,exec,size=256m,mode=1777",
            "--user", "65534:65534", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
            "-e", "HOME=/tmp",
            "-e", "PYTHONDONTWRITEBYTECODE=1", "-e", f"MODULE_NAME={module_name}",

@@ -119,6 +119,10 @@ class Review(BaseModel):
     sandbox_mode: str = "off"
     sandbox_log: str = ""
     mode: str = "standard"
+    cached: bool = False
+    routing: dict[str, str] = Field(default_factory=dict)
+    resources: dict = Field(default_factory=dict)
+    model_switches: int = 0
     agents_run: list[str] = Field(default_factory=list)
     counts: dict[str, int] = Field(default_factory=dict)
     static_tools: list[str] = Field(default_factory=list)

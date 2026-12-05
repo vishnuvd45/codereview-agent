@@ -14,7 +14,7 @@ from app import store
 from app.config import get_settings
 from app.runs import manager
 from app.security import is_valid_signature
-from core import sandbox, static, supervisor
+from core import resources, routing, sandbox, static, supervisor
 from core.llm import check_ollama, model_for
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -39,7 +39,10 @@ def health():
     s = get_settings()
     info = {
         "provider": s.llm_provider,
-        "models": {r: model_for(r) for r in ("planner", "specialist", "tests", "critic")},
+        "models": {r: model_for(r) for r in ("planner", "bug", "security", "tests", "critic", "judge")},
+        "tiers": routing.tier_models(),
+        "routing": {m: routing.routing_table(m, "high") for m in ("fast", "standard", "deep")},
+        "llm_max_concurrency": s.llm_max_concurrency,
         "embed_model": s.embed_model,
         "sandbox": sandbox.sandbox_mode(),
         "sandbox_setting": s.sandbox_mode,
@@ -55,6 +58,12 @@ def health():
     else:
         info["ready"] = bool(s.openai_api_key)
     return info
+
+
+@app.get("/api/resources")
+def resource_snapshot():
+    """Live CPU, RAM, GPU and VRAM, and which models Ollama has loaded (null where a source is unavailable)."""
+    return resources.snapshot()
 
 
 # ---------------- reviews ----------------

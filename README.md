@@ -11,7 +11,22 @@ Runs free on local open-source models with [Ollama](https://ollama.com). It can 
 ## Documentation
 
 [Architecture](docs/ARCHITECTURE.md) · [Security](docs/SECURITY.md) · [Benchmark baseline](docs/BENCHMARK_BASELINE.md) ·
-[Implementation plan](docs/IMPLEMENTATION_PLAN.md) · [Roadmap](docs/DEVELOPMENT_ROADMAP.md) · [Phase log](docs/PHASE_LOG.md)
+[Implementation plan](docs/IMPLEMENTATION_PLAN.md) · [Roadmap](docs/DEVELOPMENT_ROADMAP.md) · [Phase log](docs/PHASE_LOG.md) ·
+[Hardware profile](docs/HARDWARE_PROFILE.md) · [Validation status](docs/VALIDATION_STATUS.md)
+
+## Windows quick start (PowerShell)
+
+Tuned for a 4 GB GPU + 16 GB RAM laptop. From the repo folder:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\setup.ps1        # venv, packages, models, self-test
+powershell -ExecutionPolicy Bypass -File scripts\ollama-env.ps1   # one model in memory, one request at a time; then restart Ollama
+powershell -ExecutionPolicy Bypass -File scripts\wsl-config.ps1   # Docker/WSL2 limited to 4 GB RAM (-MemoryGB 6 to change)
+powershell -ExecutionPolicy Bypass -File scripts\check.ps1        # GPU, RAM, models, Docker, routing table
+powershell -ExecutionPolicy Bypass -File scripts\run.ps1          # http://127.0.0.1:8000  (-Mode fast | standard | deep)
+powershell -ExecutionPolicy Bypass -File scripts\benchmark.ps1    # 1.5B vs 3B vs 7B vs routed, same labelled files
+```
+CLI: `.\.venv\Scripts\python.exe cli.py path\to\file.py --mode fast`
 
 ## Review modes
 
@@ -67,6 +82,8 @@ flowchart LR
 ### 1. Install the models (one time)
 Install Ollama from https://ollama.com, then:
 ```bash
+ollama pull qwen2.5-coder:1.5b
+ollama pull qwen2.5-coder:3b
 ollama pull qwen2.5-coder:7b
 ollama pull nomic-embed-text
 ```
@@ -183,15 +200,15 @@ Measured without any model (deterministic, reproducible):
 
 The `bank_service` case reproduces a real failed run (10 target issues, 2 traps). A replay of that run, with the AI making the same mistakes, is part of the test suite: the final review finds 10/10 issues with 0 hallucinations, and all 4 failing tests are attached as proof.
 
-## Speed
+## Speed and memory
 
-Each agent's time is split into **generating** and **waiting in the Ollama queue**. You can see it in the agent graph and the trace. If agents mostly wait, Ollama is answering one request at a time:
+Each agent gets a model by task difficulty: 1.5B for planning and judging, 3B for everyday analysis, 7B only for test
+writing, fixes and security review of risky code (details in [docs/HARDWARE_PROFILE.md](docs/HARDWARE_PROFILE.md)).
+By default one model call runs at a time, calls are grouped by model, the previous model is unloaded before another
+loads, the context starts at 4096 tokens, and out-of-memory errors fall back to a smaller model (logged, never hidden).
+Repeated prompts and unchanged files come from a cache. Live CPU/RAM/GPU/VRAM is shown in the header and saved per review.
 
-```powershell
-setx OLLAMA_NUM_PARALLEL 4      # Windows; then quit and reopen Ollama
-export OLLAMA_NUM_PARALLEL=4    # macOS/Linux, before `ollama serve`
-```
-Other levers: each answer has a length cap per role, the context window is sized to the file, the model stays loaded for 30 minutes, and a smaller model can be used for the planner and test writer (`MODEL_PLANNER`, `MODEL_TESTS`).
+On a bigger GPU, raise `LLM_MAX_CONCURRENCY` and `OLLAMA_NUM_PARALLEL` to run agents in parallel.
 
 ## Configuration
 
@@ -200,9 +217,15 @@ Everything is in `.env` (see `.env.example`):
 | Setting | Default | What it does |
 | --- | --- | --- |
 | `LLM_PROVIDER` | `ollama` | `ollama` (local, free) or `openai` (any OpenAI-compatible API) |
-| `MODEL_DEFAULT` | `qwen2.5-coder:7b` | Model for every role |
-| `MODEL_PLANNER`, `MODEL_SPECIALIST`, `MODEL_TESTS`, `MODEL_CRITIC` | default | **Model routing**: a small fast model for planning, a stronger one for the critic |
-| `SANDBOX_MODE` | `auto` | `docker` (isolated), `local` (subprocess), `off`, or `auto` |
+| `MODEL_SMALL`, `MODEL_MEDIUM`, `MODEL_LARGE` | 1.5B, 3B, 7B | What each routing tier means |
+| `MODEL_<AGENT>` / `ROUTE_<MODE>_<AGENT>` | — | Pin an agent to a model, or change its tier (agents: planner, single, bug, security, performance, tests, critic, judge, fix) |
+| `LLM_MAX_CONCURRENCY` | `1` | Model calls at the same time |
+| `LLM_CTX_START`, `LLM_NUM_CTX`, `LLM_NUM_CTX_LARGE` | 4096, 8192, 8192 | Context start and caps |
+| `OLLAMA_KEEP_ALIVE`, `OLLAMA_KEEP_ALIVE_LARGE` | `5m`, `2m` | How long models stay loaded |
+| `MODEL_FALLBACK`, `MIN_FREE_RAM_GB_LARGE`, `MIN_FREE_VRAM_MB` | on, 4, 300 | Smaller model on OOM or low memory |
+| `LLM_CACHE`, `REVIEW_CACHE` | on | Reuse answers / whole reviews |
+| `SANDBOX_MODE` | `docker` | `docker` (isolated), `local` (your own trusted code only), `off` |
+| `SANDBOX_MEMORY`, `SANDBOX_CPUS` | `512m`, `1` | Test container limits |
 | `RAG_ENABLED`, `RAG_TOP_K` | `true`, `4` | Repo context retrieval |
 
 A fast hosted demo with a free tier, for example Groq:
@@ -210,7 +233,7 @@ A fast hosted demo with a free tier, for example Groq:
 LLM_PROVIDER=openai
 OPENAI_BASE_URL=https://api.groq.com/openai/v1
 OPENAI_API_KEY=...
-MODEL_DEFAULT=llama-3.3-70b-versatile
+MODEL_DEFAULT=llama-3.3-70b-versatile   # used for every tier unless MODEL_SMALL/MEDIUM/LARGE are set
 RAG_ENABLED=false
 ```
 

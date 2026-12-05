@@ -1,0 +1,36 @@
+# Validation status
+
+What has been checked, and how. "Mock-tested" means automated tests with fake models (no Ollama, no GPU).
+"Locally validated" means run on the target laptop with real models. Nothing below is marked validated until it has
+been run there and the output saved.
+
+Last updated: 2026-12-04.
+
+| Feature | Mock-tested (CI, cloud) | Locally validated (laptop) |
+| --- | --- | --- |
+| Static analysis (Ruff, Bandit, built-in rules) | yes — real tools, real files | pending |
+| Static-only benchmark: 82% recall, 84% precision, 0 hallucinations | **measured** in the cloud (no model needed) | pending |
+| Multi-agent pipeline, verifier, critic, policy | yes (FakeLLM, replay of a real bad run) | partly: earlier 7B run by the user (433 s, before optimisation) |
+| Test sandbox, 9 languages | yes — real runtimes in the cloud | pending (Docker Desktop) |
+| Docker hardening flags | yes (command checked) | pending |
+| Model routing by task and risk | yes (`tests/test_hardware.py`) | pending |
+| One call at a time, grouped by model | yes (thread test) | pending |
+| Unload on model switch | code path only | pending |
+| Out-of-memory fallback 7B → 3B → 1.5B | yes (stubbed OOM) | pending — needs a real OOM |
+| Low-RAM / low-VRAM pre-check | yes (stubbed) | pending |
+| Context 4096 start, dynamic growth | yes (unit) | pending |
+| Prompt compression with line numbers | yes (unit) | pending |
+| LLM and review caches | yes (unit) | pending |
+| Resource monitor (psutil, nvidia-smi, /api/ps) | psutil only (no GPU in cloud) | pending |
+| Per-model benchmark (1.5B / 3B / 7B / routed) | harness tested with static-only | **pending — no numbers yet** |
+| PowerShell scripts | written, not executed (no Windows in cloud) | pending |
+| GitHub App webhook | yes (signed payload tests) | pending |
+
+## How to validate on the laptop
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\check.ps1
+powershell -ExecutionPolicy Bypass -File scripts\benchmark.ps1 -Quick
+powershell -ExecutionPolicy Bypass -File scripts\benchmark.ps1
+```
+Paste the generated `evals\results\<date>.md` table into `docs/BENCHMARK_BASELINE.md` and mark the rows above.

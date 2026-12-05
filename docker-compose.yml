@@ -1,14 +1,20 @@
-# Runs the app in a container. Ollama keeps running on your machine (host).
+# Optional: runs the web app in a container. Ollama keeps running natively on Windows (it uses the GPU there).
+# Most people should run the app natively (scripts/run.ps1); this file is for a clean, isolated install.
 services:
   app:
     build: .
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"   # only reachable from this machine
     env_file: .env
     environment:
       OLLAMA_BASE_URL: http://host.docker.internal:11434
-      SANDBOX_MODE: local   # the container itself is the sandbox boundary here
+      SANDBOX_MODE: local       # the container itself is the sandbox boundary here
+      LLM_MAX_CONCURRENCY: "1"
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
       - ./data:/app/data
+    mem_limit: 1g               # the app itself is light; models live in Ollama, outside this container
+    cpus: 2
+    pids_limit: 256
+    restart: "no"

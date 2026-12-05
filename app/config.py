@@ -26,7 +26,21 @@ class Settings:
     model_critic: str
     embed_model: str
     llm_timeout: float
-    llm_num_ctx: int
+    llm_num_ctx: int           # largest context for small/medium models
+    llm_num_ctx_large: int     # largest context for the large model (memory heavy on a 4 GB GPU)
+    llm_ctx_start: int         # every call starts here and grows only when needed
+    llm_max_concurrency: int   # simultaneous model calls (1 for a 4 GB GPU)
+    keep_alive: str            # how long Ollama keeps small/medium models loaded
+    keep_alive_large: str      # ... and the large model
+    unload_on_switch: bool     # unload the previous model before loading another one
+    llm_cache: bool            # reuse answers for identical prompts
+    fallback_enabled: bool     # fall back to smaller models on memory errors / low RAM
+    min_free_ram_gb_large: float
+    min_free_vram_mb: int
+    review_cache: bool         # reuse a whole review when the same file is reviewed again unchanged
+    cache_dir: str
+    sandbox_memory: str
+    sandbox_cpus: str
     # Sandbox
     sandbox_mode: str          # docker (default) | local (explicit opt-in, trusted code only) | off
     review_mode: str           # fast | standard | deep (default for new reviews)
@@ -74,7 +88,21 @@ def get_settings() -> Settings:
         model_critic=_env("MODEL_CRITIC") or default,
         embed_model=_env("EMBED_MODEL", "nomic-embed-text"),
         llm_timeout=float(_env("LLM_TIMEOUT", "300")),
-        llm_num_ctx=int(_env("LLM_NUM_CTX", "16384")),
+        llm_num_ctx=int(_env("LLM_NUM_CTX", "8192")),
+        llm_num_ctx_large=int(_env("LLM_NUM_CTX_LARGE", "8192")),
+        llm_ctx_start=int(_env("LLM_CTX_START", "4096")),
+        llm_max_concurrency=int(_env("LLM_MAX_CONCURRENCY", "1")),
+        keep_alive=_env("OLLAMA_KEEP_ALIVE", "5m"),
+        keep_alive_large=_env("OLLAMA_KEEP_ALIVE_LARGE", "2m"),
+        unload_on_switch=_env("UNLOAD_ON_SWITCH", "true").lower() in ("1", "true", "yes"),
+        llm_cache=_env("LLM_CACHE", "true").lower() in ("1", "true", "yes"),
+        fallback_enabled=_env("MODEL_FALLBACK", "true").lower() in ("1", "true", "yes"),
+        min_free_ram_gb_large=float(_env("MIN_FREE_RAM_GB_LARGE", "4")),
+        min_free_vram_mb=int(_env("MIN_FREE_VRAM_MB", "300")),
+        review_cache=_env("REVIEW_CACHE", "true").lower() in ("1", "true", "yes"),
+        cache_dir=_env("CACHE_DIR", "data/cache"),
+        sandbox_memory=_env("SANDBOX_MEMORY", "512m"),
+        sandbox_cpus=_env("SANDBOX_CPUS", "1"),
         sandbox_mode=_env("SANDBOX_MODE", "docker").lower(),
         review_mode=_env("REVIEW_MODE", "standard").lower(),
         sandbox_image=_env("SANDBOX_IMAGE", "python:3.11-slim"),

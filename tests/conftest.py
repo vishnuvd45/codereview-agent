@@ -11,6 +11,9 @@ os.environ.update({
     "SANDBOX_MODE": "local",
     "SANDBOX_TIMEOUT": "10",
     "DB_PATH": os.path.join(tempfile.mkdtemp(), "test.db"),
+    "CACHE_DIR": tempfile.mkdtemp(),
+    "REVIEW_CACHE": "false",
+    "LLM_CACHE": "false",
     "GITHUB_APP_ID": "", "GITHUB_PRIVATE_KEY": "", "GITHUB_PRIVATE_KEY_PATH": "", "GITHUB_WEBHOOK_SECRET": "",
 })
 

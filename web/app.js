@@ -83,12 +83,27 @@ async function api(path, opts) {
   return body;
 }
 
+let resTimer = null;
+async function pollResources() {
+  clearTimeout(resTimer);
+  try {
+    const r = await api("/api/resources"), parts = [];
+    if (r.ram_used_gb != null) parts.push(`RAM ${r.ram_used_gb}/${r.ram_total_gb} GB`);
+    if (r.cpu_pct != null) parts.push(`CPU ${Math.round(r.cpu_pct)}%`);
+    if (r.gpu) parts.push(`GPU ${Math.round(r.gpu.util_pct)}% · VRAM ${Math.round(r.gpu.vram_used_mb)}/${Math.round(r.gpu.vram_total_mb)} MB`);
+    if (r.ollama_loaded && r.ollama_loaded.length) parts.push(`loaded: ${r.ollama_loaded.map((m) => m.model).join(", ")}`);
+    const el = $("#resChip");
+    if (el) el.innerHTML = `Resources <b>${esc(parts.join(" · ") || "n/a")}</b>`;
+  } catch (e) { /* keep the last value */ }
+  resTimer = setTimeout(pollResources, finished ? 10000 : 2000);
+}
+
 async function loadHealth() {
   try {
     health = await api("/api/health");
     const h = health, chips = [];
     chips.push(`<span class="chip">Provider <b>${esc(h.provider)}</b></span>`);
-    const models = [...new Set(Object.values(h.models))];
+    const models = [...new Set(Object.values(h.tiers || h.models))];
     chips.push(`<span class="chip">Models <b>${esc(models.join(", "))}</b></span>`);
     chips.push(`<span class="chip${h.sandbox === "off" ? " bad" : ""}">Sandbox <b>${esc(h.sandbox)}${h.sandbox === "local" ? " (not isolated)" : ""}</b></span>`);
     if (h.sandbox === "off" && h.sandbox_setting === "docker") chips.push(`<span class="chip bad">Tests off: <b>start Docker Desktop</b> (or SANDBOX_MODE=local for your own code)</span>`);
@@ -99,6 +114,8 @@ async function loadHealth() {
     const st = Object.entries(h.static_tools || {}).filter(([, ok]) => ok).map(([t]) => t);
     chips.push(`<span class="chip">Static tools <b>${esc(st.concat(["rules"]).join(", "))}</b></span>`);
     chips.push(`<span class="chip">RAG <b>${h.rag ? "on" : "off"}</b></span>`);
+    chips.push(`<span class="chip">Model calls <b>${h.llm_max_concurrency} at a time</b></span>`);
+    chips.push(`<span class="chip" id="resChip">Resources <b>…</b></span>`);
     chips.push(`<span class="chip">GitHub bot <b>${h.github_app ? "configured" : "not configured"}</b></span>`);
     let warn = "";
     if (h.provider === "ollama" && h.ollama) {
@@ -190,7 +207,11 @@ function renderResults() {
   const passed = r.tests.filter((t) => t.ok).length;
   $("#stats").innerHTML = [
     [r.findings.length, `final (from ${c.total_raw ?? r.raw_count} raw: ${c.rejected_by_verifier || 0} rejected, ${c.removed_by_critic || 0} removed, ${c.merged_duplicates || 0} merged, ${c.restored || 0} restored)`], [high, "critical or high"],
-    [r.tests.length ? `${passed}/${r.tests.length}` : "–", "tests passed"], [r.seconds.toFixed(1) + "s", "total time"]
+    [r.tests.length ? `${passed}/${r.tests.length}` : "–", "tests passed"],
+    [r.seconds.toFixed(1) + "s", r.cached ? "cached result (no model calls)" : "total time"],
+    ...(r.resources && r.resources.vram_peak_mb != null ? [[`${Math.round(r.resources.vram_peak_mb)} MB`, "peak VRAM"]] : []),
+    ...(r.resources && r.resources.ram_peak_gb != null ? [[`${r.resources.ram_peak_gb} GB`, "peak RAM"]] : []),
+    ...(r.model_switches ? [[r.model_switches, "model switches"]] : [])
   ].map(([v, l]) => `<div class="stat"><b>${esc(v)}</b><span>${esc(l)}</span></div>`).join("");
   $("#cvTitle").textContent = state.name;
   const fixedN = r.findings.filter((f) => f._fixed).length, fixable = r.findings.filter((f) => f.fix).length;

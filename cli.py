@@ -5,7 +5,6 @@
     python cli.py path/to/file.py --json          # machine-readable output
 """
 import argparse
-import json
 import sys
 from pathlib import Path
 

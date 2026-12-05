@@ -202,7 +202,7 @@ def test_14_docker_container_is_hardened(monkeypatch):
     sandbox.run_tests_report("x = 1\n", "def test_a():\n    pass\n")
     cmd = " ".join(seen["cmd"])
     for flag in ("--network none", "--read-only", "--cap-drop ALL", "--security-opt no-new-privileges",
-                 "--user 65534:65534", "--pids-limit", "--memory 1g"):
+                 "--user 65534:65534", "--pids-limit", "--memory 512m", "--cpus 1"):
         assert flag in cmd
     assert "/var/run/docker.sock" not in cmd
 

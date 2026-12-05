@@ -13,7 +13,6 @@ Every node reports progress through an `emit` callback, which the web UI streams
 """
 import logging
 import operator
-import re
 import time
 from dataclasses import dataclass, field
 from typing import Annotated, Callable, TypedDict
@@ -21,8 +20,8 @@ from typing import Annotated, Callable, TypedDict
 from langgraph.graph import END, START, StateGraph
 
 from app.config import get_settings
-from core import policy, prompts, rag, sandbox, static, supervisor, testcheck, verify
-from core.agents import clean_findings, overall_risk
+from core import cache, policy, prompts, rag, resources, routing, sandbox, static, supervisor, testcheck, verify
+from core.agents import clean_findings
 from core.code_utils import language_of, line_count
 from core.llm import LLMClient, get_client, model_for
 from core.models import (ContextChunk, CriticResult, Finding, Plan, RemovedFinding, Review, SpecialistResult,
@@ -192,7 +191,7 @@ def make_specialist(kind: str):
             p = (prompts.single_agent_prompt(state["filename"], state["language"], state["code"]) if combined else
                  prompts.specialist_prompt(kind, state["filename"], state["language"], state["code"],
                                            state.get("plan"), state.get("context")))
-            cl = rt.client("specialist")
+            cl = rt.client("single" if combined else kind)
             res = cl.generate(p, SpecialistResult)
             found = clean_findings(res.findings, state["code"], agent="Reviewer" if combined else name)
             _log(config, kind, " · ".join(f"L{f.line} {f.title}" for f in found) or "no findings")
@@ -254,7 +253,7 @@ def sandbox_node(state: State, config) -> dict:
         if unsure and "judge" in state.get("selected", []):
             items = [(r, verify._test_body(tests_src, r.name)) for r in unsure]
             try:
-                verdicts = rt.client("critic").generate(testcheck.judge_prompt(state["filename"], code, items),
+                verdicts = rt.client("judge").generate(testcheck.judge_prompt(state["filename"], code, items),
                                                         testcheck.Verdicts)
                 testcheck.apply_verdicts(results, verdicts)
             except Exception as e:  # the judge is optional; failures stay inconclusive
@@ -393,19 +392,41 @@ def run_review(filename: str, code: str, repo_dir: str | None = None, emit: Emit
 
     def get(role: str) -> LLMClient:  # one client per role per run, so usage is counted per role
         if role not in clients:
-            clients[role] = (client or get_client)(role)
+            clients[role] = client(role) if client else get_client(role, (options or Options()).mode,
+                                                                    routing.risk_of(code))
         return clients[role]
 
-    rt = Runtime(emit=emit, client=get, cancelled=cancelled or (lambda: False), options=options or Options())
-    start = time.perf_counter()
+    opts = options or Options()
     language = language_of(filename)
-    emit({"type": "log", "tag": "review", "msg": f"{filename} · {line_count(code)} lines · {language}", "level": "info"})
-    final = _GRAPH.invoke(
-        {"filename": filename, "language": language, "code": code, "repo_dir": repo_dir,
-         "findings": [], "errors": [], "timings": {}, "profile": {}, "static_findings": []},
-        config={"configurable": {"runtime": rt}, "max_concurrency": 4},
-    )
+    risk = routing.risk_of(code)
+    routes = routing.routing_table(opts.mode, risk)
+    rt = Runtime(emit=emit, client=get, cancelled=cancelled or (lambda: False), options=opts)
+    start = time.perf_counter()
+    emit({"type": "log", "tag": "review", "msg": f"{filename} · {line_count(code)} lines · {language} · {opts.mode} mode"
+          f" · risk {risk}", "level": "info"})
+    if client is None:
+        emit({"type": "log", "tag": "routing", "level": "info",
+              "msg": " · ".join(f"{r}={m}" for r, m in routes.items() if r in ("planner", "single", "bug", "security",
+                                                                              "performance", "tests", "critic", "judge"))
+              + f" · max {get_settings().llm_max_concurrency} model call(s) at a time"})
+        ckey = cache.review_key(filename, code, opts.mode, routes, repo_dir)
+        if get_settings().review_cache:
+            hit = cache.get_review(ckey)
+            if hit:
+                review = Review.model_validate(hit)
+                review.cached = True
+                emit({"type": "log", "tag": "cache", "level": "info",
+                      "msg": "same file and settings were reviewed before: returning the cached review (no model calls)"})
+                return review
+    with resources.Monitor() as mon:
+        final = _GRAPH.invoke(
+            {"filename": filename, "language": language, "code": code, "repo_dir": repo_dir,
+             "findings": [], "errors": [], "timings": {}, "profile": {}, "static_findings": []},
+            config={"configurable": {"runtime": rt}, "max_concurrency": 4},
+        )
     review: Review = final["review"]
+    review.resources = mon.summary()
+    review.routing = {r: routes[r] for r in review.agents_run if r in routes} if client is None else {}
     review.timings = final.get("timings", {})
     review.profile = final.get("profile", {})
     queued = sum((p or {}).get("queued") or 0 for p in review.profile.values())
@@ -418,6 +439,14 @@ def run_review(filename: str, code: str, repo_dir: str | None = None, emit: Emit
     review.mode = rt.options.mode
     review.seconds = round(time.perf_counter() - start, 2)
     review.models = {role: getattr(c, "model", "") for role, c in clients.items()}
+    from core.llm import gate
+    review.model_switches = gate().switches if client is None else 0
+    fallbacks = [f"{role}: {fb}" for role, c in clients.items() for fb in getattr(c, "fallbacks", [])]
+    if fallbacks:
+        emit({"type": "log", "tag": "fallback", "level": "warn", "msg": "; ".join(fallbacks)})
+        review.errors += [f"fallback {f}" for f in fallbacks]
+    if client is None and get_settings().review_cache and not review.errors:
+        cache.put_review(ckey, review.model_dump())
     tokens = sum(c.usage.prompt_tokens + c.usage.output_tokens for c in clients.values() if hasattr(c, "usage"))
     n = len(review.findings)
     emit({"type": "log", "tag": "done", "msg": f"{n} comment{'s' if n != 1 else ''} · risk {review.risk} · "
@@ -430,10 +459,10 @@ def run_single_agent(filename: str, code: str, client: Callable[[str], LLMClient
     code = code.replace("\r\n", "\n").rstrip() + "\n"
     start = time.perf_counter()
     language = language_of(filename)
-    res = (client or get_client)("specialist").generate(prompts.single_agent_prompt(filename, language, code),
-                                                         SpecialistResult)
+    res = (client or get_client)("single").generate(prompts.single_agent_prompt(filename, language, code),
+                                                    SpecialistResult)
     found, _ = verify.verify(clean_findings(res.findings, code, agent="Single agent"), code)
     found = policy.apply(found, filename, code)
     return Review(filename=filename, language=language, risk=policy.overall_risk(found), summary="single-agent baseline",
                   findings=found, raw_count=len(found), seconds=round(time.perf_counter() - start, 2),
-                  models={"specialist": model_for("specialist")})
+                  models={"single": model_for("single")})

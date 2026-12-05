@@ -1,0 +1,79 @@
+# Hardware profile: 4 GB GPU laptop
+
+Target machine: Dell G16 7620, Windows, NVIDIA RTX 3050 Ti Laptop (4 GB VRAM), 16 GB RAM, Docker Desktop (WSL2),
+native Ollama. Models: `qwen2.5-coder:1.5b`, `qwen2.5-coder:3b`, `qwen2.5-coder:7b`, `nomic-embed-text`.
+
+Goal: accuracy and reliability first, then memory and speed. Fewer, better-placed model calls beat more agents.
+
+## Why these choices
+
+| Fact | Consequence |
+| --- | --- |
+| 7B Q4 weights are about 4.7 GB, more than 4 GB VRAM | 7B always spills part of its layers to the CPU, so it is several times slower than 3B. Use it only where it pays off. |
+| 3B Q4 is about 1.9 GB, 1.5B about 1 GB | Both fit fully in VRAM with room for a 4-8K context. |
+| Parallel calls on one small GPU fight for VRAM | One model call at a time (`LLM_MAX_CONCURRENCY=1`). Agents queue; calls for the already-loaded model go first. |
+| Every model switch reloads weights (seconds for 7B) | Calls are grouped by model; the previous model is unloaded before another loads (`UNLOAD_ON_SWITCH`). |
+| Context size costs VRAM (KV cache) | Start at 4096 tokens, grow only when the prompt needs it, cap at 8192. Large files are compressed to excerpts with original line numbers. |
+
+## Model routing (default)
+
+Defined in `core/routing.py`; every cell can be changed in `.env`.
+
+| Agent | fast | standard | deep |
+| --- | --- | --- | --- |
+| planner | — (deterministic supervisor) | — | 1.5B |
+| combined reviewer | 3B | — | — |
+| bug | — | 3B | 7B |
+| security | — | 3B, **7B when the code is risky** (SQL, shell, eval, auth, crypto, deserialisation) | 7B |
+| performance | — | 3B | 3B |
+| test writer | — (tests off) | 7B | 7B |
+| test judge | — | 1.5B | 3B |
+| critic | — | 3B | 7B |
+| fix suggestions | 3B | 7B | 7B |
+
+Deterministic first: Ruff, Bandit, Semgrep, built-in rules, the verifier, the supervisor and severity policy use no model.
+
+Overrides:
+```
+MODEL_SECURITY=qwen2.5-coder:7b     # pin one agent
+ROUTE_STANDARD_CRITIC=large         # change a cell (small | medium | large | auto)
+MODEL_LARGE=qwen2.5-coder:7b        # what each tier means
+MODEL_FORCE=qwen2.5-coder:3b        # one model for every agent (benchmarks)
+```
+
+## Safety nets
+
+- **Fallback:** if Ollama reports out of memory (CUDA / "requires more system memory"), the call is retried on the next
+  smaller model (7B → 3B → 1.5B). Before using 7B, free RAM (`MIN_FREE_RAM_GB_LARGE`, default 4 GB) and free VRAM
+  (`MIN_FREE_VRAM_MB`, default 300 MB) are checked. Every fallback is logged in the trace and listed in the review's
+  `errors`, so a degraded review never looks like a normal one. Connection and other errors are not hidden.
+- **Keep-alive:** small/medium stay loaded 5 minutes, 7B 2 minutes (`OLLAMA_KEEP_ALIVE`, `OLLAMA_KEEP_ALIVE_LARGE`).
+- **Caches:** identical prompt + model → stored answer (`LLM_CACHE`). Identical file + mode + models → stored review,
+  marked `cached` in the UI (`REVIEW_CACHE`). Delete `data/cache` to clear.
+- **Monitoring:** CPU and RAM (psutil), GPU and VRAM (`nvidia-smi`), loaded models (Ollama `/api/ps`). Live at
+  `/api/resources` and in the header; peaks saved with each review. Missing sources show `n/a`, never a guess.
+
+## Ollama server settings
+
+Run once, then restart Ollama: `scripts\ollama-env.ps1`
+
+| Variable | Value | Why |
+| --- | --- | --- |
+| `OLLAMA_MAX_LOADED_MODELS` | 1 | never two models in memory |
+| `OLLAMA_NUM_PARALLEL` | 1 | one request per model |
+| `OLLAMA_FLASH_ATTENTION` | 1 | smaller attention memory |
+| `OLLAMA_KV_CACHE_TYPE` | q8_0 | half-size context cache |
+
+## Docker / WSL2
+
+- `scripts\wsl-config.ps1` writes `%USERPROFILE%\.wslconfig` with `memory=4GB` (change with `-MemoryGB`), backs up
+  the old file, and restarts WSL.
+- Test sandbox containers: 512 MB, 1 CPU, 256 processes, no network, read-only (`SANDBOX_MEMORY`, `SANDBOX_CPUS`).
+- Ollama runs natively on Windows (it needs the GPU); only the sandbox uses Docker.
+
+## Expected behaviour (to be confirmed by benchmark)
+
+These are design expectations, not measurements. Real numbers: `scripts\benchmark.ps1` → `docs/BENCHMARK_BASELINE.md`.
+- 1.5B and 3B should run fully on the GPU (`ollama ps` shows `100% GPU`).
+- 7B should show a CPU/GPU split and be the slowest per token.
+- Standard mode on a small file: about 4-6 model calls, at most one 7B load if the code is risky.

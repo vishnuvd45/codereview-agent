@@ -1,5 +1,4 @@
 """Prompts for every agent. Kept in one place so they are easy to read, tune and compare in evals."""
-from core.code_utils import numbered
 
 ROLES = {
     "bug": (
@@ -25,8 +24,10 @@ ROLES = {
 }
 
 
-def file_block(filename: str, language: str, code: str) -> str:
-    return f"File: {filename} (language: {language})\n{numbered(code)}"
+def file_block(filename: str, language: str, code: str, focus: set[int] | None = None) -> str:
+    """Numbered code. Large files are compressed to the lines that matter (line numbers stay the same)."""
+    from core.compress import listing
+    return f"File: {filename} (language: {language})\n{listing(code, focus)}"
 
 
 def context_block(chunks) -> str:
@@ -49,12 +50,14 @@ Answer with JSON: purpose (one sentence), risk_areas (up to 5 short phrases), fo
 
 
 def specialist_prompt(kind, filename, language, code, plan, chunks) -> str:
+    from core.compress import focus_for
     name, scope = ROLES[kind]
+    focus = focus_for(code, kind)
     notes = getattr(plan.focus, kind, "") if plan else ""
     return f"""You are the {name} in a multi-agent code review. Look ONLY for: {scope}.
 Planner notes: {notes or "none"}
 
-{context_block(chunks)}{file_block(filename, language, code)}
+{context_block(chunks)}{file_block(filename, language, code, focus)}
 
 How to work: go through the file ONE FUNCTION AT A TIME. For each function, ask:
 what do its name and docstring promise, which inputs could break it (empty, zero, negative, missing key,
@@ -166,11 +169,11 @@ def critic_prompt(filename, language, code, raw, tests, test_source, sandbox_not
     ]
     # compact: only failing tests, with their classified outcome (saves tokens)
     test_json = [{"name": t.name, "outcome": t.outcome, "error": t.error[:200]} for t in tests if not t.ok]
-    fact_json = [{"tool": f.agent.replace("Static: ", ""), "line": f.line, "title": f.title, "evidence": f.evidence}
-                 for f in facts]
+    fact_json = [{"tool": f.agent.replace("Static: ", ""), "line": f.line, "title": f.title} for f in facts]
+    focus = {n for f in list(raw) + list(facts) for n in range(f.line, f.end_line + 1)}
     return f"""You are the critic in a multi-agent code review. You decide what gets posted on the pull request.
 
-{file_block(filename, language, code)}
+{file_block(filename, language, code, focus)}
 
 Facts from static analysis tools (always true; they are added to the review automatically, so do not
 repeat them, but use them to judge the AI findings): {fact_json}

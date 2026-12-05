@@ -53,7 +53,8 @@ except ImportError:
     shim.mark = type("M", (), {"__getattr__": lambda self, n: (lambda *a, **k: (a[0] if a and callable(a[0]) else (lambda f: f)))})()
 
     def _skip(reason=""):
-        raise AssertionError("skipped: " + reason)
+        import unittest
+        raise unittest.SkipTest(reason)
     shim.skip = _skip
     sys.modules["pytest"] = shim
 
@@ -107,7 +108,9 @@ for name, fn in list(namespace.items()):
         results.append({"name": name, "ok": True, "error": ""})
     else:
         e = box.get("exc")
-        if isinstance(e, AssertionError):
+        if type(e).__name__ in ("SkipTest", "Skipped"):  # unittest.SkipTest / pytest.skip()
+            results.append({"name": name, "ok": True, "error": f"skipped: {e}"[:200]})
+        elif isinstance(e, AssertionError):
             results.append({"name": name, "ok": False, "error": "AssertionError: " + (str(e) or "assert failed")})
         else:
             tb = traceback.extract_tb(e.__traceback__)
@@ -116,7 +119,7 @@ for name, fn in list(namespace.items()):
             results.append({"name": name, "ok": False, "error": (msg + (f" ({where})" if where else ""))[:400]})
 
 # write to the real stdout: a stuck test may still hold the redirect
-sys.__stdout__.write(MARKER + json.dumps(results) + "\n")
+sys.__stdout__.write("\n" + MARKER + json.dumps(results) + "\n")
 sys.__stdout__.flush()
 # exit code 1 when any test failed (do not wait for a test stuck in an infinite loop)
 os._exit(1 if any(not r["ok"] for r in results) else 0)

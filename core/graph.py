@@ -74,6 +74,7 @@ class State(TypedDict, total=False):
     tests: list[TestResult]
     sandbox_mode: str
     sandbox_log: str
+    sandbox_stats: dict
     selected: list[str]
     review: Review
     errors: Annotated[list[str], operator.add]
@@ -300,8 +301,12 @@ def sandbox_node(state: State, config) -> dict:
         for r in results:
             if not r.ok:
                 _log(config, "sandbox", f"{r.name} [{r.outcome}]: {r.error[:160]} — {r.reason}", "warn")
+        stats = {**report.stats, "repairs": attempts, "outcomes": counts}
+        _log(config, "sandbox", f"run stats: {stats.get('duration_s')}s · collected {stats.get('collected')} · executed "
+             f"{stats.get('executed')} · passed {stats.get('passed')} · failed {stats.get('failed')} · skipped "
+             f"{stats.get('skipped')}" + (" · output truncated" if stats.get("output_truncated") else ""))
         return {"tests": results, "sandbox_mode": report.mode, "sandbox_log": "\n".join(log_parts)[-4000:],
-                "test_source": tests_src,
+                "test_source": tests_src, "sandbox_stats": stats,
                 "_count": f"{passed}/{len(ran)} passed", "_note": f"{report.mode} sandbox"
                 + (f" · {attempts} repair(s)" if attempts else "")}
     out = _run(config, "sandbox", work)
@@ -380,7 +385,7 @@ def critic_node(state: State, config) -> dict:
         filename=filename, language=state["language"], risk=risk, summary=summary,
         findings=kept, removed=removed + rejected, raw_count=len(raw) + len(facts), tests=tests,
         test_source=state.get("test_source", ""), sandbox_mode=state.get("sandbox_mode", "off"),
-        sandbox_log=state.get("sandbox_log", ""), context=state.get("context", []), repo=state.get("repo", {}),
+        sandbox_log=state.get("sandbox_log", ""), sandbox_stats=state.get("sandbox_stats", {}), context=state.get("context", []), repo=state.get("repo", {}),
         static_tools=state.get("static_tools", []), agents_run=state.get("selected", []), counts=counts,
         tool_status=state.get("tool_status", {}),
     )

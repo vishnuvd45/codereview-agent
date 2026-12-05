@@ -1,6 +1,6 @@
 # Architecture
 
-Status: Phases 1-3 complete (2026-12-05). This document describes the system as it is in the repository, not as planned.
+Status: Phases 1-4 complete (2026-12-05). This document describes the system as it is in the repository, not as planned.
 Planned work is in [DEVELOPMENT_ROADMAP.md](DEVELOPMENT_ROADMAP.md).
 
 ## 1. Stack inventory
@@ -135,6 +135,13 @@ Rules enforced in code:
 Deterministic classification first (where did it crash, was the error raised on purpose, was the call wrong);
 assertion failures are then judged by a model against names, docstrings and comments. A test that cannot be proven
 to fail because of the code is never used as evidence.
+
+### Sandbox run statistics (`core/sandbox.py`)
+
+Every run returns `stats`: mode, duration, written / collected / executed / passed / failed / skipped, exit code,
+failed phase, output bytes and truncation, the limits in force and (local POSIX runs only) CPU seconds and peak RSS.
+The review keeps the final run's stats plus repair count and outcome counts in `review.sandbox_stats`.
+Threat model and limits: [SECURITY.md](SECURITY.md).
 
 ## 5. API
 

@@ -41,6 +41,9 @@ class Settings:
     cache_dir: str
     sandbox_memory: str
     sandbox_cpus: str
+    sandbox_tmpfs: str         # size of the only writable folder (/tmp) in the container
+    sandbox_max_file_mb: int   # largest single file a test run may write
+    sandbox_seccomp: str       # "default" (Docker's profile) or a path to a stricter profile; "unconfined" is refused
     # Sandbox
     sandbox_mode: str          # docker (default) | local (explicit opt-in, trusted code only) | off
     review_mode: str           # fast | standard | deep (default for new reviews)
@@ -107,6 +110,9 @@ def get_settings() -> Settings:
         cache_dir=_env("CACHE_DIR", "data/cache"),
         sandbox_memory=_env("SANDBOX_MEMORY", "512m"),
         sandbox_cpus=_env("SANDBOX_CPUS", "1"),
+        sandbox_tmpfs=_env("SANDBOX_TMPFS", "256m"),
+        sandbox_max_file_mb=int(_env("SANDBOX_MAX_FILE_MB", "50")),
+        sandbox_seccomp=_env("SANDBOX_SECCOMP", "default"),
         sandbox_mode=_env("SANDBOX_MODE", "docker").lower(),
         review_mode=_env("REVIEW_MODE", "standard").lower(),
         sandbox_image=_env("SANDBOX_IMAGE", "python:3.11-slim"),

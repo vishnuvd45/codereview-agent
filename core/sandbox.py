@@ -19,6 +19,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -61,6 +62,32 @@ class SandboxReport:
     log: str = ""
     exit_code: int | None = None
     written: int = 0
+    stats: dict = field(default_factory=dict)
+
+
+def run_stats(results: list[TestResult], written: int, mode: str, exit_code: int | None, seconds: float,
+              output_bytes: int = 0, truncated: bool = False, usage: dict | None = None) -> dict:
+    """Counts for one sandbox run. 'collected' = tests the runner found; 'executed' = tests that ran to a result."""
+    phase = next((r.name for r in results if r.name in PHASES), "")
+    ran = [r for r in results if r.name not in PHASES]
+    skipped = [r for r in ran if r.ok and r.error.startswith("skipped")]
+    not_run = [r for r in ran if not r.ok and r.error.startswith("not run")]
+    s = get_settings()
+    stats = {
+        "mode": mode, "duration_s": round(seconds, 2), "exit_code": exit_code, "written": written,
+        "collected": len(ran), "executed": len(ran) - len(skipped) - len(not_run),
+        "passed": sum(1 for r in ran if r.ok) - len(skipped), "failed": sum(1 for r in ran if not r.ok) - len(not_run),
+        "skipped": len(skipped) + len(not_run), "failed_phase": phase, "output_bytes": output_bytes,
+        "output_truncated": truncated,
+        "limits": {"memory": s.sandbox_memory, "cpus": s.sandbox_cpus, "pids": SANDBOX_PIDS,
+                   "timeout_s": s.sandbox_timeout, "tmpfs": s.sandbox_tmpfs, "max_file_mb": s.sandbox_max_file_mb,
+                   "max_output_kb": MAX_OUTPUT_CHARS // 1000} if mode == "docker" else
+                  {"timeout_s": s.sandbox_timeout, "max_output_kb": MAX_OUTPUT_CHARS // 1000,
+                   "isolation": "none (SANDBOX_MODE=local: trusted code only, no memory/file limits)"},
+    }
+    stats["resources"] = usage or {"cpu_s": None, "max_rss_mb": None,
+                                   "note": "not measured inside Docker" if mode == "docker" else "not available on this OS"}
+    return stats
 
 
 @dataclass
@@ -270,11 +297,17 @@ def _clean(text: str) -> str:
     return "\n".join(lines)[-700:]
 
 
+def _marker_line(out: str) -> str:
+    """The results line, even when a test printed text without a trailing newline right before it."""
+    i = out.rfind(MARKER)
+    return out[i:].split("\n", 1)[0] if i >= 0 else ""
+
+
 def _parse_marker(out: str) -> list[TestResult]:
-    for line in reversed(out.splitlines()):
-        if line.startswith(MARKER):
-            return [TestResult(name=r["name"], ok=r["ok"], error=" ".join(str(r.get("error", "")).split())[:400])
-                    for r in json.loads(line[len(MARKER):])]
+    line = _marker_line(out)
+    if line:
+        return [TestResult(name=r["name"], ok=r["ok"], error=" ".join(str(r.get("error", "")).split())[:400])
+                for r in json.loads(line[len(MARKER):])]
     raise RuntimeError("sandbox produced no results: " + _clean(out)[-300:])
 
 
@@ -298,8 +331,8 @@ def _parse_gotest(out: str, tests: str) -> list[TestResult]:
         elif m:
             ok = m.group(1) != "FAIL"
             last_result = m.group(2)
-            results[last_result] = TestResult(name=last_result, ok=ok,
-                                              error="" if ok else ("; ".join(pending)[:400] or "test failed"))
+            err = "skipped" if m.group(1) == "SKIP" else "" if ok else ("; ".join(pending)[:400] or "test failed")
+            results[last_result] = TestResult(name=last_result, ok=ok, error=err)
             pending = []
         elif line.startswith("    ") and ".go:" in line:
             pending.append(line.strip())
@@ -331,16 +364,24 @@ def run_tests_report(code: str, tests: str, repo_dir: str | None = None, module_
     mode = mode_for(language)
     written = count_tests(tests, language)
     if not lang or mode == "off":
-        return SandboxReport([], "off", written=written)
+        return SandboxReport([], "off", written=written, stats={"mode": "off", "written": written})
     s = get_settings()
     timeout = s.sandbox_timeout + lang.extra_timeout
+    started = time.perf_counter()
+    usage: dict | None = None
     with tempfile.TemporaryDirectory(prefix="cra-") as tmp:
         work = Path(tmp)
         steps = lang.prepare(work, code, tests, module_name)
         if mode == "docker":
             out, exit_code = _run_docker(lang, steps, work, repo_dir, module_name, timeout)
         else:
+            before = _child_usage()
             out, exit_code = _run_local(lang, steps, work, repo_dir, module_name, timeout)
+            after = _child_usage()
+            if before and after:
+                usage = {"cpu_s": round(after[0] - before[0], 2), "max_rss_mb": round(after[1], 1)}
+    seconds = time.perf_counter() - started
+    truncated = TRUNCATED in out
     failed = re.search(rf"^{FAIL}(.+)$", out, re.M)
     if failed:
         results = [TestResult(name=failed.group(1).strip(), ok=False, error=_clean(out[failed.end():]) or "failed")]
@@ -356,8 +397,20 @@ def run_tests_report(code: str, tests: str, repo_dir: str | None = None, module_
         results.append(TestResult(name="collect tests", ok=False,
                                   error=f"0 of {written} written tests were found by the {language} test runner "
                                         "(the generated tests do not follow the expected format)"))
-    log_text = "\n".join(l for l in out.splitlines() if not l.startswith(MARKER)).strip()
-    return SandboxReport(results, mode, log=_clean_log(log_text), exit_code=exit_code, written=written)
+    log_text = "\n".join(l.split(MARKER)[0] for l in out.splitlines() if not l.startswith(MARKER)).strip()
+    stats = run_stats(results, written, mode, exit_code, seconds, len(out.encode("utf-8", "replace")), truncated, usage)
+    return SandboxReport(results, mode, log=_clean_log(log_text), exit_code=exit_code, written=written, stats=stats)
+
+
+def _child_usage() -> tuple[float, float] | None:
+    """(CPU seconds, peak RSS in MB) of finished child processes. POSIX only; peak RSS is the max over children."""
+    try:
+        import resource
+    except ImportError:
+        return None
+    ru = resource.getrusage(resource.RUSAGE_CHILDREN)
+    rss_mb = ru.ru_maxrss / (1024 * 1024 if sys.platform == "darwin" else 1024)
+    return ru.ru_utime + ru.ru_stime, rss_mb
 
 
 def _clean_log(text: str) -> str:
@@ -371,15 +424,17 @@ ENV_ERROR = re.compile(
     r"Failed opening required|Class \"[\w\\]+\" not found", re.I)
 
 
-MAX_OUTPUT_CHARS = 200_000
+MAX_OUTPUT_CHARS = int(os.getenv("SANDBOX_MAX_OUTPUT_KB", "200")) * 1000
+TRUNCATED = "[... output truncated ...]"
+SANDBOX_PIDS = 256
 
 
 def _bounded(text: str) -> str:
     """Cap output a test run can produce (a test printing in a loop must not fill memory)."""
     if len(text) <= MAX_OUTPUT_CHARS:
         return text
-    marker = next((l for l in reversed(text.splitlines()) if l.startswith(MARKER)), "")
-    return text[:MAX_OUTPUT_CHARS // 2] + "\n[... output truncated ...]\n" + text[-MAX_OUTPUT_CHARS // 4:] + ("\n" + marker if marker else "")
+    marker = _marker_line(text)
+    return text[:MAX_OUTPUT_CHARS // 2] + f"\n{TRUNCATED}\n" + text[-MAX_OUTPUT_CHARS // 4:] + ("\n" + marker if marker else "")
 
 
 def _fill(argv: list[str], out_dir: str) -> list[str]:
@@ -389,7 +444,7 @@ def _fill(argv: list[str], out_dir: str) -> list[str]:
 def _run_local(lang: Lang, steps: list[Step], work: Path, repo_dir, module_name, timeout) -> tuple[str, int | None]:
     out_dir = work / "out"
     out_dir.mkdir()
-    secret = ("GITHUB_", "OPENAI_API_KEY", "AWS_", "AZURE_")
+    secret = ("GITHUB_", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "AWS_", "AZURE_")
     env = {k: v for k, v in os.environ.items() if not k.startswith(secret)}
     env.update({k: v.replace("{out}", str(out_dir)) for k, v in lang.env.items()})
     env.update({"PYTHONDONTWRITEBYTECODE": "1", "MODULE_NAME": module_name})
@@ -412,6 +467,20 @@ def _run_local(lang: Lang, steps: list[Step], work: Path, repo_dir, module_name,
     return log_text, code
 
 
+def seccomp_args() -> list[str]:
+    """Docker applies its default seccomp profile unless told otherwise. SANDBOX_SECCOMP may point to a stricter
+    profile (JSON). Disabling seccomp ("unconfined") is refused."""
+    value = get_settings().sandbox_seccomp
+    if not value or value == "default":
+        return []
+    if value.lower() == "unconfined":
+        log.warning("SANDBOX_SECCOMP=unconfined is not allowed; using Docker's default seccomp profile")
+        return []
+    if not Path(value).is_file():
+        raise RuntimeError(f"SANDBOX_SECCOMP profile not found: {value}")
+    return ["--security-opt", f"seccomp={Path(value).resolve()}"]
+
+
 def _run_docker(lang: Lang, steps: list[Step], work: Path, repo_dir, module_name, timeout) -> tuple[str, int | None]:
     out_dir = "/tmp/out"
     # copy the read-only files to a writable scratch folder, so code that creates files (e.g. SQLite) works
@@ -424,9 +493,13 @@ def _run_docker(lang: Lang, steps: list[Step], work: Path, repo_dir, module_name
             log_file = f"/tmp/step{i}.log"
             script.append(f"{cmd} > {log_file} 2>&1 || {{ echo '{FAIL}{step.phase}'; tail -c 2000 {log_file}; exit 0; }}")
     name = f"cra-{uuid.uuid4().hex[:10]}"
-    cmd = ["docker", "run", "--rm", "--name", name, "--network", "none", "--memory", get_settings().sandbox_memory,
-           "--memory-swap", get_settings().sandbox_memory, "--cpus", get_settings().sandbox_cpus, "--pids-limit", "256", "--read-only", "--tmpfs", "/tmp:rw,exec,size=256m,mode=1777",
+    s = get_settings()
+    cmd = ["docker", "run", "--rm", "--name", name, "--network", "none", "--memory", s.sandbox_memory,
+           "--memory-swap", s.sandbox_memory, "--cpus", s.sandbox_cpus, "--pids-limit", str(SANDBOX_PIDS),
+           "--read-only", "--tmpfs", f"/tmp:rw,exec,size={s.sandbox_tmpfs},mode=1777",
+           "--ulimit", f"fsize={s.sandbox_max_file_mb * 1024 * 1024}", "--ulimit", "nofile=256:256",
            "--user", "65534:65534", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+           *seccomp_args(),
            "-e", "HOME=/tmp",
            "-e", "PYTHONDONTWRITEBYTECODE=1", "-e", f"MODULE_NAME={module_name}",
            "-v", f"{work}:/work:ro", "-w", "/work"]

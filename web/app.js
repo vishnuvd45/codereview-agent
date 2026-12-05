@@ -249,7 +249,9 @@ function renderResults() {
   const phases = ["load file", "load tests", "collect tests"];
   const ran = r.tests.filter((t) => !phases.includes(t.name)), ranPassed = ran.filter((t) => t.ok).length;
   const written = (state.nodes.tests && state.nodes.tests.count) || "";
-  $("#testsMeta").textContent = r.tests.length ? `${written ? written + " written · " : ""}${ran.length} ran · ${ranPassed} passed · ${r.sandbox_mode}` : r.sandbox_mode;
+  const ss = r.sandbox_stats || {};
+  $("#testsMeta").textContent = r.tests.length ? `${written ? written + " written · " : ""}${ran.length} ran · ${ranPassed} passed${ss.skipped ? ` · ${ss.skipped} skipped` : ""}${ss.duration_s != null ? ` · ${ss.duration_s}s` : ""} · ${r.sandbox_mode}` : r.sandbox_mode;
+  $("#testsMeta").title = ss.limits ? "limits: " + Object.entries(ss.limits).map(([k, v]) => `${k}=${v}`).join(", ") : "";
   $("#sandboxLog").textContent = r.sandbox_log || "No output.";
   $("#tests").innerHTML = r.tests.length
     ? r.tests.map((t) => `<li class="tp"><b class="${t.ok ? "pass" : "fail"}">${t.ok ? "PASS" : "FAIL"}</b><span class="tn">${esc(t.name)}${t.ok ? "" : `<span class="oc ${esc(t.outcome)}">${esc((t.outcome || "").replace("_", " "))}</span>`}</span>${t.ok ? "" : `<span class="te">${esc(t.error)}</span><span class="tr">${esc(t.reason || "")}</span>`}</li>`).join("")

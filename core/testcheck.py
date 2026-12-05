@@ -105,7 +105,9 @@ def _source_line(code: str, error: str) -> str:
 def classify(results: list[TestResult], code: str) -> None:
     for r in results:
         e = r.error
-        if r.ok:
+        if r.ok and e.startswith("skipped"):
+            r.outcome, r.reason = "skipped", "the test skipped itself"
+        elif r.ok:
             r.outcome, r.reason = "passed", ""
         elif r.name == "load file":
             if "environment problem" in e or re.search(r"No module named|Cannot find module|cannot load such file|"

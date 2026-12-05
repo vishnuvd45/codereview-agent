@@ -13,6 +13,9 @@ Last updated: 2026-12-05.
 | Multi-agent pipeline, verifier, critic, policy | yes (FakeLLM, replay of a real bad run) | partly: earlier 7B run by the user (433 s, before optimisation) |
 | Test sandbox, 9 languages | yes — real runtimes in the cloud | pending (Docker Desktop) |
 | Docker hardening flags | yes (command checked) | pending |
+| Sandbox run statistics (duration, collected/executed/passed/failed/skipped) | yes — real local runs; Docker path with a mocked `docker run` | pending (Docker Desktop) |
+| Artifact limits (tmpfs size, `--ulimit fsize`, nofile, output cap) | flags checked; output cap tested with a real run | pending — needs a real container to confirm fsize is enforced |
+| Seccomp: default profile, custom profile, `unconfined` refused | yes (command checked) | pending |
 | Model routing by task and risk | yes (`tests/test_hardware.py`) | pending |
 | One call at a time, grouped by model | yes (thread test) | pending |
 | Unload on model switch | code path only | pending |

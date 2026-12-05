@@ -232,6 +232,8 @@ Everything is in `.env` (see `.env.example`):
 | `LLM_CACHE`, `REVIEW_CACHE` | on | Reuse answers / whole reviews |
 | `SANDBOX_MODE` | `docker` | `docker` (isolated), `local` (your own trusted code only), `off` |
 | `SANDBOX_MEMORY`, `SANDBOX_CPUS` | `512m`, `1` | Test container limits |
+| `SANDBOX_TMPFS`, `SANDBOX_MAX_FILE_MB`, `SANDBOX_MAX_OUTPUT_KB` | `256m`, `50`, `200` | Artifact limits: writable /tmp size, largest file, captured output |
+| `SANDBOX_SECCOMP` | `default` | Docker's default seccomp profile, or a path to a stricter JSON profile (`unconfined` is refused) |
 | `RAG_ENABLED`, `RAG_TOP_K` | `true`, `4` | Repo context retrieval |
 | `REPO_CONTEXT_CHARS` | `6000` | Budget for cross-file context in prompts (about 1,500 tokens) |
 | `REPO_INDEX_TREE_SITTER` | `true` | Use tree-sitter for JS/TS/Go/Java when `tree-sitter-language-pack` is installed (regex otherwise) |

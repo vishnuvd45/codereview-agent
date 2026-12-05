@@ -16,7 +16,7 @@
     <div class="mark" aria-hidden="true"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#0a2540" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M8 6l-5 6 5 6"/><path d="M16 6l5 6-5 6"/><path d="M13.5 4l-3 16"/></svg></div>
     <div>
       <h1>CodeReview Agent</h1>
-      <p class="sub">Multi-agent code review for any language: a planner, four specialists in parallel, AI-written tests run in a sandbox, and a critic that removes noise.</p>
+      <p class="sub">Multi-agent code review for any language: a planner, specialists in parallel, AI-written tests run in a sandbox, a critic that removes noise, and fixes verified in an isolated copy.</p>
     </div>
   </div>
   <span class="pill" id="status"><i></i><span id="statusText">Connecting…</span></span>
@@ -82,6 +82,11 @@
       <div class="cv" id="cv"></div>
     </section>
     <div class="side">
+      <section class="card" aria-label="Verified fixes">
+        <div class="cardh"><h2>Fixes</h2><span class="note mono" id="fixMeta"></span></div>
+        <p class="note" style="margin:0 0 8px">Each patch was applied to an isolated copy and checked with the tests and static analysis. Approving only records your decision: no repository is changed.</p>
+        <ul class="list" id="fixes"></ul>
+      </section>
       <section class="card" aria-label="Sandbox tests">
         <div class="cardh"><h2>Sandbox tests</h2><span class="note mono" id="testsMeta"></span></div>
         <ul class="list" id="tests"></ul>

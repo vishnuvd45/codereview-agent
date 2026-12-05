@@ -31,7 +31,7 @@ Problems recorded from run 3, each now a regression test in `tests/test_regressi
 | 13 | Token consumption | reduced: fewer calls, compact critic prompt; **needs a new laptop measurement** |
 | 14 | Sandbox isolation | fixed: Docker-only default, hardened container (test_14 ×2) |
 | 15 | Repository-level reasoning | open, Phase 3 |
-| 16 | Automatic fix verification | open, Phase 2 |
+| 16 | Automatic fix verification | fixed in Phase 2: fix agent + regression validation (test_16) |
 
 ## B. Deterministic measurements (reproducible without a model)
 

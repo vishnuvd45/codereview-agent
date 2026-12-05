@@ -20,7 +20,8 @@ from typing import Annotated, Callable, TypedDict
 from langgraph.graph import END, START, StateGraph
 
 from app.config import get_settings
-from core import cache, policy, prompts, rag, resources, routing, sandbox, static, supervisor, testcheck, verify
+from core import (cache, fixes, policy, prompts, quality, rag, resources, routing, sandbox, static, supervisor,
+                  testcheck, verify)
 from core.agents import clean_findings
 from core.code_utils import language_of, line_count
 from core.llm import LLMClient, get_client, model_for
@@ -41,6 +42,7 @@ class Options:
     use_rag: bool = True
     use_tests: bool = True
     use_critic: bool = True
+    use_fixes: bool = True   # standard/deep: patch verified findings and validate the patch (core/fixes.py)
 
 
 @dataclass
@@ -65,6 +67,8 @@ class State(TypedDict, total=False):
     findings: Annotated[list[Finding], operator.add]
     static_findings: list[Finding]
     static_tools: list[str]
+    quality_findings: list[Finding]
+    tool_status: Annotated[dict, _merge]
     test_source: str
     tests: list[TestResult]
     sandbox_mode: str
@@ -146,6 +150,22 @@ def static_node(state: State, config) -> dict:
     out = _run(config, "static", work)
     out.setdefault("static_findings", [])
     out.setdefault("static_tools", [])
+    return out
+
+
+def quality_node(state: State, config) -> dict:
+    """Code Quality agent: radon complexity / maintainability, function size, dead code. Deterministic."""
+    def work():
+        found, status = quality.analyze(state["code"], state["language"])
+        ran = [k for k, v in status.items() if v == "ran"]
+        _log(config, "quality", (" · ".join(f"L{f.line} {f.title}" for f in found) or "no issues")
+             + f" ({', '.join(f'{k}: {v}' for k, v in status.items())})")
+        return {"quality_findings": found, "tool_status": status,
+                "_count": f"{len(found)} finding{'s' if len(found) != 1 else ''}",
+                "_note": " + ".join(ran) or "no checks for this language",
+                "_status": "done" if ran else "skip"}
+    out = _run(config, "quality", work)
+    out.setdefault("quality_findings", [])
     return out
 
 
@@ -280,7 +300,7 @@ def sandbox_node(state: State, config) -> dict:
 
 def critic_node(state: State, config) -> dict:
     raw = state.get("findings", [])
-    facts = state.get("static_findings", [])
+    facts = state.get("static_findings", []) + state.get("quality_findings", [])
     tests = state.get("tests", [])
     code, filename = state["code"], state["filename"]
     rejected: list[RemovedFinding] = []
@@ -349,8 +369,44 @@ def critic_node(state: State, config) -> dict:
         test_source=state.get("test_source", ""), sandbox_mode=state.get("sandbox_mode", "off"),
         sandbox_log=state.get("sandbox_log", ""), context=state.get("context", []),
         static_tools=state.get("static_tools", []), agents_run=state.get("selected", []), counts=counts,
+        tool_status=state.get("tool_status", {}),
     )
     out["review"] = review
+    return out
+
+
+def fix_node(state: State, config) -> dict:
+    """Fix agent + regression validation for verified findings (see core/fixes.py)."""
+    review: Review | None = state.get("review")
+
+    def work():
+        rt = _rt(config)
+        if review is None:
+            return {"_status": "skip", "_note": "no review"}
+        if "fix" not in state.get("selected", []) or not rt.options.use_fixes:
+            return {"_status": "skip", "_note": "not run in this mode"}
+        s = get_settings()
+        todo = fixes.candidates(review.findings, review.tests, s.fix_max_findings)
+        if not todo:
+            return {"_status": "skip", "_note": "no verified finding with a local fix"}
+        code, filename, lang = state["code"], state["filename"], state["language"]
+        before = fixes.facts(filename, lang, code)
+        made = []
+        for f in todo:
+            if rt.cancelled():
+                raise Cancelled()
+            fx = fixes.propose(filename=filename, language=lang, code=code, finding=f, tests=review.tests,
+                               test_source=review.test_source, repo_dir=state.get("repo_dir"), before_facts=before,
+                               client=lambda: rt.client("fix"), max_iterations=s.fix_max_iterations,
+                               log_fn=lambda m, lvl: _log(config, "fix", m, lvl))
+            made.append(fx)
+        review.fixes = made
+        n_ok = sum(x.status == "verified" for x in made)
+        return {"review": review, "_count": f"{n_ok}/{len(made)} verified",
+                "_note": ", ".join(f"{x.id} {x.status}" for x in made)}
+    out = _run(config, "fix", work)
+    if review is not None:
+        out["review"] = review
     return out
 
 
@@ -366,14 +422,18 @@ def build_graph():
     g.add_node("test_writer", test_writer_node)
     g.add_node("sandbox", sandbox_node)
     g.add_node("critic", critic_node)
+    g.add_node("quality", quality_node)
+    g.add_node("fix", fix_node)
     g.add_edge(START, "retrieve")
     g.add_edge("retrieve", "planner")
     g.add_edge("retrieve", "static")
+    g.add_edge("retrieve", "quality")
     for branch in ("bug", "security", "performance", "test_writer"):
         g.add_edge("planner", branch)
     g.add_edge("test_writer", "sandbox")
-    g.add_edge(["bug", "security", "performance", "sandbox", "static"], "critic")
-    g.add_edge("critic", END)
+    g.add_edge(["bug", "security", "performance", "sandbox", "static", "quality"], "critic")
+    g.add_edge("critic", "fix")
+    g.add_edge("fix", END)
     return g.compile()
 
 
@@ -421,7 +481,8 @@ def run_review(filename: str, code: str, repo_dir: str | None = None, emit: Emit
     with resources.Monitor() as mon:
         final = _GRAPH.invoke(
             {"filename": filename, "language": language, "code": code, "repo_dir": repo_dir,
-             "findings": [], "errors": [], "timings": {}, "profile": {}, "static_findings": []},
+             "findings": [], "errors": [], "timings": {}, "profile": {}, "static_findings": [],
+             "quality_findings": [], "tool_status": {}},
             config={"configurable": {"runtime": rt}, "max_concurrency": 4},
         )
     review: Review = final["review"]

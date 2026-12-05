@@ -38,6 +38,8 @@ POLICY: dict[str, tuple[str, str, str, str]] = {
     "strbuild": ("", "", "low", "medium"),
     "unused": ("", "", "info", "low"),
     "typehint": ("", "", "info", "info"),
+    "complexity": ("", "", "info", "medium"),
+    "deadcode": ("CWE-561", "", "info", "low"),
 }
 
 

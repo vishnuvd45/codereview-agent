@@ -29,7 +29,7 @@ MODES = ("fast", "standard", "deep")
 @dataclass
 class Plan:
     mode: str
-    agents: list[str] = field(default_factory=list)   # bug, security, performance, tests, planner, critic, judge
+    agents: list[str] = field(default_factory=list)   # bug, security, performance, tests, planner, critic, judge, fix
     reasons: dict[str, str] = field(default_factory=dict)
     complexity: str = "small"
     lines: int = 0
@@ -49,6 +49,7 @@ def plan(code: str, language: str, mode: str = "standard") -> Plan:
     if mode == "fast":
         p.agents = ["bug"]
         p.reasons = {"bug": "one combined reviewer (bugs, security, performance)",
+                     "fix": "fast mode does not generate or verify fixes",
                      "tests": "fast mode does not run tests", "critic": "fast mode uses the verifier only"}
     else:
         p.agents = ["bug"]
@@ -69,6 +70,9 @@ def plan(code: str, language: str, mode: str = "standard") -> Plan:
         else:
             p.reasons["tests"] = "skipped: " + sandbox.why_off(language)
         p.agents.append("critic")
+        p.agents.append("fix")
+        p.reasons["fix"] = ("verified findings get a minimal patch, checked in an isolated copy "
+                            "(the review's own fix first, the fix model only when needed)")
         if mode == "deep":
             p.agents.append("planner")
             p.reasons["planner"] = "deep mode: a model writes a detailed brief for each specialist"
@@ -76,6 +80,7 @@ def plan(code: str, language: str, mode: str = "standard") -> Plan:
             p.reasons["planner"] = "skipped: the supervisor planned this review without a model call"
 
     calls = sum(1 for a in p.agents if a in ("bug", "security", "performance", "tests", "critic", "planner"))
+    # fixes: the review's own replacement is tried first without a model call, so 0 calls is common
     p.model_calls = calls + (1 if "judge" in p.agents else 0)
     lo, hi = {"fast": (10, 40), "standard": (30, 120), "deep": (90, 300)}[mode]
     scale = {"small": 1.0, "medium": 1.6, "large": 2.5}[complexity]

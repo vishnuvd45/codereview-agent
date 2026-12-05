@@ -212,6 +212,64 @@ def test_15_validated_repository_level_reasoning():
     pass
 
 
-@pytest.mark.skip(reason="planned: Phase 2 (fix agent + regression validation in the sandbox)")
-def test_16_automatic_fix_verification():
-    pass
+# 16. Automatic fix verification: patch in an isolated copy, re-run tests + static analysis, feed failures back
+AVG = "def average(xs):\n    return sum(xs) / len(xs)\n\n\ndef total(xs):\n    return sum(xs)\n"
+AVG_TESTS = ("def test_average_empty():\n    assert average([]) == 0.0, 'empty list gives 0.0'\n\n"
+             "def test_average():\n    assert average([2, 4]) == 3\n\n"
+             "def test_total():\n    assert total([1, 2]) == 3\n")
+
+
+class FixingRun:
+    """Reviewer suggests a fix that breaks a passing test; the fix agent's first try adds eval (new bandit finding);
+    its second try is correct. The loop must reject the first two with evidence and verify the third."""
+    prompts: list = []
+
+    def __init__(self, role):
+        self.model, self.usage, self.role = f"sim-{role}", Usage(), role
+
+    def generate(self, prompt, schema):
+        from core.models import FixSuggestion
+        quote = "return sum(xs) / len(xs)"
+        if schema is SpecialistResult:
+            if "Bug hunter" in prompt:
+                return SpecialistResult(findings=[RawFinding(quote=quote, line=2, end_line=2, severity="medium",
+                                                             title="Crash on empty list", message="len(xs) is 0",
+                                                             fix="    return 0.0")])
+            return SpecialistResult()
+        if schema is TestSuite:
+            return TestSuite(tests=AVG_TESTS)
+        if schema is CriticResult:
+            from core.models import CriticFinding
+            return CriticResult(risk="medium", summary="crash", kept=[CriticFinding(
+                agent="Bug hunter", quote=quote, line=2, end_line=2, severity="medium", title="Crash on empty list",
+                message="len(xs) is 0", fix="    return 0.0")])
+        if schema is FixSuggestion:
+            FixingRun.prompts.append(prompt)
+            if len(FixingRun.prompts) == 1:
+                return FixSuggestion(replacement="    return eval('sum(xs) / len(xs)') if xs else 0.0",
+                                     explanation="guard empty input", regression_risk="low")
+            return FixSuggestion(replacement="return sum(xs) / len(xs) if xs else 0.0",  # indentation dropped
+                                 explanation="Return 0.0 for an empty list instead of dividing by zero.",
+                                 regression_risk="low")
+        raise AssertionError(schema)
+
+
+def test_16_automatic_fix_verification(tmp_path):
+    FixingRun.prompts = []
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "stats.py").write_text(AVG)
+    review = run_review("stats.py", AVG, repo_dir=str(repo), client=FixingRun, options=Options(mode="standard"))
+    assert len(review.fixes) == 1
+    fx = review.fixes[0]
+    assert [c.verdict for c in fx.checks] == ["failed", "failed", "verified"] and fx.iterations == 3
+    first, second, third = fx.checks
+    assert first.source == "reviewer" and first.broken_tests == ["test_average"]       # behaviour regression caught
+    assert second.source == "fix agent" and any("eval" in n.lower() for n in second.new_findings)  # new vuln caught
+    assert "test_average" in FixingRun.prompts[0] and "eval" in FixingRun.prompts[1]  # evidence fed back
+    assert third.fixed_tests == ["test_average_empty"] and not third.broken_tests and not third.new_findings
+    assert fx.status == "verified" and "test_average_empty" in fx.verified_by
+    assert fx.replacement == "    return sum(xs) / len(xs) if xs else 0.0"         # indentation restored
+    assert "-    return sum(xs) / len(xs)\n+    return sum(xs) / len(xs) if xs else 0.0" in fx.diff
+    assert fx.approval == "pending"
+    assert (repo / "stats.py").read_text() == AVG  # the user's files are never modified

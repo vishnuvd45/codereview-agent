@@ -93,3 +93,25 @@ def test_pr_comment_placement():
     assert other == [f3]
     body = summary_body([review], [("a.py", f3)], len(inline), skipped=0)
     assert "a.py:20" in body and "Merge risk" in body
+
+
+def test_fix_list_approve_reject(monkeypatch, fake, tmp_path):
+    monkeypatch.setattr(graph, "get_client", lambda r, *a: FakeLLM(r, delay=0))
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "helpers.py").write_text(SAMPLE)
+    rid = client.post("/api/reviews", json={"filename": "helpers.py", "code": SAMPLE, "mode": "deep",
+                                            "repo_path": str(repo)}).json()["id"]
+    assert wait_done(rid)["status"] == "done"
+    fixes = client.get(f"/api/reviews/{rid}/fixes").json()
+    fx = next(f for f in fixes if f["status"] == "verified")
+    assert fx["approval"] == "pending" and fx["diff"].startswith("--- a/helpers.py")
+    r = client.post(f"/api/reviews/{rid}/fixes/{fx['id']}/approve").json()
+    assert r["fix"]["approval"] == "approved" and r["applied_to_repository"] is False
+    assert (repo / "helpers.py").read_text() == SAMPLE  # approval never writes to the repository
+    from app import store
+    saved = store.get(rid)["review"]["fixes"]
+    assert next(f for f in saved if f["id"] == fx["id"])["approval"] == "approved"  # persisted
+    assert client.post(f"/api/reviews/{rid}/fixes/{fx['id']}/reject").json()["fix"]["approval"] == "rejected"
+    assert client.post(f"/api/reviews/{rid}/fixes/FX-NOPE/approve").status_code == 404
+    assert client.get("/api/reviews/nope/fixes").status_code == 404

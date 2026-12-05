@@ -32,6 +32,8 @@ CATEGORIES = [
     ("balance", r"balance|insufficient|overdraw|sufficient|stock|inventory"),
     ("strbuild", r"string built|concatenat|\+= in a loop|quadratic|string builder|join"),
     ("emptycrash", r"empty (list|input|array)|crash on empty"),
+    ("complexity", r"cyclomatic complexity|maintainability index|function too long"),
+    ("deadcode", r"unreachable code|dead code|unused private function"),
 ]
 
 SQL_WORDS = re.compile(r"(?i)\b(select|insert|update|delete|where|values)\b")
@@ -57,7 +59,7 @@ def _window(lines: list[str], f: Finding, before: int = 2, after: int = 3) -> st
 
 def check(f: Finding, lines: list[str]) -> str | None:
     """None if the claim is supported; otherwise the reason it is rejected."""
-    if f.agent.startswith("Static:") or f.status == "confirmed":
+    if f.agent.startswith(("Static:", "Quality:")) or f.status == "confirmed":
         return None
     if f.quote.startswith("__MISSING__"):
         return f"the quoted code \"{f.quote[11:60]}\" is not in the file"

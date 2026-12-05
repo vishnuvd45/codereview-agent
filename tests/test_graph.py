@@ -25,14 +25,16 @@ def test_full_pipeline(fake):
     assert review.sandbox_mode == "local"
     # every node reported, in a sensible order
     done = [e["node"] for e in events if e["type"] == "node" and e["status"] != "start"]
-    assert done[0] == "retrieve" and done[-1] == "critic"
-    assert set(done) == {"retrieve", "static", "planner", "bug", "security", "performance", "tests", "sandbox", "critic"}
+    assert done[0] == "retrieve" and done[-2:] == ["critic", "fix"]
+    assert set(done) == {"retrieve", "static", "quality", "planner", "bug", "security", "performance", "tests",
+                         "sandbox", "critic", "fix"}
     assert set(review.timings) >= {"planner", "critic"}
 
 
 def test_specialists_run_in_parallel(fake):
     start = time.perf_counter()
-    run_review("helpers.py", SAMPLE, client=lambda r: FakeLLM(r, delay=0.5), options=DEEP)
+    # fixes run after the critic by design (sequential, one model at a time); this test measures the fan-out
+    run_review("helpers.py", SAMPLE, client=lambda r: FakeLLM(r, delay=0.5), options=Options(mode="deep", use_fixes=False))
     # planner + (4 parallel branches) + critic = ~3 steps of 0.5s, not 6
     assert time.perf_counter() - start < 2.6
 

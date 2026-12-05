@@ -4,7 +4,7 @@ What has been checked, and how. "Mock-tested" means automated tests with fake mo
 "Locally validated" means run on the target laptop with real models. Nothing below is marked validated until it has
 been run there and the output saved.
 
-Last updated: 2026-12-04.
+Last updated: 2026-12-05.
 
 | Feature | Mock-tested (CI, cloud) | Locally validated (laptop) |
 | --- | --- | --- |
@@ -25,6 +25,10 @@ Last updated: 2026-12-04.
 | Per-model benchmark (1.5B / 3B / 7B / routed) | harness tested with static-only | **pending — no numbers yet** |
 | PowerShell scripts | written, not executed (no Windows in cloud) | pending |
 | GitHub App webhook | yes (signed payload tests) | pending |
+| Fix agent (reviewer fix first, fix model on failure, ≤3 attempts) | yes (stub models; `test_16`, `tests/test_fixes.py`) | pending — real 7B fix quality not measured |
+| Regression validation (patched copy, tests + static before/after) | yes — real ruff/bandit/radon and real local test runs | pending (Docker sandbox path) |
+| Fix approve / reject API, Fixes card in the UI | API yes (`tests/test_api.py`); UI written, not browser-tested | pending |
+| Code quality agent (radon cc/mi, function size, dead code) | yes — real radon on real code | pending |
 
 ## How to validate on the laptop
 

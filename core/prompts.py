@@ -169,7 +169,7 @@ def critic_prompt(filename, language, code, raw, tests, test_source, sandbox_not
     ]
     # compact: only failing tests, with their classified outcome (saves tokens)
     test_json = [{"name": t.name, "outcome": t.outcome, "error": t.error[:200]} for t in tests if not t.ok]
-    fact_json = [{"tool": f.agent.replace("Static: ", ""), "line": f.line, "title": f.title} for f in facts]
+    fact_json = [{"tool": f.agent.replace("Static: ", "").replace("Quality: ", ""), "line": f.line, "title": f.title} for f in facts]
     focus = {n for f in list(raw) + list(facts) for n in range(f.line, f.end_line + 1)}
     return f"""You are the critic in a multi-agent code review. You decide what gets posted on the pull request.
 
@@ -208,3 +208,38 @@ def single_agent_prompt(filename, language, code) -> str:
 
 Use exact line numbers from the left column, and copy the problem line into "quote". No style advice. At most 8 findings.
 Answer with JSON: {{"findings": [{{"quote", "line", "end_line", "severity", "title", "message", "fix"}}]}}"""
+
+
+def fix_prompt(filename, language, code, finding, history=()) -> str:
+    """Fix agent: one minimal replacement for the finding's lines. Earlier failed attempts come back as evidence."""
+    focus = set(range(max(1, finding.line - 8), finding.end_line + 9))
+    lines = code.rstrip("\n").split("\n")
+    original = "\n".join(lines[finding.line - 1:finding.end_line])
+    tries = ""
+    for i, (rep, chk) in enumerate(history[-2:], start=1):
+        tries += (f"\nAttempt {i} (rejected by the regression check):\n```\n{rep[:800]}\n```\n"
+                  f"Evidence: {'; '.join(chk.errors)[:600] or chk.verdict}\n")
+    return f"""You are the fix agent in a code review system. Write the smallest change that fixes ONE verified problem.
+
+{file_block(filename, language, code, focus)}
+
+Problem ({finding.severity}, lines {finding.line}-{finding.end_line}): {finding.title}
+{finding.message[:400]}
+Evidence: {(finding.evidence or "none")[:400]}
+
+Lines {finding.line}-{finding.end_line} now:
+```
+{original}
+```
+{tries}
+Rules:
+- replacement: the new code for lines {finding.line}-{finding.end_line} ONLY, with the file's exact indentation.
+  It may be more or fewer lines. No line numbers, no explanations, no code fences inside it.
+- Keep the function name, parameters and return type unless the problem is in them. No unrelated refactoring.
+- Follow the file's style. Use only names that exist in the file or the standard library.
+- If an earlier attempt was rejected, fix exactly what its evidence says.
+- explanation: 1-3 sentences, what changed and why it fixes the problem.
+- regression_risk: low (local, behaviour kept), medium (changes behaviour on some inputs), high (changes an
+  interface or many lines).
+
+Answer with JSON: {{"replacement", "explanation", "regression_risk"}}"""

@@ -39,7 +39,7 @@ def health():
     s = get_settings()
     info = {
         "provider": s.llm_provider,
-        "models": {r: model_for(r) for r in ("planner", "bug", "security", "tests", "critic", "judge")},
+        "models": {r: model_for(r) for r in ("planner", "bug", "security", "tests", "critic", "judge", "fix")},
         "tiers": routing.tier_models(),
         "routing": {m: routing.routing_table(m, "high") for m in ("fast", "standard", "deep")},
         "llm_max_concurrency": s.llm_max_concurrency,
@@ -149,6 +149,55 @@ def get_review(run_id: str):
     if not saved:
         raise HTTPException(404, "Review not found")
     return saved
+
+
+# ---------------- fixes (Phase 2) ----------------
+
+def _review_dict(run_id: str) -> dict:
+    run = manager.get(run_id)
+    if run and run.review:
+        return run.review
+    saved = store.get(run_id)
+    if not saved or not saved.get("review"):
+        raise HTTPException(404, "Review not found or not finished")
+    return saved["review"]
+
+
+@app.get("/api/reviews/{run_id}/fixes")
+def list_fixes(run_id: str):
+    """Proposed patches for verified findings: unified diff, explanation, regression risk, verification evidence."""
+    return _review_dict(run_id).get("fixes", [])
+
+
+class Decision(BaseModel):
+    note: str = Field(default="", max_length=500)
+
+
+def _decide(run_id: str, fix_id: str, decision: str) -> dict:
+    review = _review_dict(run_id)
+    fx = next((f for f in review.get("fixes", []) if f.get("id") == fix_id), None)
+    if fx is None:
+        raise HTTPException(404, "Fix not found")
+    if decision == "approved" and fx.get("status") == "failed":
+        raise HTTPException(409, "A fix that failed regression validation cannot be approved")
+    fx["approval"] = decision
+    run = manager.get(run_id)
+    if run and run.review is not review:
+        run.review = review
+    store.update_review(run_id, review)
+    # approval only records the decision; nothing is written to any repository
+    return {"fix": fx, "applied_to_repository": False,
+            "note": "Decision recorded. No repository was changed; apply the diff yourself if you want it."}
+
+
+@app.post("/api/reviews/{run_id}/fixes/{fix_id}/approve")
+def approve_fix(run_id: str, fix_id: str, body: Decision | None = None):
+    return _decide(run_id, fix_id, "approved")
+
+
+@app.post("/api/reviews/{run_id}/fixes/{fix_id}/reject")
+def reject_fix(run_id: str, fix_id: str, body: Decision | None = None):
+    return _decide(run_id, fix_id, "rejected")
 
 
 # ---------------- GitHub webhook ----------------

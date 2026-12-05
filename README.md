@@ -33,8 +33,8 @@ CLI: `.\.venv\Scripts\python.exe cli.py path\to\file.py --mode fast`
 | Mode | What runs | Typical model calls |
 | --- | --- | --- |
 | **Fast** | static analysis + one combined AI reviewer + verifier | 1 |
-| **Standard** (default) | static analysis + only the specialists the file needs + tests + judge + critic | 3–6 |
-| **Deep** | everything, including a planner model | 6–8 |
+| **Standard** (default) | static analysis + code quality + only the specialists the file needs + tests + judge + critic + verified fixes | 3–6 (+0–3 fix calls) |
+| **Deep** | everything, including a planner model | 6–8 (+0–3 fix calls) |
 
 The supervisor picks agents from the code itself (no model call): a file with no SQL, shell, files, network,
 crypto or auth code skips the security agent. The UI shows the agents and an estimate before you start.
@@ -48,6 +48,8 @@ crypto or auth code skips the security agent. The UI shows the agents and an est
 | Claims with no proof | AI-written tests **actually run** in a Docker sandbox in **9 languages**. Failing tests become evidence on the comment |
 | Reviews code in isolation | **RAG over the repo** (AST chunking + embeddings + keyword hybrid) gives agents the related code |
 | One model does everything | **Specialists** (bugs, security, performance, tests) run **in parallel** with LangGraph, and each role can use a different model |
+| Suggested fixes nobody checked | A **fix agent** writes a minimal patch for each verified finding; a **regression check** applies it to an isolated copy, re-runs the generated tests and static analysis before/after, and marks it **verified** only when the failing test passes and nothing new breaks (≤ 3 attempts, failures fed back). You approve or reject; nothing is written to your repository |
+| Noise about style | A deterministic **code-quality agent** (radon complexity and maintainability, function size, dead code) reports only measured facts |
 | "It seems to work" | An **eval suite** with planted bugs measures recall, precision and false alarms, and compares against a single-agent baseline |
 
 ## Architecture
@@ -152,6 +154,10 @@ Each test has its own 3-second limit, so an infinite loop fails that test instea
 - Paste a file and press **Run review** (Ctrl + Enter).
 - Watch the **agent graph** and the **live trace** as each agent works.
 - Each comment shows **evidence** and a **suggested fix**. **Apply fix** edits the code in place. **Re-run on fixed code** reviews it again.
+- The **Fixes** card lists each patch as a unified diff with its status (**verified**, **unverified** or
+  **failed**), the evidence (which failing test now passes, any new finding or broken test), the regression risk and
+  the number of attempts. **Approve** / **Reject** records your decision (API: `GET /api/reviews/{id}/fixes`,
+  `POST /api/reviews/{id}/fixes/{fix_id}/approve|reject`). Approval never writes to your repository.
 - **Repo folder** (optional): point at a local repo to give the agents related code through RAG.
 - **History** keeps every review (SQLite).
 
@@ -227,6 +233,8 @@ Everything is in `.env` (see `.env.example`):
 | `SANDBOX_MODE` | `docker` | `docker` (isolated), `local` (your own trusted code only), `off` |
 | `SANDBOX_MEMORY`, `SANDBOX_CPUS` | `512m`, `1` | Test container limits |
 | `RAG_ENABLED`, `RAG_TOP_K` | `true`, `4` | Repo context retrieval |
+| `FIX_MAX_FINDINGS`, `FIX_MAX_ITERATIONS` | `3`, `3` | Verified findings that get a patch, and attempts per patch |
+| `QUALITY_MAX_CC`, `QUALITY_MIN_MI`, `QUALITY_MAX_FUNC_LINES` | `10`, `20`, `60` | Code-quality thresholds |
 
 A fast hosted demo with a free tier, for example Groq:
 ```

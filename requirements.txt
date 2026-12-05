@@ -11,3 +11,4 @@ ruff>=0.6
 bandit>=1.7
 # optional, for extra rules in JS/TS/Java/Go/PHP (Linux, macOS or WSL): semgrep
 pytest>=8.0
+radon>=6.0

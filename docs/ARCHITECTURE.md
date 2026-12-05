@@ -1,6 +1,6 @@
 # Architecture
 
-Status: Phase 1 complete (2026-12-04). This document describes the system as it is in the repository, not as planned.
+Status: Phases 1-2 complete (2026-12-05). This document describes the system as it is in the repository, not as planned.
 Planned work is in [DEVELOPMENT_ROADMAP.md](DEVELOPMENT_ROADMAP.md).
 
 ## 1. Stack inventory
@@ -36,20 +36,45 @@ flowchart LR
     S --> C
     P --> C
     SB --> C
+    R --> Q[Code quality<br/>radon · size · dead code]
     ST --> C
+    Q --> C
     C --> V[Verifier + policy<br/>reject · restore · protect · severity · CWE]
-    V --> OUT[Review: findings, tests, counts, timings]
+    V --> FX[Fix agent + regression check<br/>isolated copy · tests + static before/after · ≤3 tries]
+    FX --> OUT[Review: findings, fixes, tests, counts, timings]
 ```
 
-Static analysis and all AI branches run in parallel; the critic node waits for every branch.
+Static analysis, code quality and all AI branches run in parallel; the critic node waits for every branch.
+The fix node runs after the critic, one fix at a time (one model at a time on a 4 GB GPU).
+
+### Fixes and regression validation (`core/fixes.py`)
+
+| Step | What happens | Model call? |
+| --- | --- | --- |
+| Pick | up to `FIX_MAX_FINDINGS` (3) findings with status confirmed/supported, span ≤ 15 lines, not type hints or complexity; test-proven first, then severity | no |
+| Attempt 1 | the replacement already in the review (from a specialist or the critic) | no |
+| Attempts 2-3 | fix agent (role `fix`, large tier in standard/deep) with the previous attempt and its evidence | yes |
+| Validate | patch an in-memory copy; Python parse check; static + quality analysis before/after (new findings = regressions); generated tests re-run on the patched copy in the sandbox (passed→failed = regression) | no |
+| Verdict | **verified**: a linked `source_bug` test now passes, or the tool rule behind the finding stopped firing, and no regression; **failed**: did not apply/parse/load, regression, or the linked test still fails; **unverified**: nothing broke but nothing proved it | no |
+
+Regression risk = the higher of a deterministic estimate (lines changed, signature changed) and the model's own
+estimate. Approval (`/api/reviews/{id}/fixes/{fix_id}/approve|reject`) only records a decision in the review;
+nothing is written to any repository.
+
+### Code quality agent (`core/quality.py`)
+
+Python: radon cyclomatic complexity per function (> `QUALITY_MAX_CC`), radon maintainability index
+(< `QUALITY_MIN_MI`), functions longer than `QUALITY_MAX_FUNC_LINES`, unreachable statements after
+return/raise/break/continue (AST), unused private functions. Brace languages: function size only.
+Results are facts for the critic (it cannot drop them); per-check status is in `review.tool_status`.
 
 ### Review modes (`core/supervisor.py`)
 
 | Mode | Agents | Model calls (typical) |
 | --- | --- | --- |
-| fast | static + one combined reviewer + verifier | 1 |
-| standard | static + only the specialists the file needs + tests + judge + critic | 3–6 |
-| deep | static + planner model + every specialist + tests + judge + critic | 6–8 |
+| fast | static + quality + one combined reviewer + verifier | 1 |
+| standard | static + quality + only the specialists the file needs + tests + judge + critic + fixes | 3–6, +0–3 fix calls |
+| deep | static + quality + planner model + every specialist + tests + judge + critic + fixes | 6–8, +0–3 fix calls |
 
 The supervisor decides from code signals (SQL, shell, files, network, secrets, loops, I/O) without a model call.
 
@@ -89,6 +114,8 @@ to fail because of the code is never used as evidence.
 | GET | `/api/reviews/{id}/events` | live server-sent events (node status, logs, result) |
 | POST | `/api/reviews/{id}/cancel` | cancel a running review |
 | GET | `/api/reviews` / `/api/reviews/{id}` | history / one review |
+| GET | `/api/reviews/{id}/fixes` | proposed patches: diff, explanation, regression risk, status, evidence per attempt |
+| POST | `/api/reviews/{id}/fixes/{fix_id}/approve` · `/reject` | record a decision (failed fixes cannot be approved); never writes to a repository |
 | POST | `/webhook` | GitHub App pull-request events (signature checked) |
 
 FastAPI also serves OpenAPI docs at `/docs`.
@@ -97,5 +124,4 @@ FastAPI also serves OpenAPI docs at `/docs`.
 
 - Single-process server with in-memory run registry; SQLite history. No job queue yet (Phase 6).
 - RAG is in-memory per review; no persistent index or call graph (Phase 3).
-- No automatic fix verification yet (Phase 2).
 - Frontend is a single page without a build step; dashboard sections are planned (Phase 8).

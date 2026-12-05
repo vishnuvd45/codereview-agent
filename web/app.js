@@ -8,18 +8,20 @@ const SAMPLES = window.CRA_SAMPLES || {};
 
 const NODES = [
   { id: "retrieve", name: "Context (RAG)", meta: "related code from the repo" },
-  { id: "static", name: "Static analysis", meta: "ruff · bandit · semgrep · rules (no AI, no guessing)" },
+  { id: "static", name: "Static analysis", meta: "ruff · bandit · mypy · semgrep · go vet · tsc · rules (no AI)" },
+  { id: "quality", name: "Code quality", meta: "radon complexity · function size · dead code (no AI)" },
   { id: "planner", name: "Supervisor", meta: "picks the agents this file needs (planner model in deep mode)", role: "planner" },
   { id: "bug", name: "Bug hunter", meta: "logic errors, crashes, edge cases", role: "specialist", indent: true },
   { id: "security", name: "Security", meta: "secrets, injection, auth", role: "specialist", indent: true },
   { id: "performance", name: "Performance", meta: "wasted work at real sizes", role: "specialist", indent: true },
   { id: "tests", name: "Test writer", meta: "writes tests for intended behaviour", role: "tests", indent: true },
   { id: "sandbox", name: "Sandbox runner", meta: "runs the tests in isolation", indent: true },
-  { id: "critic", name: "Critic", meta: "verifies, merges, removes noise", role: "critic" }
+  { id: "critic", name: "Critic", meta: "verifies, merges, removes noise", role: "critic" },
+  { id: "fix", name: "Fix + regression check", meta: "patch in an isolated copy, re-run tests and tools (≤3 tries)", role: "fix" }
 ];
 
 let health = null, es = null, runId = null, t0 = 0, clock = null, finished = true;
-let state = { nodes: {}, code: "", name: "", review: null };
+let state = { nodes: {}, code: "", name: "", review: null, id: null };
 
 const code = $("#code"), fname = $("#fname"), repo = $("#repo");
 code.value = SAMPLES.python ? SAMPLES.python.code : "";
@@ -177,7 +179,7 @@ async function startReview() {
   const src = norm(code.value);
   if (!src.trim()) { $("#hint").textContent = "Paste some code first."; code.focus(); return; }
   const name = fname.value.trim() || "file.py";
-  state = { nodes: {}, code: src, name, review: null };
+  state = { nodes: {}, code: src, name, review: null, id: null };
   $("#trace").innerHTML = ""; renderNodes();
   $("#results").classList.remove("on");
   $("#run").disabled = true; $("#run").textContent = "Reviewing…"; $("#stop").hidden = false;
@@ -187,7 +189,7 @@ async function startReview() {
   clock = setInterval(() => { $("#clock").textContent = ((performance.now() - t0) / 1000).toFixed(1) + "s"; }, 100);
   try {
     const { id } = await api("/api/reviews", { method: "POST", body: JSON.stringify({ filename: name, code: src, repo_path: repo.value.trim() || null, mode: $("#mode").value }) });
-    runId = id;
+    runId = id; state.id = id;
     es = new EventSource(`/api/reviews/${id}/events`);
     es.onmessage = (m) => { try { onEvent(JSON.parse(m.data)); } catch (e) { console.error(e); } };
     es.onerror = () => { if (!finished && es) { es.close(); es = null; log("stream", "live stream interrupted, waiting for the result…", "warn"); pollUntilDone(id); } };
@@ -259,8 +261,45 @@ function renderResults() {
   $("#context").innerHTML = r.context.length
     ? r.context.map((c) => `<li class="ctx"><b>${esc(c.path)}:${c.start}-${c.end}</b><div>${esc(c.name)} · score ${esc(c.score)}</div></li>`).join("")
     : `<li class="note">No repository context. Add a repo folder above, or review a GitHub PR, to give the agents related code.</li>`;
+  renderFixes();
   if (r.errors && r.errors.length) r.errors.forEach((e) => log("warning", e, "warn"));
 }
+
+function renderFixes() {
+  const fx = (state.review && state.review.fixes) || [];
+  const ok = fx.filter((f) => f.status === "verified").length;
+  $("#fixMeta").textContent = fx.length ? `${ok}/${fx.length} verified` : "";
+  $("#fixes").innerHTML = fx.length ? fx.map((f) => {
+    const last = (f.checks || [])[f.checks.length - 1] || {};
+    const ev = [f.verified_by, last.fixed_tests && last.fixed_tests.length ? "fixed tests: " + last.fixed_tests.join(", ") : "",
+      ...(last.errors || [])].filter(Boolean).join(" · ");
+    const diff = (f.diff || "").split("\n").filter((l) => l).map((l) => {
+      const cls = l.startsWith("+++") || l.startsWith("---") || l.startsWith("@@") ? "h" : l[0] === "+" ? "a" : l[0] === "-" ? "o" : "";
+      return `<div class="${cls}">${esc(l)}</div>`;
+    }).join("");
+    const can = state.id && f.status !== "failed";
+    return `<li class="fixi"><div class="fxt"><b>${esc(f.id)}</b><span class="badge ${esc(f.status)}">${esc(f.status)}</span>` +
+      `<span class="badge">risk ${esc(f.regression_risk)}</span><span class="badge">${esc(f.iterations)} attempt${f.iterations === 1 ? "" : "s"}</span>` +
+      `<span class="badge ${esc(f.approval)}">${esc(f.approval)}</span></div>` +
+      `<div>${esc(f.finding_title)} · lines ${esc(f.line)}–${esc(f.end_line)}</div>` +
+      (f.explanation ? `<div class="note">${esc(f.explanation)}</div>` : "") +
+      (diff ? `<div class="fx">${diff}</div>` : "") +
+      (ev ? `<div class="note">${esc(ev)}</div>` : "") +
+      `<div class="fxt">${can ? `<button class="btn" type="button" data-approve="${esc(f.id)}">Approve</button>` : ""}` +
+      `${state.id ? `<button class="btn ghost" type="button" data-reject="${esc(f.id)}">Reject</button>` : ""}</div></li>`;
+  }).join("") : `<li class="note">No fixes: either no verified finding had a local fix, or this mode does not generate fixes.</li>`;
+}
+
+$("#fixes").addEventListener("click", async (e) => {
+  const b = e.target.closest("[data-approve],[data-reject]"); if (!b || !state.id) return;
+  const id = b.dataset.approve || b.dataset.reject, action = b.dataset.approve ? "approve" : "reject";
+  try {
+    const res = await api(`/api/reviews/${state.id}/fixes/${encodeURIComponent(id)}/${action}`, { method: "POST", body: "{}" });
+    const f = state.review.fixes.find((x) => x.id === id); if (f) f.approval = res.fix.approval;
+    renderFixes();
+    log("fix", `${id} ${res.fix.approval}. ${res.note}`, "");
+  } catch (err) { log("error", err.message, "error"); }
+});
 
 $("#cv").addEventListener("click", (e) => {
   const b = e.target.closest("[data-fix]"); if (!b) return;
@@ -301,7 +340,7 @@ $("#hist").addEventListener("click", async (e) => {
     const r = await api(`/api/reviews/${b.dataset.open}`);
     if (!r.review) return;
     code.value = r.code; fname.value = r.filename; saveDraft();
-    state = { nodes: {}, code: norm(r.code), name: r.filename, review: r.review };
+    state = { nodes: {}, code: norm(r.code), name: r.filename, review: r.review, id: r.id };
     renderNodes(); renderResults();
     $("#results").scrollIntoView({ behavior: "smooth" });
   } catch (err) { log("error", err.message, "error"); }

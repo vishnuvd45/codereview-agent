@@ -43,3 +43,10 @@ def get(run_id: str) -> dict | None:
     if not r:
         return None
     return {"id": r[0], "filename": r[1], "code": r[2], "status": r[3], "review": json.loads(r[4]) if r[4] else None}
+
+
+def update_review(run_id: str, review: dict) -> bool:
+    """Replace the stored review JSON (used to record fix approvals). Returns False if the review is unknown."""
+    with _lock, _conn() as c:
+        cur = c.execute("UPDATE reviews SET review=? WHERE id=?", (json.dumps(review), run_id))
+        return cur.rowcount > 0

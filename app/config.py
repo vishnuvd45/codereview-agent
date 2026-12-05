@@ -46,6 +46,9 @@ class Settings:
     review_mode: str           # fast | standard | deep (default for new reviews)
     sandbox_image: str
     sandbox_timeout: int
+    # Fixes (Phase 2)
+    fix_max_findings: int      # verified findings that get a patch per review (each may cost a large-model call)
+    fix_max_iterations: int    # attempts per fix, failed checks fed back to the fix agent
     # RAG
     rag_enabled: bool
     rag_top_k: int
@@ -107,6 +110,8 @@ def get_settings() -> Settings:
         review_mode=_env("REVIEW_MODE", "standard").lower(),
         sandbox_image=_env("SANDBOX_IMAGE", "python:3.11-slim"),
         sandbox_timeout=int(_env("SANDBOX_TIMEOUT", "30")),
+        fix_max_findings=int(_env("FIX_MAX_FINDINGS", "3")),
+        fix_max_iterations=max(1, min(3, int(_env("FIX_MAX_ITERATIONS", "3")))),
         rag_enabled=_env("RAG_ENABLED", "true").lower() in ("1", "true", "yes"),
         rag_top_k=int(_env("RAG_TOP_K", "4")),
         github_app_id=_env("GITHUB_APP_ID"),

@@ -122,3 +122,7 @@ details.src pre{margin:0;background:var(--code);border-radius:8px;padding:10px;f
 .hist .num{text-align:right}
 .hist button{background:none;border:0;padding:0;color:var(--sky);cursor:pointer;font-family:"JetBrains Mono",monospace;font-size:13px;text-decoration:underline;text-underline-offset:3px}
 .foot{color:var(--dim);font-size:13px;text-align:center;padding:8px 16px 40px}
+.fixi{display:flex;flex-direction:column;gap:6px}.fixi .fxt{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+.badge.verified{border-color:var(--sky);color:var(--sky)}.badge.failed{border-color:var(--pink);color:var(--pink)}
+.badge.approved{background:#0f3d4a;color:#c8f1ff}.badge.rejected{background:#3a1328;color:#ffc2d3}
+.fx .h{background:var(--panel2);color:var(--mute)}

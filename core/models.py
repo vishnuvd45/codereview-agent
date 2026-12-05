@@ -97,6 +97,53 @@ class TestResult(BaseModel):
     reason: str = ""
 
 
+class FixSuggestion(BaseModel):
+    """What the fix agent returns for one finding."""
+    replacement: str = Field(description="Replacement code for lines line..end_line, with exact indentation")
+    explanation: str = Field(description="1-3 sentences: what changed and why it fixes the problem")
+    regression_risk: Literal["low", "medium", "high"] = Field(default="medium",
+                                                             description="Chance the change breaks other behaviour")
+
+
+class FixCheck(BaseModel):
+    """Evidence from one regression-validation attempt (patched copy, tests and static analysis before/after)."""
+    iteration: int
+    source: str = ""                      # "reviewer" (fix text from the review) | "fix agent"
+    patch_applies: bool = True
+    syntax_ok: bool = True
+    tests_before: dict[str, int] = Field(default_factory=dict)   # passed / failed counts on the original code
+    tests_after: dict[str, int] = Field(default_factory=dict)
+    fixed_tests: list[str] = Field(default_factory=list)         # failed before, pass after
+    broken_tests: list[str] = Field(default_factory=list)        # passed before, fail after
+    target_resolved: bool | None = None   # static rule behind the finding no longer fires (None: not a tool finding)
+    new_findings: list[str] = Field(default_factory=list)        # static findings present only after the patch
+    errors: list[str] = Field(default_factory=list)
+    verdict: str = ""                     # verified | failed | unverified
+
+
+class Fix(BaseModel):
+    id: str
+    finding_id: str
+    finding_title: str
+    line: int
+    end_line: int
+    original: str
+    replacement: str
+    diff: str
+    explanation: str = ""
+    regression_risk: Literal["low", "medium", "high"] = "medium"
+    # verified: a failing test now passes (or the tool rule no longer fires) and nothing new appeared
+    # failed: every attempt broke a test, introduced a finding or did not compile
+    # unverified: the patch looks fine but nothing could prove it (no test and no tool rule)
+    status: Literal["verified", "failed", "unverified"] = "unverified"
+    verified_by: str = ""
+    iterations: int = 0
+    checks: list[FixCheck] = Field(default_factory=list)
+    model: str = ""
+    # human decision; approving never writes to any repository, it only records the decision
+    approval: Literal["pending", "approved", "rejected"] = "pending"
+
+
 class ContextChunk(BaseModel):
     path: str
     start: int
@@ -118,6 +165,9 @@ class Review(BaseModel):
     test_source: str = ""
     sandbox_mode: str = "off"
     sandbox_log: str = ""
+    sandbox_stats: dict = Field(default_factory=dict)
+    fixes: list[Fix] = Field(default_factory=list)
+    tool_status: dict[str, str] = Field(default_factory=dict)
     mode: str = "standard"
     cached: bool = False
     routing: dict[str, str] = Field(default_factory=dict)

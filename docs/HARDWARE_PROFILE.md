@@ -77,3 +77,32 @@ These are design expectations, not measurements. Real numbers: `scripts\benchmar
 - 1.5B and 3B should run fully on the GPU (`ollama ps` shows `100% GPU`).
 - 7B should show a CPU/GPU split and be the slowest per token.
 - Standard mode on a small file: about 4-6 model calls, at most one 7B load if the code is risky.
+
+## The 24 hardware requirements and where they live
+
+| # | Requirement | Where |
+| --- | --- | --- |
+| 1 | Route models by task complexity | `core/routing.py` |
+| 2 | 1.5B for planning / classification | routing: planner, judge |
+| 3 | 3B for standard analysis | routing: bug, performance, critic, security (normal risk) |
+| 4 | 7B for complex security, tests, fixes | routing: security (high risk), tests, fix; deep mode |
+| 5 | Deterministic tools before LLMs | `core/static.py`, `core/verify.py`, `core/supervisor.py`, `core/policy.py` |
+| 6 | One LLM request at a time by default | `ModelGate`, `LLM_MAX_CONCURRENCY=1` |
+| 7 | Never two large models loaded | `UNLOAD_ON_SWITCH`, `OLLAMA_MAX_LOADED_MODELS=1` (`scripts/ollama-env.ps1`) |
+| 8 | Group tasks by model | `ModelGate` serves waiting calls for the loaded model first |
+| 9 | Configurable keep-alive | `OLLAMA_KEEP_ALIVE`, `OLLAMA_KEEP_ALIVE_LARGE` |
+| 10 | Start at 4096 context, grow when needed | `OllamaClient._ctx_for`, `LLM_CTX_START` |
+| 11 | Prompt compression + repo context retrieval | `core/compress.py`, `core/rag.py` |
+| 12 | Avoid GPU OOM and excess RAM | context caps, gate, pre-check, fallback, KV cache q8_0 |
+| 13 | Monitor CPU, GPU, VRAM, RAM | `core/resources.py`, `/api/resources`, UI chip, `review.resources` |
+| 14 | Lightweight Docker | `docker-compose.yml` limits, sandbox 512 MB / 1 CPU |
+| 15 | 4 GB WSL budget, configurable | `scripts/wsl-config.ps1 -MemoryGB` |
+| 16 | Inference caching + incremental reviews | `core/cache.py` (`LLM_CACHE`, `REVIEW_CACHE`) |
+| 17 | Fallback to smaller models | `RoutedClient` (OOM error, low RAM/VRAM pre-check) |
+| 18 | All model assignments configurable | `MODEL_*`, `ROUTE_<MODE>_<ROLE>`, `MODEL_FORCE` |
+| 19 | Benchmark each model on the same labelled samples | `evals/run_evals.py --models`, `scripts/benchmark.ps1` |
+| 20 | Compare accuracy, precision, recall, speed, memory | benchmark table columns |
+| 21 | 7B kept as deep-review option | `deep` mode routes all review agents to 7B |
+| 22 | No paid APIs required | Ollama default |
+| 23 | Never fabricate benchmark results | `n/a` when not measured; `docs/BENCHMARK_BASELINE.md` |
+| 24 | Separate mock-tested from locally validated | `docs/VALIDATION_STATUS.md` |

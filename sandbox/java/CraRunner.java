@@ -73,7 +73,7 @@ public class CraRunner {
             rows.add("{\"name\":\"" + esc(m.getName()) + "\",\"ok\":" + error.isEmpty() + ",\"error\":\"" + esc(error) + "\"}");
         }
         real.println(MARKER + "[" + String.join(",", rows) + "]");
-        System.exit(0);
+        System.exit(rows.stream().anyMatch(r -> r.contains("\"ok\":false")) ? 1 : 0);
     }
 }
 

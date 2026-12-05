@@ -89,5 +89,5 @@ function stripTypes(src) {
     }
   }
   process.stdout.write(MARKER + JSON.stringify(results) + "\n");
-  process.exit(0);
+  process.exit(results.some((r) => !r.ok) ? 1 : 0);
 })();

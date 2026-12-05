@@ -73,3 +73,4 @@ $cra_tests.each do |name, block|
 end
 
 puts MARKER + JSON.generate(results)
+exit(results.any? { |r| !r[:ok] } ? 1 : 0)

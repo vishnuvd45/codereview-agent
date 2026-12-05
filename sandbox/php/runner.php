@@ -54,6 +54,7 @@ register_shutdown_function(function () {
         if (!in_array($n, $seen, true)) $results[] = ['name' => $n, 'ok' => false, 'error' => 'not run: an earlier test stopped the script'];
     }
     echo CRA_MARKER . json_encode($results) . "\n";
+    exit(1);
 });
 foreach ([['target.php', 'load file'], ['tests_gen.php', 'load tests']] as [$file, $label]) {
     if ($results) break;
@@ -86,3 +87,4 @@ foreach ($CRA_TESTS as [$name, $fn]) {
 $CRA_CURRENT = null;
 $CRA_DONE = true;
 echo CRA_MARKER . json_encode($results) . "\n";
+exit(count(array_filter($results, fn($r) => !$r['ok'])) ? 1 : 0);

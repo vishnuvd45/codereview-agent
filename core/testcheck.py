@@ -1,0 +1,188 @@
+"""Test validation: make AI-written tests trustworthy before and after they run.
+
+Before running (deterministic):
+  - syntax check (Python: ast), undefined names found with ruff F821 on code + tests together
+  - missing standard-library imports are added automatically; other unknown names are reported
+After running:
+  - every failing test gets an outcome:
+      source_bug    the code under test crashed or broke a documented promise
+      invalid_test  the test itself is wrong (bad call, missing name, expects behaviour the code documents otherwise)
+      environment   the sandbox cannot run the file (e.g. it needs a config file or a service)
+      dependency    a library is missing
+      timeout       the test ran too long
+      skipped       the test did not run (an earlier test crashed the runner)
+      inconclusive  an assertion failed and nothing proves who is wrong (yet)
+  - assertion failures are then judged by a model against the code's names, docstrings and comments.
+A failing AI-written test is never treated as proof of a bug unless its outcome is source_bug.
+"""
+import ast
+import json
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+from pydantic import BaseModel, Field
+
+from core.models import TestResult
+
+PHASES = {"load file", "load tests", "collect tests"}
+CRASH_TYPES = re.compile(r"^(ZeroDivisionError|KeyError|IndexError|TypeError|AttributeError|NameError|"
+                         r"UnboundLocalError|RecursionError|OverflowError|ArithmeticException|NullPointerException|"
+                         r"ArrayIndexOutOfBounds\w*|IndexOutOfBounds\w*|ClassCastException|DivisionByZeroError|"
+                         r"ErrorException|NoMethodError|ZeroDivisionError|FloatDomainError|RangeError|Exception|"
+                         r"SIGFPE|SIGSEGV|SIGBUS|SIGABRT|panic)\b")
+BAD_CALL = re.compile(r"takes \d+ positional|missing \d+ required|unexpected keyword|got multiple values|"
+                      r"is not a function|is not defined|wrong number of arguments|cannot find symbol|"
+                      r"has no attribute|undefined method .* for main|Call to undefined function|no such method")
+LOCATION = re.compile(r"\((?:target\.\w+|[\w]+\.java) line (\d+)\)|target\.go line (\d+)")
+
+
+# ---------------- before running ----------------
+
+def _undefined_names(code: str, tests: str) -> list[tuple[str, int]]:
+    """Names the tests use that neither the tests nor the file define (ruff F821)."""
+    if not shutil.which("ruff"):
+        return []
+    offset = code.count("\n") + 2
+    with tempfile.TemporaryDirectory() as tmp:
+        p = Path(tmp) / "combined.py"
+        p.write_text(code.rstrip("\n") + "\n\n" + tests, encoding="utf-8")
+        out = subprocess.run(["ruff", "check", "--select", "F821", "--output-format", "json", "--no-cache",
+                              "--exit-zero", p.name], cwd=tmp, capture_output=True, text=True, encoding="utf-8")
+    try:
+        items = json.loads(out.stdout or "[]")
+    except json.JSONDecodeError:
+        return []
+    names = []
+    for d in items:
+        row = d["location"]["row"]
+        m = re.search(r"`(\w+)`", d["message"])
+        if m and row > offset - 1:
+            names.append((m.group(1), row - offset + 1))
+    return names
+
+
+def prepare_python(code: str, tests: str) -> tuple[str, list[str]]:
+    """Returns (possibly fixed tests, problems that still make the tests invalid)."""
+    try:
+        ast.parse(tests)
+    except SyntaxError as e:
+        return tests, [f"syntax error in tests line {e.lineno}: {e.msg}"]
+    problems, add = [], []
+    for name, line in _undefined_names(code, tests):
+        if name in sys.stdlib_module_names or name == "pytest":
+            if name not in add:
+                add.append(name)
+        else:
+            problems.append(f"tests line {line} uses '{name}', which is not defined in the tests or the file")
+    if add:
+        tests = "".join(f"import {m}\n" for m in add) + tests
+    return tests, sorted(set(problems))
+
+
+def needs_repair(results: list[TestResult], problems: list[str]) -> list[str]:
+    errors = list(problems)
+    errors += [f"{r.name}: {r.error}" for r in results if r.name in ("load tests", "collect tests")]
+    errors += [f"{r.name}: {r.error}" for r in results if not r.ok and r.name not in PHASES and BAD_CALL.search(r.error)
+               and not LOCATION.search(r.error)]
+    return errors
+
+
+# ---------------- after running ----------------
+
+def _source_line(code: str, error: str) -> str:
+    m = LOCATION.search(error)
+    if not m:
+        return ""
+    n = int(m.group(1) or m.group(2))
+    lines = code.split("\n")
+    return lines[n - 1] if 0 < n <= len(lines) else ""
+
+
+def classify(results: list[TestResult], code: str) -> None:
+    for r in results:
+        e = r.error
+        if r.ok:
+            r.outcome, r.reason = "passed", ""
+        elif r.name == "load file":
+            if "environment problem" in e or re.search(r"No module named|Cannot find module|cannot load such file|"
+                                                       r"package .* does not exist|cannot find module", e):
+                r.outcome, r.reason = "dependency", "the file needs a library the sandbox does not have"
+            elif re.search(r"SyntaxError|ParseError|error:|expected", e):
+                r.outcome, r.reason = "source_bug", "the reviewed file does not compile or parse"
+            else:
+                r.outcome, r.reason = "environment", "the file could not be loaded in the sandbox"
+        elif r.name in ("load tests", "collect tests"):
+            r.outcome, r.reason = "invalid_test", "the generated tests do not load"
+        elif e.startswith("Timeout"):
+            r.outcome, r.reason = "timeout", "the test ran longer than its limit"
+        elif e.startswith("not run"):
+            r.outcome, r.reason = "skipped", "an earlier test stopped the runner"
+        elif re.search(r"ModuleNotFoundError|ImportError|Cannot find module|LoadError", e) and not LOCATION.search(e):
+            r.outcome, r.reason = "dependency", "a library is missing"
+        elif LOCATION.search(e) or re.search(r"^(SIGFPE|SIGSEGV|SIGBUS|panic)", e):
+            src = _source_line(code, e)
+            if re.search(r"\b(raise|throw|panic\(|abort\(|die\()", src):
+                r.outcome = "invalid_test"
+                r.reason = "the code raised this error on purpose; the test did not expect it"
+            elif BAD_CALL.search(e) and not src:
+                r.outcome, r.reason = "invalid_test", "the test calls the code incorrectly"
+            else:
+                r.outcome, r.reason = "source_bug", "the code under test crashed"
+        elif BAD_CALL.search(e):
+            r.outcome, r.reason = "invalid_test", "the test calls the code incorrectly"
+        elif e.startswith("AssertionError") or "got" in e or "want" in e or "expected" in e.lower():
+            r.outcome, r.reason = "inconclusive", "an expectation failed; needs a judgement"
+        elif CRASH_TYPES.search(e):
+            r.outcome, r.reason = "inconclusive", "the test crashed outside the reviewed code"
+        else:
+            r.outcome, r.reason = "inconclusive", "could not tell why the test failed"
+
+
+class Verdict(BaseModel):
+    name: str
+    verdict: str = Field(description="source_bug or invalid_test")
+    reason: str = Field(description="One sentence quoting the name, docstring or comment that decides it")
+
+
+class Verdicts(BaseModel):
+    verdicts: list[Verdict] = Field(default_factory=list)
+
+
+def judge_prompt(filename: str, code: str, items: list[tuple[TestResult, str]]) -> str:
+    from core.code_utils import numbered
+    blocks = "\n\n".join(f"Test {t.name}\nError: {t.error}\n{body.strip()[:1200]}" for t, body in items)
+    return f"""You judge failed tests that an AI wrote for this file. Decide for each test who is wrong.
+
+File: {filename}
+{numbered(code)}
+
+{blocks}
+
+Rules:
+- source_bug: the test expects what the code clearly promises (its name, docstring, comments, or an obvious
+  rule of the domain such as "a transfer must not create money" or "a balance must not go negative"),
+  and the code breaks that promise.
+- invalid_test: the expectation is a guess, contradicts the code's documentation, or the test sets up or calls
+  the code wrongly.
+- Quote the name, docstring or comment that decides it in "reason".
+
+Answer with JSON: {{"verdicts": [{{"name", "verdict", "reason"}}]}}"""
+
+
+def apply_verdicts(results: list[TestResult], verdicts: Verdicts) -> None:
+    by_name = {r.name: r for r in results}
+    for v in verdicts.verdicts:
+        r = by_name.get(v.name)
+        if r and r.outcome == "inconclusive" and v.verdict in ("source_bug", "invalid_test"):
+            r.outcome, r.reason = v.verdict, f"judge: {v.reason}"[:300]
+
+
+def outcome_counts(results: list[TestResult]) -> dict[str, int]:
+    out: dict[str, int] = {}
+    for r in results:
+        out[r.outcome or "unknown"] = out.get(r.outcome or "unknown", 0) + 1
+    return out

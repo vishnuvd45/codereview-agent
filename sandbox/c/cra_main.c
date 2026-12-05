@@ -63,6 +63,7 @@ int main(void) {
     int sigs[] = {SIGFPE, SIGSEGV, SIGBUS, SIGALRM, SIGABRT};
     for (int i = 0; i < 5; i++) sigaction(sigs[i], &sa, NULL);
 
+    int any_failed = 0;
     fputs("__CRA_RESULTS__[", out);
     for (int i = 0; i < cra_count; i++) {
         cra_msg[0] = '\0';
@@ -80,11 +81,12 @@ int main(void) {
         fflush(stdout);
         fprintf(out, "%s{\"name\":\"", i ? "," : "");
         cra_json(out, cra_tests[i].name);
+        any_failed |= failed;
         fprintf(out, "\",\"ok\":%s,\"error\":\"", failed ? "false" : "true");
         cra_json(out, failed ? cra_msg : "");
         fputs("\"}", out);
     }
     fputs("]\n", out);
     fflush(out);
-    return 0;
+    return any_failed ? 1 : 0;
 }

@@ -580,7 +580,7 @@ def analyze_with_status(filename: str, language: str, code: str) -> tuple[list[F
                     if st != "ran":
                         status[tool] = st
                         continue
-            except Exception as e:  # noqa: BLE001 - one broken tool must not stop the review
+            except Exception as e:
                 log.warning("%s failed: %s", tool, e)
                 status[tool] = f"failed: {str(e)[:80]}"
                 continue

@@ -25,8 +25,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from core.graph import Options, run_review, run_single_agent  # noqa: E402
-from core.llm import model_for  # noqa: E402
+from core.graph import Options, run_review, run_single_agent
+from core.llm import model_for
 
 HERE = Path(__file__).parent
 REVIEW_MODE = os.getenv("REVIEW_MODE", "standard")
@@ -132,7 +132,7 @@ def run_mode(mode: str, cases: list[dict]) -> dict:
             u = getattr(review, "usage", None)
             row["output_tokens"] = getattr(u, "output_tokens", 0) if u else 0
             row["model_seconds"] = getattr(u, "seconds", 0) if u else 0
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             row = score_case(c, [])
             row["error"] = str(e)[:200]
         rows.append(row)

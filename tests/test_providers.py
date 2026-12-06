@@ -45,7 +45,7 @@ def cfg(monkeypatch):
 def mock_post(monkeypatch, responses):
     calls = []
 
-    def post(url, headers=None, json=None, timeout=None):  # noqa: A002
+    def post(url, headers=None, json=None, timeout=None):
         calls.append({"url": url, "headers": headers or {}, "json": json})
         r = responses.pop(0)
         if isinstance(r, Exception):

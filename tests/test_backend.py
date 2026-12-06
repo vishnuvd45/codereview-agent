@@ -41,7 +41,7 @@ def wait_done(run_id, timeout=20, c=client, headers=None):
 
 
 def _review(**kw) -> Review:
-    base = dict(filename="a.py", language="python", risk="high", summary="s", seconds=1.5, tokens=120,  # noqa: C408
+    base = dict(filename="a.py", language="python", risk="high", summary="s", seconds=1.5, tokens=120,
                 findings=[Finding(id="F1", agent="Security", line=3, end_line=3, severity="high", title="SQL injection",
                                   message="m", category="security", status="confirmed", cwe="CWE-89"),
                           Finding(id="F2", agent="Bug hunter", line=5, end_line=6, severity="low", title="t",

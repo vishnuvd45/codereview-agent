@@ -40,7 +40,11 @@ POLICY: dict[str, tuple[str, str, str, str]] = {
     "typehint": ("", "", "info", "info"),
     "complexity": ("", "", "info", "medium"),
     "deadcode": ("CWE-561", "", "info", "low"),
+    # starting a process WITHOUT a shell (argument list): a review hint, not an injection by itself
+    "process": ("CWE-78", "A03:2021 Injection", "info", "low"),
 }
+# bandit rules that only ask a human to look (no shell, fixed or partial executable path)
+ADVISORY_RULES = {"bandit:B603", "bandit:B607", "bandit:B606"}
 
 
 def clamp(severity: str, low: str, high: str) -> str:
@@ -50,7 +54,7 @@ def clamp(severity: str, low: str, high: str) -> str:
 
 def finding_id(filename: str, f: Finding) -> str:
     key = f"{filename}|{f.category}|{f.line}|{f.title.lower()}"
-    return "CR-" + hashlib.sha1(key.encode()).hexdigest()[:6].upper()
+    return "CR-" + hashlib.sha1(key.encode(), usedforsecurity=False).hexdigest()[:6].upper()
 
 
 def apply(findings: list[Finding], filename: str, code: str) -> list[Finding]:
@@ -58,7 +62,7 @@ def apply(findings: list[Finding], filename: str, code: str) -> list[Finding]:
     from core.verify import category  # local import: verify imports models only
     lines = code.split("\n")
     for f in findings:
-        f.category = category(f)
+        f.category = "process" if f.rule_id in ADVISORY_RULES else category(f)
         cwe, owasp, low, high = POLICY.get(f.category, ("", "", "info", "critical"))
         if f.category == "hash" and re.search(r"(?i)passw", "\n".join(lines[f.line - 1:f.end_line]) + f.message):
             cwe, low = "CWE-916", "high"  # weak hash used for passwords

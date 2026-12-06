@@ -4,8 +4,16 @@ from pathlib import Path
 
 from core.graph import run_review
 from core.llm import Usage
-from core.models import (CriticFinding, CriticResult, Finding, Plan, RawFinding, RemovedFinding, SpecialistResult,
-                         TestResult, TestSuite)
+from core.models import (
+    CriticFinding,
+    CriticResult,
+    Finding,
+    Plan,
+    RawFinding,
+    RemovedFinding,
+    SpecialistResult,
+    TestSuite,
+)
 from core.sandbox import run_tests_report
 from core.static import analyze
 from core.testcheck import Verdict, Verdicts

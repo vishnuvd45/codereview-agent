@@ -301,6 +301,17 @@ MONEY = re.compile(r"(?i)^(amount|price|qty|quantity|payment|deposit|withdrawal|
 STOCK_SUB = re.compile(r"(?i)\b(balance|stock|inventory|credits?|quantity)\s*(?:-=|=\s*\1\s*-|\s-\s*[?%:$\w])")
 
 
+def _in_string(line: str, pos: int) -> bool:
+    """True when position `pos` is inside a quoted literal (e.g. a regex or message that mentions os.system)."""
+    head = line[:pos]
+    return head.count('"') % 2 == 1 or head.count("'") % 2 == 1 or head.count("`") % 2 == 1
+
+
+def _code_match(rx: re.Pattern, line: str) -> re.Match | None:
+    m = rx.search(line)
+    return m if m and not _in_string(line, m.start()) else None
+
+
 def _rules_any_language(lines: list[str], language: str) -> list[Finding]:
     out = []
     for i, line in enumerate(lines, start=1):
@@ -314,7 +325,7 @@ def _rules_any_language(lines: list[str], language: str) -> list[Finding]:
             out.append(_f("rules", i, i, "high", "Hardcoded secret",
                           "A secret is written in the source code. Anyone with access to the repo can read it, "
                           "and it stays in git history.", f"line {i} assigns a literal to '{m.group(1)}'"))
-        if WEAK_HASH.search(line):
+        if _code_match(WEAK_HASH, line) and not re.search(r"usedforsecurity\s*=\s*False", line):
             out.append(_f("rules", i, i, "high", "Weak hash (MD5/SHA-1)",
                           "MD5 and SHA-1 are broken for security use. For passwords use bcrypt, scrypt or argon2.",
                           f"line {i}: {s[:90]}"))
@@ -322,11 +333,11 @@ def _rules_any_language(lines: list[str], language: str) -> list[Finding]:
             out.append(_f("rules", i, i, "high", "SQL built from string values",
                           "The SQL text is built by inserting values into the string, which allows SQL injection. "
                           "Use parameterized queries.", f"line {i}: {s[:90]}"))
-        if SHELL.search(line):
+        if _code_match(SHELL, line):
             out.append(_f("rules", i, i, "high", "Shell command execution",
                           "Running shell commands with values from the program can allow command injection.",
                           f"line {i}: {s[:90]}"))
-        if EVAL.search(line) and language in ("python", "javascript", "typescript", "php", "ruby"):
+        if _code_match(EVAL, line) and language in ("python", "javascript", "typescript", "php", "ruby"):
             out.append(_f("rules", i, i, "high", "Use of eval",
                           "eval runs arbitrary code. If any part of the input is untrusted, this is remote code execution.",
                           f"line {i}: {s[:90]}"))

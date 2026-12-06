@@ -168,20 +168,30 @@ Each test has its own 3-second limit, so an infinite loop fails that test instea
 ```bash
 python cli.py path/to/file.py
 python cli.py path/to/file.py --repo .     # with RAG context
-python cli.py path/to/file.py --json       # JSON output (exit code 1 if risk is high, useful in CI)
+python cli.py path/to/file.py --json       # JSON output
+python cli.py $(git diff --name-only origin/main) --static-only --fail-on high   # CI quality gate, no model
 ```
+
+Exit code 1 means the quality gate blocked: a **verified** finding (tool- or test-proven) at or above `--fail-on`
+(default `GATE_SEVERITY=high`; `none` never blocks). Unverified AI claims never fail the gate.
 
 ### GitHub App (reviews every pull request)
 1. Expose your local server: go to https://smee.io, start a channel, then run
    `npx smee-client --url https://smee.io/YOUR_CHANNEL --target http://localhost:8000/webhook`
 2. GitHub → Settings → Developer settings → GitHub Apps → **New GitHub App**
    - Webhook URL: your smee URL. Webhook secret: a long random string.
-   - Repository permissions: **Pull requests: Read & write**, **Contents: Read-only**
+   - Repository permissions: **Pull requests: Read & write**, **Contents: Read-only**; optional **Checks: Read & write**
+     (check run with the quality gate) or **Commit statuses: Read & write** (fallback). Nothing else is needed.
    - Subscribe to: **Pull request**
 3. Create it, **generate a private key** (save as `private-key.pem` in the project folder), and **install** it on a repo.
 4. In `.env` set `GITHUB_APP_ID`, `GITHUB_PRIVATE_KEY_PATH=./private-key.pem`, `GITHUB_WEBHOOK_SECRET`, then restart.
 
-Open a PR. The bot fetches the PR commit, reviews up to 5 changed files with repo context, and posts **one review**: inline comments on changed lines, GitHub **suggestion blocks** you can commit with one click, and a summary with merge risk, test results and how many findings the critic removed.
+Open a PR. The bot fetches the PR commit, queues one review per changed file (up to 5, same queue as the web UI, so
+only one review uses the GPU at a time), keeps findings on **changed lines** (`PR_REVIEW_SCOPE=changed`), and posts
+inline comments with GitHub **suggestion blocks**. On later pushes it adds only comments that are not already on the PR
+and **edits its one summary comment** instead of adding another. Redelivered webhooks (`X-GitHub-Delivery`) and a
+second event for the same commit are ignored. A check run (or commit status) reports the quality gate. The bot never
+approves, merges or pushes. Details: [docs/CI_AND_GITHUB.md](docs/CI_AND_GITHUB.md).
 
 ## Evaluation
 
@@ -253,6 +263,8 @@ Everything is in `.env` (see `.env.example`):
 | `API_KEYS`, `AUTH_LOCALHOST_BYPASS` | —, `true` | Optional API keys (`X-API-Key`); this machine needs none by default |
 | `RATE_LIMIT_PER_MINUTE`, `RATE_LIMIT_REVIEWS_PER_MINUTE` | `300`, `20` | Per-client limits (0 = off) |
 | `RETENTION_DAYS` | `0` | Delete reviews older than this at startup (0 = keep) |
+| `GATE_SEVERITY` | `high` | Quality gate threshold for verified findings (`none` = never block) |
+| `PR_REVIEW_SCOPE`, `PR_REVIEW_TIMEOUT`, `GITHUB_CHECK_RUNS` | `changed`, `3600`, `true` | PR bot: changed lines or whole file, wait limit, check run / commit status |
 
 A fast hosted demo with a free tier, for example Groq:
 ```

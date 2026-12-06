@@ -2,8 +2,9 @@
 import re
 
 from core.models import CriticFinding, Finding, RawFinding
+from core.policy import SEV_ORDER  # noqa: E402
+from core.policy import overall_risk as _policy_risk
 
-from core.policy import SEV_ORDER, overall_risk as _policy_risk  # noqa: E402
 NUM_PREFIX = re.compile(r"^\s*\d+\|\s?")
 CODE_CHARS = set("()=[]{}'\"_.,+-*/<>%#@")
 

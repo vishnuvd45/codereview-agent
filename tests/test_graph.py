@@ -2,8 +2,8 @@ import threading
 import time
 
 import pytest
-
 from conftest import SAMPLE, FakeLLM
+
 from core.graph import Cancelled, Options, run_review, run_single_agent
 
 DEEP = Options(mode="deep")

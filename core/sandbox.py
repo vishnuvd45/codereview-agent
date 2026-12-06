@@ -456,9 +456,9 @@ def _run_local(lang: Lang, steps: list[Step], work: Path, repo_dir, module_name,
             p = subprocess.run(_fill(step.argv, str(out_dir)), cwd=work, capture_output=True, text=True,
                                encoding="utf-8", errors="replace", timeout=timeout, env=env)
         except subprocess.TimeoutExpired:
-            raise RuntimeError(f"tests timed out after {timeout}s (possible infinite loop)")
+            raise RuntimeError(f"tests timed out after {timeout}s (possible infinite loop)") from None
         except FileNotFoundError as e:
-            raise RuntimeError(f"tool not found: {e}")
+            raise RuntimeError(f"tool not found: {e}") from e
         text = _bounded((p.stdout or "") + (p.stderr or ""))
         if step.phase != "run" and p.returncode != 0:
             return f"{FAIL}{step.phase}\n{text}", p.returncode
@@ -482,21 +482,22 @@ def seccomp_args() -> list[str]:
 
 
 def _run_docker(lang: Lang, steps: list[Step], work: Path, repo_dir, module_name, timeout) -> tuple[str, int | None]:
-    out_dir = "/tmp/out"
+    # /tmp below is the container's private tmpfs (see --tmpfs), not the host's /tmp
+    out_dir = "/tmp/out"  # nosec B108
     # copy the read-only files to a writable scratch folder, so code that creates files (e.g. SQLite) works
-    script = [f"mkdir -p {out_dir} /tmp/run", "cp -r /work/. /tmp/run", "cd /tmp/run"]
+    script = [f"mkdir -p {out_dir} /tmp/run", "cp -r /work/. /tmp/run", "cd /tmp/run"]  # nosec B108
     for i, step in enumerate(steps):
         cmd = " ".join(shlex.quote(a) for a in _fill(step.argv, out_dir)).replace(shlex.quote(sys.executable), "python")
         if step.phase == "run":
             script.append(f"{cmd} 2>&1")
         else:
-            log_file = f"/tmp/step{i}.log"
+            log_file = f"/tmp/step{i}.log"  # nosec B108
             script.append(f"{cmd} > {log_file} 2>&1 || {{ echo '{FAIL}{step.phase}'; tail -c 2000 {log_file}; exit 0; }}")
     name = f"cra-{uuid.uuid4().hex[:10]}"
     s = get_settings()
     cmd = ["docker", "run", "--rm", "--name", name, "--network", "none", "--memory", s.sandbox_memory,
            "--memory-swap", s.sandbox_memory, "--cpus", s.sandbox_cpus, "--pids-limit", str(SANDBOX_PIDS),
-           "--read-only", "--tmpfs", f"/tmp:rw,exec,size={s.sandbox_tmpfs},mode=1777",
+           "--read-only", "--tmpfs", f"/tmp:rw,exec,size={s.sandbox_tmpfs},mode=1777",  # nosec B108
            "--ulimit", f"fsize={s.sandbox_max_file_mb * 1024 * 1024}", "--ulimit", "nofile=256:256",
            "--user", "65534:65534", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
            *seccomp_args(),
@@ -513,7 +514,7 @@ def _run_docker(lang: Lang, steps: list[Step], work: Path, repo_dir, module_name
                            timeout=timeout + 30)
     except subprocess.TimeoutExpired:
         subprocess.run(["docker", "rm", "-f", name], capture_output=True)
-        raise RuntimeError(f"tests timed out after {timeout}s (possible infinite loop)")
+        raise RuntimeError(f"tests timed out after {timeout}s (possible infinite loop)") from None
     if p.returncode == 125:
         raise RuntimeError("docker could not start the sandbox: " + _clean(p.stderr)[-300:])
     return _bounded((p.stdout or "") + (p.stderr or "")), p.returncode

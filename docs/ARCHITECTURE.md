@@ -1,6 +1,6 @@
 # Architecture
 
-Status: Phases 1-6 complete (2026-12-06). This document describes the system as it is in the repository, not as planned.
+Status: Phases 1-7 complete (2026-12-06). This document describes the system as it is in the repository, not as planned.
 Planned work is in [DEVELOPMENT_ROADMAP.md](DEVELOPMENT_ROADMAP.md).
 
 ## 1. Stack inventory
@@ -22,7 +22,8 @@ Planned work is in [DEVELOPMENT_ROADMAP.md](DEVELOPMENT_ROADMAP.md).
 | Jobs | bounded review queue: in-process (default, 1 worker) or Redis (optional) with a standalone worker | `app/jobs.py`, `app/runs.py`, `app/worker.py` |
 | API security | optional API keys (localhost exempt by default), per-client rate limits, audit log | `app/auth.py` |
 | Frontend | plain HTML/CSS/JS, no build step | `web/` |
-| GitHub | GitHub App webhook, inline review comments with suggestion blocks | `app/github_bot.py` |
+| GitHub | GitHub App webhook (delivery dedup), changed-lines review through the job queue, fingerprinted inline comments, one edited summary, check run / commit status | `app/github_bot.py`, `app/api/github.py` |
+| Quality gate / CI | blocks only on verified findings ≥ `GATE_SEVERITY`; static-only CLI mode; GitHub Actions (lint, bandit, pip-audit, tests with Postgres/Redis, Docker, benchmark, gate) | `core/gate.py`, `cli.py`, `.github/workflows/ci.yml` — see [CI_AND_GITHUB.md](CI_AND_GITHUB.md) |
 | Evals | labelled dataset with planted bugs and traps, scorer | `evals/` |
 
 ## 2. Review pipeline

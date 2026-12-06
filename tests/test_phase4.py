@@ -2,9 +2,9 @@
 import subprocess
 
 import pytest
+from conftest import SAMPLE, FakeLLM
 
 from app.config import get_settings
-from conftest import SAMPLE, FakeLLM
 from core import sandbox
 from core.graph import Options, run_review
 

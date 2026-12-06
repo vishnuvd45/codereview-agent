@@ -1,35 +1,82 @@
-"""Review a file from the terminal.
+"""Review files from the terminal or in CI.
 
     python cli.py path/to/file.py
-    python cli.py path/to/file.py --repo .        # add RAG context from a repo folder
-    python cli.py path/to/file.py --json          # machine-readable output
+    python cli.py path/to/file.py --repo .            # add repository context
+    python cli.py a.py b.py --json                    # machine-readable output (a list when several files)
+    python cli.py $(git diff --name-only main) --static-only --fail-on high   # CI quality gate, no model needed
+
+Exit codes: 0 = quality gate passed, 1 = gate blocked (a VERIFIED finding at or above --fail-on),
+2 = bad input (file not found), 3 = model error. Unverified AI claims never fail the gate.
 """
 import argparse
+import json
 import sys
 from pathlib import Path
 
-from core.graph import Options, run_review
+from app.config import get_settings
+from core import gate
+from core.code_utils import is_reviewable
+from core.graph import Options, run_review, run_static_review
 from core.llm import LLMError
 
 C = {"critical": "\033[95m", "high": "\033[91m", "medium": "\033[93m", "low": "\033[96m", "info": "\033[37m",
      "dim": "\033[2m", "b": "\033[1m", "x": "\033[0m"}
 
 
-def main() -> int:
-    ap = argparse.ArgumentParser(description="Multi-agent code review")
-    ap.add_argument("file")
-    ap.add_argument("--repo", help="repository folder for RAG context")
-    ap.add_argument("--json", action="store_true", help="print the review as JSON")
-    ap.add_argument("--mode", choices=["fast", "standard", "deep"], default="standard")
-    args = ap.parse_args()
+def _name(path: Path, repo: str | None) -> str:
+    if repo and path.resolve().is_relative_to(Path(repo).resolve()):
+        return path.resolve().relative_to(Path(repo).resolve()).as_posix()
+    return path.as_posix() if not repo else path.name
 
-    path = Path(args.file)
-    if not path.is_file():
-        print(f"File not found: {path}", file=sys.stderr)
+
+def _print(review, code: str) -> None:
+    lines = code.split("\n")
+    print(f"\n{C['b']}{review.filename}{C['x']}  risk: {C[review.risk]}{review.risk}{C['x']}  ·  "
+          f"{len(review.findings)} comments (from {review.raw_count} raw)  ·  {review.seconds}s")
+    print(review.summary + "\n")
+    for f in review.findings:
+        where = f"L{f.line}" if f.line == f.end_line else f"L{f.line}-{f.end_line}"
+        print(f"{C[f.severity]}{C['b']}[{f.severity.upper()}]{C['x']} {C['b']}{f.title}{C['x']}  "
+              f"{C['dim']}{where} · {f.agent} · {f.status}{C['x']}")
+        if 0 < f.line <= len(lines):
+            print(f"    {C['dim']}{lines[f.line - 1].strip()}{C['x']}")
+        print(f"    {f.message}")
+        if f.evidence:
+            print(f"    evidence: {f.evidence}")
+        if f.fix:
+            print("    fix:\n" + "\n".join("      " + x for x in f.fix.split("\n")))
+        print()
+    if review.tests:
+        passed = sum(t.ok for t in review.tests)
+        print(f"Sandbox ({review.sandbox_mode}): {passed}/{len(review.tests)} tests passed")
+        for t in review.tests:
+            if not t.ok:
+                print(f"  FAIL {t.name}: {t.error}")
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Multi-agent code review")
+    ap.add_argument("files", nargs="+", help="files to review (unsupported or missing files are skipped in CI mode)")
+    ap.add_argument("--repo", help="repository folder for cross-file context")
+    ap.add_argument("--json", action="store_true", help="print the review(s) as JSON")
+    ap.add_argument("--mode", choices=["fast", "standard", "deep"], default="standard")
+    ap.add_argument("--static-only", action="store_true",
+                    help="deterministic tools only (static analysis + code quality), no model calls")
+    ap.add_argument("--fail-on", choices=gate.THRESHOLDS, default=None,
+                    help="exit 1 when a VERIFIED finding has at least this severity (default: GATE_SEVERITY, high)")
+    args = ap.parse_args(argv)
+    threshold = args.fail_on or get_settings().gate_severity
+    if threshold not in gate.THRESHOLDS:
+        threshold = "high"
+
+    paths = [Path(f) for f in args.files]
+    missing = [p for p in paths if not p.is_file()]
+    if len(paths) == 1 and missing:
+        print(f"File not found: {paths[0]}", file=sys.stderr)
         return 2
-    code = path.read_text(encoding="utf-8")
-    name = path.as_posix() if not args.repo else path.resolve().relative_to(Path(args.repo).resolve()).as_posix() \
-        if path.resolve().is_relative_to(Path(args.repo).resolve()) else path.name
+    paths = [p for p in paths if p.is_file() and is_reviewable(p.name)]
+    for p in missing:
+        print(f"skipped (not found): {p}", file=sys.stderr)
 
     def emit(e):
         if args.json:
@@ -38,37 +85,31 @@ def main() -> int:
             extra = e.get("count") or e.get("note") or ""
             print(f"{C['dim']}  {e['node']:<12} {e['status']:<6} {extra}{C['x']}")
 
-    try:
-        review = run_review(name, code, repo_dir=args.repo, emit=emit, options=Options(mode=args.mode))
-    except LLMError as e:
-        print(f"LLM error: {e}", file=sys.stderr)
-        return 1
+    reviews, results = [], []
+    for path in paths:
+        code = path.read_text(encoding="utf-8", errors="replace")
+        name = _name(path, args.repo)
+        try:
+            review = run_static_review(name, code) if args.static_only else \
+                run_review(name, code, repo_dir=args.repo, emit=emit, options=Options(mode=args.mode))
+        except LLMError as e:
+            print(f"LLM error: {e}", file=sys.stderr)
+            return 3
+        reviews.append(review)
+        results.append(gate.evaluate(review.findings, threshold, path=name))
+        if not args.json:
+            _print(review, code)
 
+    verdict = gate.combine(results) if results else gate.evaluate([], threshold)
     if args.json:
-        print(review.model_dump_json(indent=2))
-        return 0
-
-    lines = code.split("\n")
-    print(f"\n{C['b']}{name}{C['x']}  risk: {C[review.risk]}{review.risk}{C['x']}  ·  {len(review.findings)} comments "
-          f"(from {review.raw_count} raw)  ·  {review.seconds}s")
-    print(review.summary + "\n")
-    for f in review.findings:
-        where = f"L{f.line}" if f.line == f.end_line else f"L{f.line}-{f.end_line}"
-        print(f"{C[f.severity]}{C['b']}[{f.severity.upper()}]{C['x']} {C['b']}{f.title}{C['x']}  {C['dim']}{where} · {f.agent}{C['x']}")
-        print(f"    {C['dim']}{lines[f.line - 1].strip()}{C['x']}")
-        print(f"    {f.message}")
-        if f.evidence:
-            print(f"    evidence: {f.evidence}")
-        if f.fix:
-            print("    fix:\n" + "\n".join("      " + l for l in f.fix.split("\n")))
-        print()
-    if review.tests:
-        passed = sum(t.ok for t in review.tests)
-        print(f"Sandbox ({review.sandbox_mode}): {passed}/{len(review.tests)} tests passed")
-        for t in review.tests:
-            if not t.ok:
-                print(f"  FAIL {t.name}: {t.error}")
-    return 1 if review.risk in ("critical", "high") else 0
+        data = [r.model_dump() for r in reviews]
+        print(json.dumps(data[0] if len(data) == 1 and len(args.files) == 1 else
+                         {"reviews": data, "gate": verdict}, indent=2))
+    else:
+        print(("\033[91m" if verdict["blocked"] else "\033[92m") + gate.describe(verdict) + C["x"])
+        for b in verdict["blocking"]:
+            print(f"  {b['severity']:<8} {b['path']}:{b['line']} {b['title']} ({b['status']}, {b['rule_id']})")
+    return 1 if verdict["blocked"] else 0
 
 
 if __name__ == "__main__":

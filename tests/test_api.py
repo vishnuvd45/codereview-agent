@@ -3,12 +3,12 @@ import hmac
 import json
 import time
 
+from conftest import SAMPLE, FakeLLM
 from fastapi.testclient import TestClient
 
 import core.graph as graph
 from app import main
 from app.github_bot import place_comments, summary_body
-from conftest import SAMPLE, FakeLLM
 from core.models import Finding, Review
 
 client = TestClient(main.app)
@@ -66,12 +66,13 @@ def test_webhook_disabled_without_github_config():
 
 
 def test_webhook_signature_and_queue(monkeypatch):
+    from app.api import github as gh_api
     from app.config import get_settings
     s = get_settings()
-    monkeypatch.setattr(main, "get_settings", lambda: s.__class__(**{**s.__dict__, "github_app_id": "1",
+    monkeypatch.setattr(gh_api, "get_settings", lambda: s.__class__(**{**s.__dict__, "github_app_id": "1",
                         "github_private_key": "k", "github_webhook_secret": "sec"}))
     queued = []
-    monkeypatch.setattr(main, "_safe_pr_review", lambda *a: queued.append(a))
+    monkeypatch.setattr(gh_api, "_safe_pr_review", lambda *a: queued.append(a))
     body = json.dumps({"action": "opened", "installation": {"id": 5}, "repository": {"full_name": "v/r"},
                        "pull_request": {"number": 3, "draft": False}}).encode()
     bad = client.post("/webhook", content=body, headers={"X-Hub-Signature-256": "sha256=bad", "X-GitHub-Event": "pull_request"})

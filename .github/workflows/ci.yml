@@ -5,15 +5,130 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHON_VERSION: "3.11"
+  # Quality gate: block only on VERIFIED findings (tool- or test-proven) at or above this severity.
+  # critical | high | medium | low | info | none. Unverified AI claims never block.
+  GATE_SEVERITY: high
+
 jobs:
-  test:
+  lint:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: ${{ env.PYTHON_VERSION }}
+      - run: pip install "ruff>=0.6"
+      - name: ruff (rules in pyproject.toml)
+        run: ruff check .
+
+  security:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - run: pip install "bandit>=1.7"
+      - name: bandit (medium+ severity, medium+ confidence)
+        run: bandit -q -r app core cli.py -ll -ii
+
+  dependencies:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - run: pip install pip-audit
+      - name: pip-audit (PyPI advisory database / OSV)
+        run: pip-audit -r requirements.txt
+
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: cra
+          POSTGRES_PASSWORD: cra
+          POSTGRES_DB: codereview
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U cra" --health-interval 5s --health-timeout 5s --health-retries 10
+      redis:
+        image: redis:7
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      TEST_DATABASE_URL: postgresql+psycopg://cra:cra@localhost:5432/codereview
+      TEST_REDIS_URL: redis://localhost:6379/0
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+      - run: pip install -r requirements-dev.txt pyyaml
+      - run: python evals/make_dataset.py
+      - name: unit + integration tests (stub models; real Postgres and Redis services)
+        run: pytest -q -rs
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: build the server image
+        run: docker build -t codereview-agent:ci .
+      - name: smoke test (liveness and readiness)
+        run: |
+          docker run -d --name cra -p 8000:8000 codereview-agent:ci
+          for i in $(seq 1 30); do curl -fs localhost:8000/api/healthz && break; sleep 1; done
+          curl -fs localhost:8000/api/ready
+          docker rm -f cra
+
+  benchmark:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+      - run: pip install -r requirements.txt semgrep
+      - run: python evals/make_dataset.py
+      - name: static-only regression benchmark (no model; baseline 82% recall, 84% precision, 0 hallucinations)
+        run: python evals/run_evals.py --mode static-only --min-recall 0.80 --min-precision 0.80 --max-hallucinations 0
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: benchmark-results
+          path: evals/results/
+
+  quality-gate:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
           cache: pip
       - run: pip install -r requirements.txt
-      - run: python evals/make_dataset.py
-      - run: pytest -q
+      - name: review changed files (deterministic tools only; blocks on verified findings)
+        run: |
+          git diff --name-only --diff-filter=AM "origin/${{ github.base_ref }}...HEAD" \
+            | grep -E '\.(py|js|ts|go|java)$' | grep -v -E '^(tests|evals/dataset|sandbox)/' > changed.txt || true
+          if [ ! -s changed.txt ]; then echo "no reviewable files changed"; exit 0; fi
+          python cli.py $(cat changed.txt) --static-only --fail-on "$GATE_SEVERITY"

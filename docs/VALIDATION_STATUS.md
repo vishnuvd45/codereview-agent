@@ -50,6 +50,11 @@ Last updated: 2026-12-06.
 | Redis queue + standalone worker (`python -m app.worker`) | yes — fakeredis, plus **real Redis 7 server** in the cloud; API + separate worker + Postgres end-to-end (fast mode, no model) | optional, not needed locally |
 | API keys (localhost exempt), rate limits, audit log | yes (TestClient) | pending |
 | Findings / tests / agents / approvals / feedback / metrics / probes endpoints | yes (stub model, end-to-end through `run_review`) | pending |
+| Quality gate (verified-only), CLI `--static-only --fail-on` | yes — real static tools on real files; gate run on this repository's own changed files (passed) | pending |
+| PR bot: changed-lines scope, comment fingerprints, summary upsert, check run → status fallback, never merges | yes — fake PyGithub objects; one test runs the PR file through the real queue + `run_review` (stub model) | pending — needs a real GitHub App installation |
+| Webhook duplicate delivery / same-commit dedup | yes (signed payloads) | pending |
+| CI workflow jobs | lint, bandit, pip-audit, tests, static benchmark and gate commands run in the cloud with the same arguments (all pass); workflow not yet observed on GitHub Actions | n/a (runs on GitHub) |
+| Docker image build | **not run**: Docker daemon starts in the cloud but the image registry is blocked | pending (`docker build .` on the laptop or in CI) |
 
 ## How to validate on the laptop
 

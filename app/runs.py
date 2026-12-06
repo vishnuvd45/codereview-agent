@@ -89,6 +89,22 @@ class RunManager:
     def get(self, run_id: str) -> Run | None:
         return self.runs.get(run_id)
 
+    def wait(self, run_id: str, timeout: float) -> tuple[str, dict | None]:
+        """Block until a job finishes (bounded). Returns (status, review dict or None)."""
+        end = time.time() + timeout
+        while True:
+            run = self.runs.get(run_id)
+            if run is not None:
+                status, review = run.status, run.review
+            else:
+                saved = store.get(run_id) or {}
+                status, review = saved.get("status", "error"), saved.get("review")
+            if status in FINISHED:
+                return status, review
+            if time.time() >= end:
+                return "timeout", None
+            time.sleep(0.2)
+
     def position(self, run_id: str) -> int | None:
         return self.queue.position(run_id)
 
@@ -144,7 +160,8 @@ class RunManager:
         self._work(run)
 
     def _work(self, run: Run) -> None:
-        emit = lambda ev: self._emit(run, ev)
+        def emit(ev: dict) -> None:
+            self._emit(run, ev)
         run.started = time.time()
         queued = round(run.started - run.submitted, 2)
         if self._cancelled(run):

@@ -187,6 +187,9 @@ def main():
     ap.add_argument("--cases", help="comma-separated case ids")
     ap.add_argument("--models", help="comma-separated Ollama models to compare (or 'routed'), e.g. "
                                      "qwen2.5-coder:1.5b,qwen2.5-coder:3b,qwen2.5-coder:7b,routed")
+    ap.add_argument("--min-recall", type=float, help="exit 1 if any run's recall is below this (0-1)")
+    ap.add_argument("--min-precision", type=float, help="exit 1 if any run's precision is below this (0-1)")
+    ap.add_argument("--max-hallucinations", type=int, help="exit 1 if any run has more hallucinated findings")
     args = ap.parse_args()
     cases = load_cases(args.cases)
     print(f"{len(cases)} files, {sum(len(c['bugs']) for c in cases)} planted bugs")
@@ -200,6 +203,7 @@ def main():
     out = HERE / "results"
     out.mkdir(exist_ok=True)
     import platform
+
     from core import resources
     snap = resources.snapshot(include_ollama=False)
     meta = {"date": stamp, "review_mode": REVIEW_MODE, "machine": platform.platform(),
@@ -210,7 +214,25 @@ def main():
     (out / f"{stamp}.md").write_text(f"Date: {stamp} · Machine: {meta['machine']} · GPU: {meta['gpu']} · "
                                      f"RAM: {meta['ram_total_gb']} GB · Review mode: {REVIEW_MODE}\n\n{md}\n")
     print("\n" + md + f"\n\nSaved to evals/results/{stamp}.json and .md")
+    failures = regressions(results, args.min_recall, args.min_precision, args.max_hallucinations)
+    for f in failures:
+        print("REGRESSION: " + f)
+    return 1 if failures else 0
+
+
+def regressions(results: list[dict], min_recall=None, min_precision=None, max_hallucinations=None) -> list[str]:
+    """Benchmark regression gate (CI): compares measured numbers with fixed thresholds."""
+    out = []
+    for r in results:
+        s, name = r["summary"], r.get("mode") or r.get("model")
+        if min_recall is not None and (s.get("recall") or 0) < min_recall:
+            out.append(f"{name}: recall {s.get('recall')} < {min_recall}")
+        if min_precision is not None and (s.get("precision") or 0) < min_precision:
+            out.append(f"{name}: precision {s.get('precision')} < {min_precision}")
+        if max_hallucinations is not None and (s.get("hallucinations") or 0) > max_hallucinations:
+            out.append(f"{name}: {s.get('hallucinations')} hallucinations > {max_hallucinations}")
+    return out
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

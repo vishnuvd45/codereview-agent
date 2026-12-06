@@ -1,0 +1,15 @@
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+extend-exclude = ["evals/dataset", "evals/bank_service.py", "tests/bank_service_tests.py", "sandbox"]
+
+[tool.ruff.lint]
+# pyflakes + syntax/runtime errors + import order + bugbear essentials; style rules are left to review
+select = ["E4", "E7", "E9", "F", "I", "B006", "B008", "B904", "S102", "S307", "S506"]
+ignore = ["E741"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S", "B"]
+
+[tool.bandit]
+exclude_dirs = ["tests", "evals/dataset", "sandbox", ".venv"]

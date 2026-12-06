@@ -7,7 +7,7 @@ from core import sandbox, supervisor
 from core.agents import clean_findings
 from core.graph import Options, run_review
 from core.llm import Usage
-from core.models import (CriticResult, Finding, Plan, RawFinding, SpecialistResult, TestResult, TestSuite)
+from core.models import CriticResult, Finding, Plan, RawFinding, SpecialistResult, TestResult, TestSuite
 from core.policy import apply
 from core.static import analyze
 from core.testcheck import classify, prepare_python

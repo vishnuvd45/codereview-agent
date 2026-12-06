@@ -25,6 +25,23 @@ def commentable_lines(patch: str) -> set[int]:
     return lines
 
 
+def added_lines(patch: str) -> set[int]:
+    """New-file line numbers added or changed by the patch (the lines a PR review is scoped to)."""
+    lines: set[int] = set()
+    new_line = 0
+    for raw in patch.splitlines():
+        header = HUNK_HEADER.match(raw)
+        if header:
+            new_line = int(header.group(1))
+            continue
+        if raw.startswith("-") or raw.startswith("\\"):
+            continue
+        if raw.startswith("+"):
+            lines.add(new_line)
+        new_line += 1
+    return lines
+
+
 def number_patch(patch: str) -> str:
     """Prefix each new-side line with its line number so the model can cite it.
 

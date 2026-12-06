@@ -20,8 +20,15 @@ os.environ.update({
 })
 
 from core.llm import Usage  # noqa: E402
-from core.models import (CriticFinding, CriticResult, Plan, RawFinding, RemovedFinding,  # noqa: E402
-                         SpecialistResult, TestSuite)
+from core.models import (  # noqa: E402
+    CriticFinding,
+    CriticResult,
+    Plan,
+    RawFinding,
+    RemovedFinding,
+    SpecialistResult,
+    TestSuite,
+)
 
 SAMPLE = '''def average(xs):
     return sum(xs) / len(xs)

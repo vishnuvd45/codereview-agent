@@ -4,7 +4,7 @@ import shutil
 
 import pytest
 
-from core.sandbox import LANGS, mode_for, run_tests
+from core.sandbox import mode_for, run_tests
 
 CASES = {
 "python": ("""def average(xs):

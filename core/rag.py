@@ -15,9 +15,9 @@ from pathlib import Path
 
 import numpy as np
 
-from core.repo_index import PRIVATE_KEY, should_index
 from core.llm import embed
 from core.models import ContextChunk
+from core.repo_index import PRIVATE_KEY, should_index
 
 log = logging.getLogger(__name__)
 IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]{2,}")
@@ -85,7 +85,7 @@ def chunk_repo(root: str) -> list[ContextChunk]:
 
 
 def _embed_cached(texts: list[str]) -> np.ndarray | None:
-    keys = [hashlib.sha1(t.encode()).hexdigest() for t in texts]
+    keys = [hashlib.sha1(t.encode(), usedforsecurity=False).hexdigest() for t in texts]
     todo = [i for i, k in enumerate(keys) if k not in _cache]
     for start in range(0, len(todo), 64):
         batch = todo[start:start + 64]

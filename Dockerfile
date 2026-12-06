@@ -8,5 +8,5 @@ RUN useradd -m reviewer && mkdir -p /app/data && chown -R reviewer /app/data
 USER reviewer
 ENV SANDBOX_MODE=local
 EXPOSE 8000
-HEALTHCHECK CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/health')" || exit 1
+HEALTHCHECK --interval=30s --timeout=5s CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/healthz')" || exit 1
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]

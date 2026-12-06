@@ -20,13 +20,36 @@ from typing import Annotated, Callable, TypedDict
 from langgraph.graph import END, START, StateGraph
 
 from app.config import get_settings
-from core import (cache, fixes, policy, prompts, quality, rag, repo_index, resources, routing, sandbox, static,
-                  supervisor, testcheck, verify)
+from core import (
+    cache,
+    fixes,
+    policy,
+    prompts,
+    quality,
+    rag,
+    repo_index,
+    resources,
+    routing,
+    sandbox,
+    static,
+    supervisor,
+    testcheck,
+    verify,
+)
 from core.agents import clean_findings
 from core.code_utils import language_of, line_count
 from core.llm import LLMClient, get_client, model_for
-from core.models import (ContextChunk, CriticResult, Finding, Plan, RemovedFinding, Review, SpecialistResult,
-                         TestResult, TestSuite)
+from core.models import (
+    ContextChunk,
+    CriticResult,
+    Finding,
+    Plan,
+    RemovedFinding,
+    Review,
+    SpecialistResult,
+    TestResult,
+    TestSuite,
+)
 
 log = logging.getLogger(__name__)
 Emit = Callable[[dict], None]
@@ -537,6 +560,24 @@ def run_review(filename: str, code: str, repo_dir: str | None = None, emit: Emit
     emit({"type": "log", "tag": "done", "msg": f"{n} comment{'s' if n != 1 else ''} · risk {review.risk} · "
           f"{review.seconds}s · {tokens} tokens", "level": "info"})
     return review
+
+
+def run_static_review(filename: str, code: str) -> Review:
+    """Deterministic review without any model: static tools + code quality + severity policy.
+    Used by CI quality gates (`cli.py --static-only`) where no model server is available."""
+    code = code.replace("\r\n", "\n").rstrip() + "\n"
+    start = time.perf_counter()
+    language = language_of(filename)
+    found, used, status = static.analyze_with_status(filename, language, code)
+    qfound, qstatus = quality.analyze(code, language)
+    findings = policy.apply(found + qfound, filename, code)
+    return Review(filename=filename, language=language, risk=policy.overall_risk(findings),
+                  summary=verify.summarize(findings, 0, []), findings=findings, raw_count=len(findings),
+                  tool_status={**status, **qstatus}, static_tools=used, mode="static", agents_run=["static", "quality"],
+                  counts={"static": len(findings), "ai_raw": 0, "total_raw": len(found) + len(qfound),
+                          "rejected_by_verifier": 0, "removed_by_critic": 0, "restored": 0, "final": len(findings),
+                          "merged_duplicates": max(0, len(found) + len(qfound) - len(findings))},
+                  seconds=round(time.perf_counter() - start, 2))
 
 
 def _usage_of(c) -> dict:

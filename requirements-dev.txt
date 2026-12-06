@@ -3,3 +3,6 @@
 fakeredis>=2.20
 redis>=5
 psycopg[binary]>=3.1
+jsonschema>=4
+pypdf>=4
+pyyaml>=6

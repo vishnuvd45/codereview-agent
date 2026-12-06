@@ -284,7 +284,7 @@ async function loadHistory() {
     <td>${esc(when(r.created))}</td><td><button type="button" class="link" data-open="${esc(r.id)}" ${r.status === "done" ? "" : "disabled"}>${esc(r.filename)}</button></td>
     <td>${esc(r.source)}</td><td>${esc(r.mode || "")}</td><td>${r.status === "done" ? sevBadge(r.risk || "low") : `<span class="badge">${esc(r.status)}</span>`}${r.cached ? ' <span class="badge">cached</span>' : ""}</td>
     <td class="num">${esc(r.comments ?? 0)}</td><td class="num">${esc(r.verified ?? 0)}</td><td class="num">${esc((r.seconds || 0).toFixed(1))}s</td>
-    <td class="acts"><button type="button" class="btn sm" data-rerun="${esc(r.id)}">Re-run</button><a class="btn ghost sm" href="/api/reviews/${encodeURIComponent(r.id)}" download="review-${esc(r.id)}.json">JSON</a><button type="button" class="btn ghost sm" data-del="${esc(r.id)}">Delete</button></td></tr>`).join("")
+    <td class="acts"><button type="button" class="btn sm" data-rerun="${esc(r.id)}">Re-run</button>${r.status === "done" ? `<label class="sr" for="rf-${esc(r.id)}">Report format for ${esc(r.filename)}</label><select class="field select sm" id="rf-${esc(r.id)}"><option value="md">MD</option><option value="html">HTML</option><option value="pdf">PDF</option><option value="sarif">SARIF</option><option value="json">JSON</option></select><button type="button" class="btn ghost sm" data-report="${esc(r.id)}">Report</button>` : ""}<button type="button" class="btn ghost sm" data-del="${esc(r.id)}">Delete</button></td></tr>`).join("")
     : `<tr><td colspan="10" class="note">No reviews match.</td></tr>`;
   $("#hCompare").disabled = selected.size !== 2;
 }
@@ -305,9 +305,11 @@ $("#hist").addEventListener("change", (e) => {
   $("#hCompare").disabled = selected.size !== 2;
 });
 $("#hist").addEventListener("click", async (e) => {
-  const rr = e.target.closest("[data-rerun]"), del = e.target.closest("[data-del]");
+  const rr = e.target.closest("[data-rerun]"), del = e.target.closest("[data-del]"), rep = e.target.closest("[data-report]");
   try {
-    if (rr) {
+    if (rep) {
+      await downloadReport(rep.dataset.report, document.getElementById("rf-" + rep.dataset.report).value);
+    } else if (rr) {
       const src = await C.api(`/api/reviews/${encodeURIComponent(rr.dataset.rerun)}`);
       const created = await C.api(`/api/reviews/${encodeURIComponent(rr.dataset.rerun)}/rerun`, { method: "POST", body: "{}" });
       setTab("review");
@@ -321,9 +323,23 @@ $("#hist").addEventListener("click", async (e) => {
   } catch (err) { $("#hNote").textContent = err.message; }
 });
 
+async function downloadReport(id, fmt) {
+  const headers = {}; try { const k = localStorage.getItem("cra-api-key"); if (k) headers["X-API-Key"] = k; } catch (e) {}
+  const r = await fetch(`/api/reviews/${encodeURIComponent(id)}/report?format=${encodeURIComponent(fmt)}`, { headers });
+  if (!r.ok) { const b = await r.json().catch(() => ({})); throw new Error(b.detail || `HTTP ${r.status}`); }
+  const name = ((r.headers.get("Content-Disposition") || "").match(/filename="([^"]+)"/) || [])[1] || `review-${id}.${fmt}`;
+  download(name, await r.blob());
+}
+$("#repBtn").addEventListener("click", async () => {
+  const id = C.state.id;
+  if (!id) { $("#repNote").textContent = "Run or open a saved review first."; return; }
+  try { $("#repNote").textContent = ""; await downloadReport(id, $("#repFmt").value); $("#repNote").textContent = "Downloaded."; }
+  catch (err) { $("#repNote").textContent = err.message; }
+});
+
 function download(name, text, type) {
   const a = document.createElement("a");
-  a.href = URL.createObjectURL(new Blob([text], { type }));
+  a.href = URL.createObjectURL(text instanceof Blob ? text : new Blob([text], { type }));
   a.download = name; document.body.appendChild(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 }

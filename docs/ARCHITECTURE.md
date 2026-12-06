@@ -1,6 +1,6 @@
 # Architecture
 
-Status: Phases 1-8 complete (2026-12-06). This document describes the system as it is in the repository, not as planned.
+Status: Phases 1-9 complete (2026-12-06). This document describes the system as it is in the repository, not as planned.
 Planned work is in [DEVELOPMENT_ROADMAP.md](DEVELOPMENT_ROADMAP.md).
 
 ## 1. Stack inventory
@@ -24,6 +24,7 @@ Planned work is in [DEVELOPMENT_ROADMAP.md](DEVELOPMENT_ROADMAP.md).
 | Frontend | plain HTML/CSS/JS, no build step; dashboard tabs (Overview, Code Review, Security Center, Test Center, Fix Center, Agent Monitoring, History) | `web/index.html`, `web/app.js` (review flow), `web/dashboard.js` (tabs) |
 | GitHub | GitHub App webhook (delivery dedup), changed-lines review through the job queue, fingerprinted inline comments, one edited summary, check run / commit status | `app/github_bot.py`, `app/api/github.py` |
 | Quality gate / CI | blocks only on verified findings ≥ `GATE_SEVERITY`; static-only CLI mode; GitHub Actions (lint, bandit, pip-audit, tests with Postgres/Redis, Docker, benchmark, gate) | `core/gate.py`, `cli.py`, `.github/workflows/ci.yml` — see [CI_AND_GITHUB.md](CI_AND_GITHUB.md) |
+| Reports | JSON, Markdown, HTML, SARIF 2.1.0, PDF (reportlab) from one report model; counts checked against the listed findings | `core/report.py` |
 | Evals | labelled dataset with planted bugs and traps, scorer | `evals/` |
 
 ## 2. Review pipeline
@@ -264,6 +265,25 @@ OpenAPI: `/docs` and `/openapi.json`.
 Accessibility: WAI-ARIA tabs (arrow keys, Home/End), every control labelled, visible focus, `prefers-reduced-motion`
 respected, no horizontal scroll at 390 px. When API keys are on, the page asks for a key and sends it as `X-API-Key`
 (live events then fall back to polling, because EventSource cannot send headers).
+
+## 5c. Reports (`core/report.py`)
+
+`report.build(review)` makes one report dict; the five renderers read only that dict, so every format lists the same
+findings. Sections: summary (risk, mode, time, queue wait, counts by severity), verified findings by area (Security,
+Bugs and correctness, Performance, Code quality), unverified findings (separate, never gate-blocking), rejected
+findings with the verifier's or critic's reason, tests with sandbox stats and output, fixes with diff and regression
+results (tests before → after, fixed / broken tests, new findings), agent metrics (model, route, time, queue wait,
+calls, tokens, fallbacks, errors), models and tokens, resources (peak RAM / VRAM or `n/a`), tool status and
+limitations. `check_counts()` runs before every render and fails if a displayed count differs from the listed findings.
+
+| Format | Where | Notes |
+| --- | --- | --- |
+| JSON, Markdown, HTML | API, CLI, dashboard | HTML is standalone and print-friendly; untrusted text is escaped in HTML and Markdown |
+| SARIF 2.1.0 | API, CLI (`--report sarif`), dashboard | one run; verified findings use the level of their severity, unverified AI claims are `note`; `security-severity` on security rules; validated against the official OASIS schema in tests (CI downloads it) |
+| PDF | API, CLI, dashboard | reportlab (pure pip install, works on Windows) |
+
+API: `GET /api/reviews/{id}/report?format=json|md|html|sarif|pdf` (attachment). CLI:
+`python cli.py file.py [--static-only] --report sarif --output results.sarif` (several files go into one report).
 
 ## 6. Known architectural limits
 

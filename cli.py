@@ -4,6 +4,8 @@
     python cli.py path/to/file.py --repo .            # add repository context
     python cli.py a.py b.py --json                    # machine-readable output (a list when several files)
     python cli.py $(git diff --name-only main) --static-only --fail-on high   # CI quality gate, no model needed
+    python cli.py src/*.py --static-only --report sarif --output results.sarif  # upload to code scanning
+    python cli.py app.py --report pdf --output review.pdf                       # json | md | html | sarif | pdf
 
 Exit codes: 0 = quality gate passed, 1 = gate blocked (a VERIFIED finding at or above --fail-on),
 2 = bad input (file not found), 3 = model error. Unverified AI claims never fail the gate.
@@ -64,6 +66,9 @@ def main(argv: list[str] | None = None) -> int:
                     help="deterministic tools only (static analysis + code quality), no model calls")
     ap.add_argument("--fail-on", choices=gate.THRESHOLDS, default=None,
                     help="exit 1 when a VERIFIED finding has at least this severity (default: GATE_SEVERITY, high)")
+    ap.add_argument("--report", choices=["json", "md", "html", "sarif", "pdf"],
+                    help="also write a report in this format (one report for all files)")
+    ap.add_argument("--output", help="report file (default: codereview-report.<format>)")
     args = ap.parse_args(argv)
     threshold = args.fail_on or get_settings().gate_severity
     if threshold not in gate.THRESHOLDS:
@@ -101,6 +106,11 @@ def main(argv: list[str] | None = None) -> int:
             _print(review, code)
 
     verdict = gate.combine(results) if results else gate.evaluate([], threshold)
+    if args.report:
+        from core import report
+        out = Path(args.output or f"codereview-report.{args.report}")
+        out.write_bytes(report.render(args.report, [report.build(r, source="cli") for r in reviews]))
+        print(f"report written: {out}", file=sys.stderr)
     if args.json:
         data = [r.model_dump() for r in reviews]
         print(json.dumps(data[0] if len(data) == 1 and len(args.files) == 1 else

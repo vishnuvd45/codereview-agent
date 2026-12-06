@@ -106,7 +106,8 @@
 
 <section class="band res" id="results" style="padding-top:0"><div class="wrap">
   <div class="card"><div class="sum">
-    <div><span class="risk" id="risk"></span><p class="sumtxt" id="sumtxt"></p><p class="note" id="toolsLine"></p></div>
+    <div><span class="risk" id="risk"></span><p class="sumtxt" id="sumtxt"></p><p class="note" id="toolsLine"></p>
+    <div class="tools"><label for="repFmt" class="sr">Report format</label><select id="repFmt" class="field select sm"><option value="md">Markdown</option><option value="html">HTML</option><option value="pdf">PDF</option><option value="sarif">SARIF 2.1.0</option><option value="json">JSON</option></select><button class="btn" id="repBtn" type="button">Export report</button><span class="note" id="repNote" role="status"></span></div></div>
     <div class="stats" id="stats"></div>
   </div></div>
   <div class="rgrid">

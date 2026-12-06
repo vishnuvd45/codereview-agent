@@ -6,7 +6,7 @@ import os
 from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 from app import store
@@ -279,6 +279,24 @@ def reject_fix(run_id: str, fix_id: str, request: Request, body: Decision | None
 def list_approvals(run_id: str):
     review_dict(run_id)
     return store.approvals(run_id)
+
+
+# ---------------- reports ----------------
+
+@router.get("/api/reviews/{run_id}/report", summary="Export a report: json | md | html | sarif | pdf",
+            responses={200: {"content": {t: {} for t in ("application/json", "text/markdown", "text/html",
+                                                         "application/sarif+json", "application/pdf")}}})
+def export_report(run_id: str, request: Request, format: str = Query("md", pattern="^(json|md|html|sarif|pdf)$")):
+    from core import report
+    from core.models import Review
+    review = Review.model_validate(review_dict(run_id))
+    saved = store.get(run_id) or {}
+    rep = report.build(review, run_id, saved.get("source") or "web", saved.get("created"))
+    body = report.render(format, [rep])
+    stem = "".join(ch if ch.isalnum() or ch in "._-" else "_" for ch in review.filename.rsplit("/", 1)[-1])
+    store.audit(actor(request), "report.export", run_id, {"format": format})
+    return Response(body, media_type=report.FORMATS[format],
+                    headers={"Content-Disposition": f'attachment; filename="review-{run_id}-{stem}.{format}"'})
 
 
 # ---------------- feedback ----------------

@@ -56,6 +56,7 @@ Last updated: 2026-12-06.
 | CI workflow jobs | lint, bandit, pip-audit, tests, static benchmark and gate commands run in the cloud with the same arguments (all pass); workflow not yet observed on GitHub Actions | n/a (runs on GitHub) |
 | Docker image build | **not run**: Docker daemon starts in the cloud but the image registry is blocked | pending (`docker build .` on the laptop or in CI) |
 | Dashboard tabs (Overview, Code Review filters + upload, Security, Tests, Fixes, Agents, History compare/export/re-run/delete) | yes — headless Chromium against the real server and pipeline with the stub model: every tab rendered, approve with note, compare, CSV export, live re-run, upload, keyboard tabs, all controls labelled, no horizontal scroll at 390 px; only console error = Google Fonts blocked by the cloud network | pending (look at it with real reviews) |
+| Reports: JSON, Markdown, HTML, SARIF 2.1.0, PDF; counts equal the listed findings | yes — from a full stub-model review and static reviews; SARIF validated against the **official OASIS 2.1.0 schema**; PDF text checked with pypdf; downloads checked in headless Chromium | pending (open a PDF/HTML report of a real review) |
 
 ## How to validate on the laptop
 

@@ -156,7 +156,8 @@ Tabs: **Overview** (totals, severity distribution, times, test pass rate, tokens
 resources), **Code Review**, **Security Center** (verified security findings with CWE/OWASP), **Test Center**
 (outcomes, stdout/stderr, exit code, duration), **Fix Center** (side-by-side and unified diff, before/after tests,
 approve/reject), **Agent Monitoring** (model per agent, time, queue wait, tokens, fallbacks, errors, peak RAM/VRAM)
-and **History** (search, filter, compare, export, re-run).
+and **History** (search, filter, compare, export, re-run). Every review exports as **JSON, Markdown, HTML, SARIF 2.1.0
+or PDF** (`GET /api/reviews/{id}/report?format=...`).
 - Paste or **upload** a file and press **Run review** (Ctrl + Enter). Filter findings by severity and confidence.
 - Watch the **agent graph** and the **live trace** as each agent works.
 - Each comment shows **evidence** and a **suggested fix**. **Apply fix** edits the code in place. **Re-run on fixed code** reviews it again.
@@ -175,6 +176,7 @@ python cli.py path/to/file.py
 python cli.py path/to/file.py --repo .     # with RAG context
 python cli.py path/to/file.py --json       # JSON output
 python cli.py $(git diff --name-only origin/main) --static-only --fail-on high   # CI quality gate, no model
+python cli.py app.py --report pdf --output review.pdf   # report: json | md | html | sarif | pdf
 ```
 
 Exit code 1 means the quality gate blocked: a **verified** finding (tool- or test-proven) at or above `--fail-on`

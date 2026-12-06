@@ -136,7 +136,7 @@ class RedisQueue:
         while not self._stop.is_set():
             try:
                 self.work_once(timeout=1)
-            except Exception as e:  # noqa: BLE001 - Redis down: wait and retry (bounded backoff)
+            except Exception as e:
                 log.warning("redis worker: %s", e)
                 self._stop.wait(5)
 
@@ -156,7 +156,7 @@ class RedisQueue:
     def healthy(self) -> bool:
         try:
             return bool(self.r.ping())
-        except Exception:  # noqa: BLE001
+        except Exception:
             return False
 
     # live events for jobs run by another process

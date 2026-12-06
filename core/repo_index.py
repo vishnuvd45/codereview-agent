@@ -151,7 +151,7 @@ def _ts_parser(language: str):
     try:
         from tree_sitter_language_pack import get_parser
         return get_parser(TS_LANG[language])
-    except Exception:  # noqa: BLE001 - optional dependency, grammar may be missing
+    except Exception:
         return None
 
 
@@ -335,7 +335,7 @@ def parse_file(path: str, source: str, sha: str | None = None) -> FileIndex:
         if parser is not None:
             try:
                 return parse_tree_sitter(path, source, sha, language, parser)
-            except Exception as e:  # noqa: BLE001 - fall back to regex on any parser problem
+            except Exception as e:
                 log.info("tree-sitter failed on %s (%s); using regex", path, str(e)[:80])
     return parse_regex(path, source, sha, language)
 

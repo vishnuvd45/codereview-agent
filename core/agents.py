@@ -2,7 +2,7 @@
 import re
 
 from core.models import CriticFinding, Finding, RawFinding
-from core.policy import SEV_ORDER  # noqa: E402
+from core.policy import SEV_ORDER
 from core.policy import overall_risk as _policy_risk
 
 NUM_PREFIX = re.compile(r"^\s*\d+\|\s?")

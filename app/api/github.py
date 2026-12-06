@@ -47,5 +47,5 @@ def _safe_pr_review(installation_id: int, repo: str, number: int) -> None:
     from app.github_bot import review_pull_request
     try:
         review_pull_request(installation_id, repo, number)
-    except Exception:  # noqa: BLE001 - logged; a failed PR review must not crash the server
+    except Exception:
         log.exception("PR review failed for %s#%d", repo, number)

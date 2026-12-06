@@ -286,7 +286,7 @@ def propose(*, filename: str, language: str, code: str, finding: Finding, tests:
             try:
                 sug: FixSuggestion = cl.generate(prompts.fix_prompt(filename, language, code, finding, history),
                                                  FixSuggestion)
-            except Exception as e:  # noqa: BLE001 - one fix failing must not stop the review
+            except Exception as e:
                 fx.checks.append(FixCheck(iteration=iteration, source=source, patch_applies=False, verdict="failed",
                                           errors=[f"fix agent failed: {str(e)[:200]}"]))
                 fx.iterations = iteration

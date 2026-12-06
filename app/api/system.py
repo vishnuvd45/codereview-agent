@@ -59,7 +59,7 @@ def readiness():
     db_ok, db_msg = db.ping()
     try:
         q_ok, q_info = manager.queue.healthy(), manager.queue.stats()
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         q_ok, q_info = False, {"error": str(e)[:200]}
     s = get_settings()
     model = check_ollama() if s.llm_provider == "ollama" else {"provider": s.llm_provider}

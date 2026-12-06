@@ -250,7 +250,7 @@ def ping() -> tuple[bool, str]:
             c.execute(text("SELECT 1"))
             ver = c.execute(text("SELECT version_num FROM alembic_version")).scalar()
         return True, f"ok (migration {ver})"
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         return False, f"{type(e).__name__}: {str(e)[:200]}"
 
 

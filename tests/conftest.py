@@ -19,8 +19,8 @@ os.environ.update({
     "GITHUB_APP_ID": "", "GITHUB_PRIVATE_KEY": "", "GITHUB_PRIVATE_KEY_PATH": "", "GITHUB_WEBHOOK_SECRET": "",
 })
 
-from core.llm import Usage  # noqa: E402
-from core.models import (  # noqa: E402
+from core.llm import Usage
+from core.models import (
     CriticFinding,
     CriticResult,
     Plan,

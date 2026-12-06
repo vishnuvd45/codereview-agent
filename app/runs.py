@@ -127,7 +127,7 @@ class RunManager:
         if isinstance(self._queue, RedisQueue):
             try:
                 self._queue.push_event(run.id, ev)
-            except Exception as e:  # noqa: BLE001 - progress mirroring is best effort; the result is in the database
+            except Exception as e:
                 log.debug("could not mirror event for %s: %s", run.id, e)
 
     def _load(self, run_id: str) -> Run | None:
@@ -148,7 +148,7 @@ class RunManager:
         if isinstance(self._queue, RedisQueue):
             try:
                 run.cancel = self._queue.cancel_requested(run.id)
-            except Exception:  # noqa: BLE001
+            except Exception:
                 return False
         return run.cancel
 

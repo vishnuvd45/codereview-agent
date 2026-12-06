@@ -382,7 +382,8 @@ def to_pdf(reports: list[dict]) -> bytes:
     ss = getSampleStyleSheet()
     small = ParagraphStyle("small", parent=ss["BodyText"], fontSize=8.5, leading=10.5)
     code = ParagraphStyle("code", parent=ss["Code"], fontSize=7.5, leading=9)
-    p = lambda s, st=small: Paragraph(html.escape(str(s if s is not None else "")), st)  # noqa: E731
+    def p(s, st=small):
+        return Paragraph(html.escape(str(s if s is not None else "")), st)
     grid = TableStyle([("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#c9d6e3")),
                        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#eef4fa")),
                        ("VALIGN", (0, 0), (-1, -1), "TOP"), ("FONTSIZE", (0, 0), (-1, -1), 8.5)])

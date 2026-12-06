@@ -35,7 +35,7 @@ async def lifespan(_app: FastAPI):
         if s.retention_days:
             log.info("retention: deleted %d review(s) older than %d days",
                      store.purge_older_than(s.retention_days), s.retention_days)
-    except Exception:  # noqa: BLE001 - a database problem shows up in /api/ready, it must not stop the UI
+    except Exception:
         log.exception("startup database maintenance failed")
     yield
 

@@ -8,13 +8,13 @@ are not already on the PR (fingerprint marker in each comment) -> create or upda
 the check / status with the quality gate (blocks only on verified findings at GATE_SEVERITY or above).
 
 The bot never approves, merges or pushes. Suggested patches are GitHub "suggestion" blocks a human may apply.
+git is started with fixed argument lists and no shell.
 """
 from __future__ import annotations
 
 import hashlib
 import logging
 import re
-# git runs with fixed argument lists and no shell
 import subprocess  # nosec B404
 import tempfile
 from collections.abc import Callable

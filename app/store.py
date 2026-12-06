@@ -30,6 +30,8 @@ from core.models import Review
 _lock = threading.Lock()   # SQLite allows one writer at a time; serialise writes in this process
 VERIFIED = ("confirmed", "supported")
 SEVERITIES = ("critical", "high", "medium", "low", "info")
+# policy categories that are security weaknesses (core/policy.py); "process" is a review hint, not a weakness
+SECURITY_CATEGORIES = ("sql", "command", "eval", "xss", "path", "deserialize", "secret", "hash", "sensitive")
 
 
 def _write():
@@ -243,6 +245,36 @@ def findings(run_id: str, severity: str = "", min_severity: str = "", status: st
         return [{c: getattr(r, c) for c in cols} for r in s.scalars(stmt)]
 
 
+def _security():
+    """Security weaknesses: policy security categories, or any bandit finding that is not a review hint."""
+    return or_(FindingRow.category.in_(SECURITY_CATEGORIES),
+               (FindingRow.rule_id.like("bandit:%")) & (FindingRow.category != "process"))
+
+
+def all_findings(category: str = "", status: str = "", min_severity: str = "", q: str = "",
+                 limit: int = 200) -> list[dict]:
+    """Findings across reviews (newest review first), e.g. every verified security finding for the Security Center."""
+    stmt = (select(FindingRow, ReviewRow.filename, ReviewRow.created, ReviewRow.source)
+            .join(ReviewRow, ReviewRow.id == FindingRow.review_id)
+            .where(FindingRow.status != "rejected")
+            .order_by(ReviewRow.created.desc(), FindingRow.line).limit(max(1, min(limit, 1000))))
+    if category:
+        stmt = stmt.where(FindingRow.category == category) if category != "security" else stmt.where(_security())
+    if status == "verified":
+        stmt = stmt.where(FindingRow.status.in_(VERIFIED))
+    elif status:
+        stmt = stmt.where(FindingRow.status == status)
+    if min_severity in SEVERITIES:
+        stmt = stmt.where(FindingRow.severity.in_(SEVERITIES[:SEVERITIES.index(min_severity) + 1]))
+    if q:
+        like = f"%{q}%"
+        stmt = stmt.where(or_(FindingRow.title.like(like), FindingRow.cwe.like(like), ReviewRow.filename.like(like)))
+    cols = [c.name for c in FindingRow.__table__.columns if c.name != "id"]
+    with db.session() as s:
+        return [{**{c: getattr(f, c) for c in cols}, "filename": fn, "created": created, "source": src}
+                for f, fn, created, src in s.execute(stmt)]
+
+
 def agent_executions(run_id: str) -> list[dict]:
     cols = [c.name for c in AgentExecutionRow.__table__.columns if c.name not in ("id", "review_id")]
     with db.session() as s:
@@ -327,7 +359,7 @@ def metrics() -> dict:
                              .group_by(FindingRow.severity)).all())
         status = dict(s.execute(select(FindingRow.status, func.count()).group_by(FindingRow.status)).all())
         verified_sec = s.scalar(select(func.count()).select_from(FindingRow).where(
-            FindingRow.status.in_(VERIFIED), FindingRow.category == "security")) or 0
+            FindingRow.status.in_(VERIFIED), _security())) or 0
         tests = dict(s.execute(select(TestResultRow.outcome, func.count()).group_by(TestResultRow.outcome)).all())
         tests_ok = s.scalar(select(func.count()).select_from(TestResultRow).where(TestResultRow.ok.is_(True))) or 0
         patches = dict(s.execute(select(PatchRow.status, func.count()).group_by(PatchRow.status)).all())

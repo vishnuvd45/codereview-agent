@@ -24,7 +24,38 @@
 
 <div class="band slim"><div class="wrap">
   <div class="health" id="health" role="status"></div>
+  <form class="keybox" id="keybox" hidden>
+    <label for="apikey">This server requires an API key</label>
+    <input id="apikey" class="field mono" type="password" autocomplete="off" spellcheck="false">
+    <button class="btn" type="submit">Save key</button>
+  </form>
 </div></div>
+
+<nav class="band slim tabsband" aria-label="Sections"><div class="wrap">
+  <div class="tabs" role="tablist" id="tabs">
+    <button role="tab" id="t-overview" aria-controls="tab-overview" aria-selected="false" tabindex="-1" data-tab="overview">Overview</button>
+    <button role="tab" id="t-review" aria-controls="tab-review" aria-selected="true" data-tab="review">Code Review</button>
+    <button role="tab" id="t-security" aria-controls="tab-security" aria-selected="false" tabindex="-1" data-tab="security">Security Center</button>
+    <button role="tab" id="t-tests" aria-controls="tab-tests" aria-selected="false" tabindex="-1" data-tab="tests">Test Center</button>
+    <button role="tab" id="t-fixes" aria-controls="tab-fixes" aria-selected="false" tabindex="-1" data-tab="fixes">Fix Center</button>
+    <button role="tab" id="t-agents" aria-controls="tab-agents" aria-selected="false" tabindex="-1" data-tab="agents">Agent Monitoring</button>
+    <button role="tab" id="t-history" aria-controls="tab-history" aria-selected="false" tabindex="-1" data-tab="history">History</button>
+  </div>
+  <p class="note current" id="current" aria-live="polite">No review selected.</p>
+</div></nav>
+
+<section class="band tabp" id="tab-overview" role="tabpanel" aria-labelledby="t-overview" hidden><div class="wrap">
+  <div class="cardh plain"><h2>Overview</h2><div class="tools"><span class="note" id="ovNote"></span><button class="btn ghost" id="ovRefresh" type="button">Refresh</button></div></div>
+  <div class="kpis" id="kpis"></div>
+  <div class="grid2">
+    <section class="card" aria-labelledby="sevH"><div class="cardh"><h2 id="sevH">Severity distribution</h2><span class="note">findings shown in reviews (rejected excluded)</span></div><div class="bars" id="sevBars"></div></section>
+    <section class="card" aria-labelledby="resH"><div class="cardh"><h2 id="resH">Live resources</h2><span class="note mono" id="resWhen"></span></div><dl class="kv" id="liveRes"></dl></section>
+    <section class="card" aria-labelledby="stH"><div class="cardh"><h2 id="stH">Verification and tests</h2></div><dl class="kv" id="ovStatus"></dl></section>
+    <section class="card" aria-labelledby="mdH"><div class="cardh"><h2 id="mdH">Models used per agent</h2><span class="note">from stored agent executions</span></div><div class="scroll"><table class="hist" id="ovModels"></table></div></section>
+  </div>
+</div></section>
+
+<div id="tab-review" role="tabpanel" aria-labelledby="t-review" class="tabp">
 
 <main class="band" style="padding-top:12px"><div class="wrap bench">
   <section class="card" aria-label="Code to review">
@@ -34,6 +65,8 @@
         <input id="fname" class="field mono" value="orders.py" spellcheck="false" autocomplete="off">
       </div>
       <div class="tools">
+        <label class="btn ghost upl" for="upload">Upload file</label>
+        <input id="upload" type="file" class="sr" accept=".py,.js,.jsx,.mjs,.ts,.tsx,.java,.go,.rb,.php,.c,.h,.cpp,.cc,.hpp,.cs,.rs,.kt,.swift,.scala,.sql,.sh,.txt">
         <label for="sample" class="sr">Load a sample</label>
         <select id="sample" class="field select"></select>
         <button class="btn ghost" id="clear" type="button">Clear</button>
@@ -78,7 +111,12 @@
   </div></div>
   <div class="rgrid">
     <section class="card" aria-label="Annotated code">
-      <div class="cardh"><h2 id="cvTitle">Review</h2><div class="tools"><span class="note" id="fixNote"></span><button class="btn" id="copy" type="button">Copy code</button><button class="btn" id="rerun" type="button">Re-run on fixed code</button></div></div>
+      <div class="cardh"><h2 id="cvTitle">Review</h2><div class="tools"><span class="note" id="fixNote"></span>
+        <label for="fSev" class="sr">Minimum severity</label>
+        <select id="fSev" class="field select sm"><option value="">All severities</option><option value="critical">Critical</option><option value="high">High and above</option><option value="medium">Medium and above</option><option value="low">Low and above</option></select>
+        <label for="fConf" class="sr">Confidence</label>
+        <select id="fConf" class="field select sm"><option value="">Any confidence</option><option value="high">High confidence</option><option value="medium">Medium confidence</option><option value="low">Low confidence</option></select>
+        <span class="note" id="filterNote"></span><button class="btn" id="copy" type="button">Copy code</button><button class="btn" id="rerun" type="button">Re-run on fixed code</button></div></div>
       <div class="cv" id="cv"></div>
     </section>
     <div class="side">
@@ -105,15 +143,60 @@
   </div>
 </div></section>
 
-<section class="band" style="padding-top:0"><div class="wrap">
+</div>
+
+<section class="band tabp" id="tab-security" role="tabpanel" aria-labelledby="t-security" hidden><div class="wrap">
+  <section class="card" aria-labelledby="secCurH"><div class="cardh"><h2 id="secCurH">Selected review: security findings</h2><span class="note" id="secCurMeta"></span></div><div class="scroll"><table class="hist" id="secCur"></table></div></section>
+  <section class="card gap" aria-labelledby="secAllH"><div class="cardh"><h2 id="secAllH">Verified security findings across reviews</h2>
+    <div class="tools"><label for="secQ" class="sr">Search security findings</label><input id="secQ" class="field" placeholder="Search title, CWE or file" autocomplete="off">
+    <label for="secSev" class="sr">Minimum severity</label><select id="secSev" class="field select sm"><option value="">All severities</option><option value="critical">Critical</option><option value="high">High and above</option><option value="medium">Medium and above</option></select></div></div>
+    <p class="note pad">Only confirmed (tool or test proven) and supported (pattern present in the code) findings. Unverified AI claims are listed in the review itself, not here.</p>
+    <div class="scroll"><table class="hist" id="secAll"></table></div></section>
+</div></section>
+
+<section class="band tabp" id="tab-tests" role="tabpanel" aria-labelledby="t-tests" hidden><div class="wrap">
+  <div class="kpis" id="tcStats"></div>
+  <section class="card gap" aria-labelledby="tcH"><div class="cardh"><h2 id="tcH">Generated tests</h2><span class="note" id="tcMeta"></span></div><div class="scroll"><table class="hist" id="tcTable"></table></div></section>
+  <div class="grid2 gap">
+    <section class="card" aria-labelledby="tcOutH"><div class="cardh"><h2 id="tcOutH">Sandbox output (stdout and stderr)</h2></div><pre class="out" id="tcOut"></pre></section>
+    <section class="card" aria-labelledby="tcSrcH"><div class="cardh"><h2 id="tcSrcH">Test code</h2></div><pre class="out" id="tcSrc"></pre></section>
+  </div>
+</div></section>
+
+<section class="band tabp" id="tab-fixes" role="tabpanel" aria-labelledby="t-fixes" hidden><div class="wrap">
+  <p class="note">Each patch was applied to an isolated copy and checked with the generated tests and static analysis before and after. Approving records your decision only: no repository is changed.</p>
+  <div id="fcList"></div>
+</div></section>
+
+<section class="band tabp" id="tab-agents" role="tabpanel" aria-labelledby="t-agents" hidden><div class="wrap">
+  <section class="card" aria-labelledby="agGH"><div class="cardh"><h2 id="agGH">Agent execution graph</h2><span class="note" id="agMeta"></span></div><ol class="flow" id="agFlow"></ol></section>
+  <section class="card gap" aria-labelledby="agTH"><div class="cardh"><h2 id="agTH">Agents</h2><span class="note">model, time, queue wait, tokens, retries, fallbacks, errors</span></div><div class="scroll"><table class="hist" id="agTable"></table></div></section>
+  <div class="grid2 gap">
+    <section class="card" aria-labelledby="agRH"><div class="cardh"><h2 id="agRH">Resources during the review</h2></div><dl class="kv" id="agRes"></dl></section>
+    <section class="card" aria-labelledby="agQH"><div class="cardh"><h2 id="agQH">Review queue</h2><button class="btn ghost" id="agQRefresh" type="button">Refresh</button></div><dl class="kv" id="agQueue"></dl></section>
+  </div>
+</div></section>
+
+<section class="band tabp" id="tab-history" role="tabpanel" aria-labelledby="t-history" hidden><div class="wrap">
   <section class="card" aria-label="Review history">
-    <div class="cardh"><h2>History</h2><button class="btn ghost" id="refreshHist" type="button">Refresh</button></div>
-    <div class="scroll"><table class="hist"><thead><tr><th>When</th><th>File</th><th>Source</th><th>Risk</th><th class="num">Comments</th><th class="num">Time</th></tr></thead><tbody id="hist"></tbody></table></div>
+    <div class="cardh"><h2>History</h2>
+      <div class="tools">
+        <label for="hQ" class="sr">Search history</label><input id="hQ" class="field" placeholder="Search file, source or id" autocomplete="off">
+        <label for="hRisk" class="sr">Risk</label><select id="hRisk" class="field select sm"><option value="">Any risk</option><option>critical</option><option>high</option><option>medium</option><option>low</option></select>
+        <label for="hStatus" class="sr">Status</label><select id="hStatus" class="field select sm"><option value="">Any status</option><option>done</option><option>queued</option><option>running</option><option>error</option><option>cancelled</option></select>
+        <label for="hMode" class="sr">Mode</label><select id="hMode" class="field select sm"><option value="">Any mode</option><option>fast</option><option>standard</option><option>deep</option></select>
+        <button class="btn ghost" id="refreshHist" type="button">Refresh</button>
+      </div>
+    </div>
+    <div class="cardh sub2"><div class="tools"><button class="btn" id="hCompare" type="button" disabled>Compare selected (2)</button><button class="btn ghost" id="hExportJson" type="button">Export list (JSON)</button><button class="btn ghost" id="hExportCsv" type="button">Export list (CSV)</button></div><span class="note" id="hNote"></span></div>
+    <div class="scroll"><table class="hist"><thead><tr><th scope="col"><span class="sr">Select</span></th><th scope="col">When</th><th scope="col">File</th><th scope="col">Source</th><th scope="col">Mode</th><th scope="col">Status / risk</th><th class="num" scope="col">Findings</th><th class="num" scope="col">Verified</th><th class="num" scope="col">Time</th><th scope="col">Actions</th></tr></thead><tbody id="hist"></tbody></table></div>
   </section>
+  <section class="card gap" id="cmpCard" aria-labelledby="cmpH" hidden><div class="cardh"><h2 id="cmpH">Comparison</h2></div><div id="cmp"></div></section>
 </div></section>
 
 <p class="foot" id="foot">CodeReview Agent · runs on your own machine</p>
 <script src="/static/samples.js"></script>
 <script src="/static/app.js"></script>
+<script src="/static/dashboard.js"></script>
 </body>
 </html>

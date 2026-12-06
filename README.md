@@ -152,7 +152,12 @@ Each test has its own 3-second limit, so an infinite loop fails that test instea
 ## Using it
 
 ### Web console
-- Paste a file and press **Run review** (Ctrl + Enter).
+Tabs: **Overview** (totals, severity distribution, times, test pass rate, tokens, fix verification rate, live
+resources), **Code Review**, **Security Center** (verified security findings with CWE/OWASP), **Test Center**
+(outcomes, stdout/stderr, exit code, duration), **Fix Center** (side-by-side and unified diff, before/after tests,
+approve/reject), **Agent Monitoring** (model per agent, time, queue wait, tokens, fallbacks, errors, peak RAM/VRAM)
+and **History** (search, filter, compare, export, re-run).
+- Paste or **upload** a file and press **Run review** (Ctrl + Enter). Filter findings by severity and confidence.
 - Watch the **agent graph** and the **live trace** as each agent works.
 - Each comment shows **evidence** and a **suggested fix**. **Apply fix** edits the code in place. **Re-run on fixed code** reviews it again.
 - The **Fixes** card lists each patch as a unified diff with its status (**verified**, **unverified** or

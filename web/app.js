@@ -40,6 +40,13 @@ sampleSel.addEventListener("change", () => {
   code.value = s.code; fname.value = s.name; saveDraft(); sampleSel.value = "";
 });
 $("#clear").addEventListener("click", () => { code.value = ""; code.focus(); saveDraft(); });
+$("#upload").addEventListener("change", async () => {
+  const file = $("#upload").files[0]; if (!file) return;
+  if (file.size > 60000 * 4) { $("#hint").textContent = `${file.name} is too large for one review.`; return; }
+  code.value = await file.text(); fname.value = file.name; saveDraft(); queueEstimate();
+  $("#hint").textContent = `Loaded ${file.name} (${code.value.split("\n").length} lines).`;
+  $("#upload").value = "";
+});
 
 let estTimer = null;
 async function updateEstimate() {
@@ -78,12 +85,22 @@ function log(tag, msg, level) {
   const tr = $("#trace"); tr.appendChild(el); tr.scrollTop = tr.scrollHeight;
 }
 
+function apiKey() { try { return localStorage.getItem("cra-api-key") || ""; } catch (e) { return ""; } }
 async function api(path, opts) {
-  const r = await fetch(path, Object.assign({ headers: { "Content-Type": "application/json" } }, opts));
+  const headers = { "Content-Type": "application/json" };
+  const key = apiKey(); if (key) headers["X-API-Key"] = key;
+  const r = await fetch(path, Object.assign({ headers }, opts));
   const body = await r.json().catch(() => ({}));
+  if (r.status === 401) $("#keybox").hidden = false;
   if (!r.ok) throw new Error(body.detail || `HTTP ${r.status}`);
   return body;
 }
+$("#keybox").addEventListener("submit", (e) => {
+  e.preventDefault();
+  try { localStorage.setItem("cra-api-key", $("#apikey").value.trim()); } catch (err) {}
+  $("#keybox").hidden = true; $("#apikey").value = "";
+  loadHealth(); loadHistory();
+});
 
 let resTimer = null;
 async function pollResources() {
@@ -128,6 +145,7 @@ async function loadHealth() {
     $("#health").innerHTML = chips.join("") + (warn ? `<div class="warnbox">${warn}</div>` : "");
     setStatus(h.ready ? "Ready" : "Setup needed", h.ready ? "" : "err");
     $("#foot").textContent = `CodeReview Agent · ${h.provider} · ${models.join(", ")} · sandbox: ${h.sandbox}`;
+    pollResources();
   } catch (e) {
     setStatus("Server offline", "err");
     $("#health").innerHTML = `<div class="warnbox">Cannot reach the server: ${esc(e.message)}</div>`;
@@ -189,14 +207,32 @@ async function startReview() {
   clock = setInterval(() => { $("#clock").textContent = ((performance.now() - t0) / 1000).toFixed(1) + "s"; }, 100);
   try {
     const { id } = await api("/api/reviews", { method: "POST", body: JSON.stringify({ filename: name, code: src, repo_path: repo.value.trim() || null, mode: $("#mode").value }) });
-    runId = id; state.id = id;
-    es = new EventSource(`/api/reviews/${id}/events`);
-    es.onmessage = (m) => { try { onEvent(JSON.parse(m.data)); } catch (e) { console.error(e); } };
-    es.onerror = () => { if (!finished && es) { es.close(); es = null; log("stream", "live stream interrupted, waiting for the result…", "warn"); pollUntilDone(id); } };
+    attach(id);
   } catch (e) {
     log("error", e.message, "error");
     finish("error", "Failed");
   }
+}
+
+function attach(id) {
+  runId = id; state.id = id;
+  es = new EventSource(`/api/reviews/${id}/events`);
+  es.onmessage = (m) => { try { onEvent(JSON.parse(m.data)); } catch (e) { console.error(e); } };
+  es.onerror = () => { if (!finished && es) { es.close(); es = null; log("stream", "live stream interrupted, waiting for the result…", "warn"); pollUntilDone(id); } };
+}
+
+async function watch(id, name, src) {
+  if (!finished) throw new Error("A review is already running in this tab.");
+  state = { nodes: {}, code: norm(src), name, review: null, id };
+  code.value = src; fname.value = name; saveDraft();
+  $("#trace").innerHTML = ""; renderNodes();
+  $("#results").classList.remove("on");
+  $("#run").disabled = true; $("#run").textContent = "Reviewing…"; $("#stop").hidden = false;
+  setStatus("Reviewing " + name, "run");
+  finished = false; t0 = performance.now();
+  clearInterval(clock);
+  clock = setInterval(() => { $("#clock").textContent = ((performance.now() - t0) / 1000).toFixed(1) + "s"; }, 100);
+  attach(id);
 }
 
 function renderResults() {
@@ -223,8 +259,13 @@ function renderResults() {
 
   const lines = state.code.replace(/\n$/, "").split("\n");
   const byEnd = {}, mark = {};
+  const SEVS = ["critical", "high", "medium", "low", "info"], minSev = $("#fSev").value, conf = $("#fConf").value;
+  const visible = (f) => (!minSev || SEVS.indexOf(f.severity) <= SEVS.indexOf(minSev)) && (!conf || f.confidence === conf);
+  const shown = r.findings.filter(visible).length;
+  $("#filterNote").textContent = shown === r.findings.length ? "" : `showing ${shown} of ${r.findings.length}`;
   r.findings.forEach((f, i) => {
     f._i = i;
+    if (!visible(f)) return;
     (byEnd[f.end_line] = byEnd[f.end_line] || []).push(f);
     for (let n = f.line; n <= f.end_line; n++) mark[n] = f._fixed ? "fixed" : "hit " + f.severity;
   });
@@ -269,7 +310,9 @@ function renderResults() {
     : `<li class="note">No repository context. Add a repo folder above, or review a GitHub PR, to give the agents related code.</li>`;
   renderFixes();
   if (r.errors && r.errors.length) r.errors.forEach((e) => log("warning", e, "warn"));
+  document.dispatchEvent(new CustomEvent("cra:review"));
 }
+["#fSev", "#fConf"].forEach((id) => $(id).addEventListener("change", renderResults));
 
 function renderFixes() {
   const fx = (state.review && state.review.fixes) || [];
@@ -303,6 +346,7 @@ $("#fixes").addEventListener("click", async (e) => {
     const res = await api(`/api/reviews/${state.id}/fixes/${encodeURIComponent(id)}/${action}`, { method: "POST", body: "{}" });
     const f = state.review.fixes.find((x) => x.id === id); if (f) f.approval = res.fix.approval;
     renderFixes();
+    document.dispatchEvent(new CustomEvent("cra:review"));
     log("fix", `${id} ${res.fix.approval}. ${res.note}`, "");
   } catch (err) { log("error", err.message, "error"); }
 });
@@ -330,27 +374,31 @@ $("#copy").addEventListener("click", async () => {
 $("#run").addEventListener("click", startReview);
 $("#stop").addEventListener("click", () => { if (runId) api(`/api/reviews/${runId}/cancel`, { method: "POST" }).catch(() => {}); });
 
-async function loadHistory() {
-  try {
-    const rows = await api("/api/reviews");
-    $("#hist").innerHTML = rows.length ? rows.map((r) => {
-      const when = new Date(r.created * 1000).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
-      return `<tr><td>${esc(when)}</td><td><button type="button" data-open="${esc(r.id)}">${esc(r.filename)}</button></td><td>${esc(r.source)}</td><td>${esc(r.risk || r.status)}</td><td class="num">${esc(r.comments)}</td><td class="num">${esc((r.seconds || 0).toFixed(1))}s</td></tr>`;
-    }).join("") : `<tr><td colspan="6" class="note">No reviews yet.</td></tr>`;
-  } catch (e) { /* history is optional */ }
+function loadHistory() { document.dispatchEvent(new CustomEvent("cra:history")); }
+
+async function openReview(id) {
+  const r = await api(`/api/reviews/${encodeURIComponent(id)}`);
+  if (!r.review) throw new Error(`Review ${id} is ${r.status}; nothing to show yet.`);
+  code.value = r.code; fname.value = r.filename; saveDraft();
+  state = { nodes: {}, code: norm(r.code), name: r.filename, review: r.review, id: r.id };
+  (r.review.timings && Object.entries(r.review.timings) || []).forEach(([node, ms]) => {
+    state.nodes[node] = { status: (r.review.errors || []).some((e) => e.startsWith(node + ":")) ? "error" : "done", ms };
+  });
+  renderNodes(); renderResults();
+  return r;
 }
-$("#refreshHist").addEventListener("click", loadHistory);
-$("#hist").addEventListener("click", async (e) => {
-  const b = e.target.closest("[data-open]"); if (!b) return;
-  try {
-    const r = await api(`/api/reviews/${b.dataset.open}`);
-    if (!r.review) return;
-    code.value = r.code; fname.value = r.filename; saveDraft();
-    state = { nodes: {}, code: norm(r.code), name: r.filename, review: r.review, id: r.id };
-    renderNodes(); renderResults();
-    $("#results").scrollIntoView({ behavior: "smooth" });
-  } catch (err) { log("error", err.message, "error"); }
-});
+
+window.CRA = {
+  api, esc, log, openReview, startReview, watch,
+  get state() { return state; },
+  get health() { return health; },
+  decideFix: async (id, action, note) => {
+    const res = await api(`/api/reviews/${state.id}/fixes/${encodeURIComponent(id)}/${action}`, { method: "POST", body: JSON.stringify({ note: note || "" }) });
+    const f = state.review.fixes.find((x) => x.id === id); if (f) f.approval = res.fix.approval;
+    renderFixes(); document.dispatchEvent(new CustomEvent("cra:review"));
+    return res;
+  }
+};
 
 loadHealth();
 loadHistory();

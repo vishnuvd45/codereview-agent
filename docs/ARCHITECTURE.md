@@ -1,6 +1,6 @@
 # Architecture
 
-Status: Phases 1-7 complete (2026-12-06). This document describes the system as it is in the repository, not as planned.
+Status: Phases 1-8 complete (2026-12-06). This document describes the system as it is in the repository, not as planned.
 Planned work is in [DEVELOPMENT_ROADMAP.md](DEVELOPMENT_ROADMAP.md).
 
 ## 1. Stack inventory
@@ -21,7 +21,7 @@ Planned work is in [DEVELOPMENT_ROADMAP.md](DEVELOPMENT_ROADMAP.md).
 | Storage | SQLAlchemy 2: SQLite file by default, Postgres optional (`DATABASE_URL`); Alembic migrations | `app/db.py`, `app/store.py`, `migrations/` |
 | Jobs | bounded review queue: in-process (default, 1 worker) or Redis (optional) with a standalone worker | `app/jobs.py`, `app/runs.py`, `app/worker.py` |
 | API security | optional API keys (localhost exempt by default), per-client rate limits, audit log | `app/auth.py` |
-| Frontend | plain HTML/CSS/JS, no build step | `web/` |
+| Frontend | plain HTML/CSS/JS, no build step; dashboard tabs (Overview, Code Review, Security Center, Test Center, Fix Center, Agent Monitoring, History) | `web/index.html`, `web/app.js` (review flow), `web/dashboard.js` (tabs) |
 | GitHub | GitHub App webhook (delivery dedup), changed-lines review through the job queue, fingerprinted inline comments, one edited summary, check run / commit status | `app/github_bot.py`, `app/api/github.py` |
 | Quality gate / CI | blocks only on verified findings ≥ `GATE_SEVERITY`; static-only CLI mode; GitHub Actions (lint, bandit, pip-audit, tests with Postgres/Redis, Docker, benchmark, gate) | `core/gate.py`, `cli.py`, `.github/workflows/ci.yml` — see [CI_AND_GITHUB.md](CI_AND_GITHUB.md) |
 | Evals | labelled dataset with planted bugs and traps, scorer | `evals/` |
@@ -249,10 +249,26 @@ kept in the process: `RATE_LIMIT_PER_MINUTE` (300), `RATE_LIMIT_REVIEWS_PER_MINU
 
 OpenAPI: `/docs` and `/openapi.json`.
 
+## 5b. Dashboard (`web/`)
+
+| Tab | Shows | Data |
+| --- | --- | --- |
+| Overview | total reviews, verified (and verified security) findings, median / avg / P95 review time, test pass rate, tokens, fix verification rate, queue wait, severity distribution, verification and test outcomes, false-positive feedback, cached reviews, fallbacks, model per agent, live CPU/RAM/GPU/VRAM/loaded models (`n/a` when unavailable) | `/api/metrics`, `/api/resources` (polled every 5 s while open) |
+| Code Review | editor, file upload, sample files, mode, estimate, live agent graph and trace, annotated code with severity / confidence filters, evidence, suggested fixes, tests, removed findings, repository context | `/api/reviews`, `/events`, `/api/estimate` |
+| Security Center | security findings of the selected review with CWE / OWASP / rule / status; verified security findings across all reviews with search and severity filter | review JSON, `/api/findings?category=security&status=verified` |
+| Test Center | sandbox mode, collected / executed / passed / skipped, exit code, duration, repairs; per test result, outcome, reason, error; stdout/stderr; test code | review JSON (`tests`, `sandbox_stats`, `sandbox_log`) |
+| Fix Center | per patch: side-by-side original / proposed, unified diff, tests before → after, fixed / broken tests, tool rule resolved, new findings, attempts; approve / reject with a note | review JSON, `/fixes/{id}/approve|reject` |
+| Agent Monitoring | execution graph by stage with status, time and model; per agent model, route, time, queue wait, calls, tokens, retries, fallbacks, errors; peak RAM / VRAM (`n/a` when not measured); queue state | `/api/reviews/{id}/agents`, `/api/queue` |
+| History | search, risk / status / mode filters, open, re-run (live), delete, JSON per review, export the list as JSON or CSV, compare two reviews (metrics + findings only in one) | `/api/reviews`, `/rerun`, `DELETE` |
+
+Accessibility: WAI-ARIA tabs (arrow keys, Home/End), every control labelled, visible focus, `prefers-reduced-motion`
+respected, no horizontal scroll at 390 px. When API keys are on, the page asks for a key and sends it as `X-API-Key`
+(live events then fall back to polling, because EventSource cannot send headers).
+
 ## 6. Known architectural limits
 
 - Live events are kept in the API process (mirrored to Redis only with `JOB_BACKEND=redis`); rate limits are per process.
 - No user accounts or repository management endpoints: API keys identify clients, not people.
 - Embeddings are cached in memory per process; the symbol index is cached on disk per file hash. No pgvector yet.
 - The call graph resolves calls through imports and unique names; calls on objects of unknown type are not resolved.
-- Frontend is a single page without a build step; dashboard sections are planned (Phase 8).
+- Frontend is one page without a build step (no React): the existing stack was kept on purpose. The Repository Intelligence view (file tree, dependency graph) is not built; repository stats and retrieved context are shown in Code Review.

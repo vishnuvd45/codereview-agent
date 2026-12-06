@@ -55,6 +55,7 @@ Last updated: 2026-12-06.
 | Webhook duplicate delivery / same-commit dedup | yes (signed payloads) | pending |
 | CI workflow jobs | lint, bandit, pip-audit, tests, static benchmark and gate commands run in the cloud with the same arguments (all pass); workflow not yet observed on GitHub Actions | n/a (runs on GitHub) |
 | Docker image build | **not run**: Docker daemon starts in the cloud but the image registry is blocked | pending (`docker build .` on the laptop or in CI) |
+| Dashboard tabs (Overview, Code Review filters + upload, Security, Tests, Fixes, Agents, History compare/export/re-run/delete) | yes — headless Chromium against the real server and pipeline with the stub model: every tab rendered, approve with note, compare, CSV export, live re-run, upload, keyboard tabs, all controls labelled, no horizontal scroll at 390 px; only console error = Google Fonts blocked by the cloud network | pending (look at it with real reviews) |
 
 ## How to validate on the laptop
 

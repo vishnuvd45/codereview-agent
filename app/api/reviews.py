@@ -207,6 +207,14 @@ def list_findings(run_id: str, severity: str = "", min_severity: str = "", statu
     return result
 
 
+@router.get("/api/findings", summary="Findings across reviews (e.g. verified security findings)")
+def all_findings(category: str = "", status: str = "", min_severity: str = "", q: str = "",
+                 limit: int = Query(200, ge=1, le=1000)):
+    """category=security matches every security category (SQL, command, eval, XSS, path, deserialisation,
+    secrets, weak hashes, sensitive data) and bandit findings other than process hints."""
+    return store.all_findings(category, status, min_severity, q, limit)
+
+
 @router.get("/api/reviews/{run_id}/tests", summary="Generated tests and sandbox results")
 def list_tests(run_id: str):
     r = review_dict(run_id)

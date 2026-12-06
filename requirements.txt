@@ -13,5 +13,9 @@ bandit>=1.7
 pytest>=8.0
 radon>=6.0
 mypy>=1.10
+sqlalchemy>=2.0,<3
+alembic>=1.13,<2
+# optional: Postgres instead of SQLite (DATABASE_URL=postgresql+psycopg://...): psycopg[binary]>=3.1
+# optional: Redis job queue (JOB_BACKEND=redis): redis>=5
 # optional: tree-sitter symbol index for JavaScript/TypeScript/Go/Java (regex is used without it)
 # tree-sitter-language-pack

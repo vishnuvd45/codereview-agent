@@ -160,7 +160,9 @@ Each test has its own 3-second limit, so an infinite loop fails that test instea
   the number of attempts. **Approve** / **Reject** records your decision (API: `GET /api/reviews/{id}/fixes`,
   `POST /api/reviews/{id}/fixes/{fix_id}/approve|reject`). Approval never writes to your repository.
 - **Repo folder** (optional): point at a local repo to give the agents related code through RAG.
-- **History** keeps every review (SQLite).
+- **History** keeps every review (SQLite by default, Postgres optional). Reviews are queued and run one at a time
+  by default; the full REST API (findings, tests, fixes, approvals, feedback, metrics, readiness) is listed at `/docs`
+  and in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#5-backend-and-api).
 
 ### Command line
 ```bash
@@ -245,6 +247,12 @@ Everything is in `.env` (see `.env.example`):
 | `REPO_INDEX_TREE_SITTER` | `true` | Use tree-sitter for JS/TS/Go/Java when `tree-sitter-language-pack` is installed (regex otherwise) |
 | `FIX_MAX_FINDINGS`, `FIX_MAX_ITERATIONS` | `3`, `3` | Verified findings that get a patch, and attempts per patch |
 | `QUALITY_MAX_CC`, `QUALITY_MIN_MI`, `QUALITY_MAX_FUNC_LINES` | `10`, `20`, `60` | Code-quality thresholds |
+| `DB_PATH` / `DATABASE_URL` | `data/reviews.db` / — | SQLite file, or a Postgres URL (`postgresql+psycopg://...`, needs `psycopg[binary]`) |
+| `DB_AUTO_MIGRATE` | `true` | Run Alembic migrations on first use (`alembic upgrade head` by hand otherwise) |
+| `JOB_BACKEND`, `REVIEW_WORKERS`, `JOB_MAX_QUEUE` | `inprocess`, `1`, `50` | Review queue; `redis` (+ `REDIS_URL`, `python -m app.worker`) is optional |
+| `API_KEYS`, `AUTH_LOCALHOST_BYPASS` | —, `true` | Optional API keys (`X-API-Key`); this machine needs none by default |
+| `RATE_LIMIT_PER_MINUTE`, `RATE_LIMIT_REVIEWS_PER_MINUTE` | `300`, `20` | Per-client limits (0 = off) |
+| `RETENTION_DAYS` | `0` | Delete reviews older than this at startup (0 = keep) |
 
 A fast hosted demo with a free tier, for example Groq:
 ```
@@ -258,7 +266,7 @@ RAG_ENABLED=false
 ## Project structure
 
 ```
-app/            FastAPI server: web UI, review API + live events, GitHub webhook, history (SQLite)
+app/            FastAPI server: routers (app/api), job queue, SQLAlchemy store + Alembic (migrations/), auth, GitHub webhook
 core/graph.py   LangGraph pipeline (nodes, fan-out/fan-in, cancel, timings)
 core/prompts.py Prompts for every agent
 core/llm.py     Ollama + OpenAI-compatible clients with schema validation, retries, timing (queue vs generate)

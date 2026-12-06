@@ -182,5 +182,9 @@ class Review(BaseModel):
     repo: dict = Field(default_factory=dict)   # repository index stats: files, symbols, edges, parsed/cached, denied
     timings: dict[str, float] = Field(default_factory=dict)
     models: dict[str, str] = Field(default_factory=dict)
+    # per agent role: model, calls, prompt/output tokens, model seconds, fallbacks (empty for stub clients)
+    usage: dict[str, dict] = Field(default_factory=dict)
+    tokens: int = 0
+    queue_seconds: float = 0.0   # time the job waited in the review queue before it started
     errors: list[str] = Field(default_factory=list)
     seconds: float = 0.0

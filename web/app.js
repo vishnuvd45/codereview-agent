@@ -169,7 +169,7 @@ async function pollUntilDone(id) {
     try {
       const r = await api(`/api/reviews/${id}`);
       if (r.status === "done" && r.review) { onEvent({ type: "result", review: r.review }); return; }
-      if (r.status !== "running") { onEvent({ type: "end", status: r.status, msg: "Review ended: " + r.status }); return; }
+      if (r.status !== "running" && r.status !== "queued") { onEvent({ type: "end", status: r.status, msg: "Review ended: " + r.status }); return; }
     } catch (e) { /* keep waiting */ }
   }
 }

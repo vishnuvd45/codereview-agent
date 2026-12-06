@@ -1,6 +1,6 @@
 # Architecture
 
-Status: Phases 1-5 complete (2026-12-05). This document describes the system as it is in the repository, not as planned.
+Status: Phases 1-6 complete (2026-12-06). This document describes the system as it is in the repository, not as planned.
 Planned work is in [DEVELOPMENT_ROADMAP.md](DEVELOPMENT_ROADMAP.md).
 
 ## 1. Stack inventory
@@ -18,7 +18,9 @@ Planned work is in [DEVELOPMENT_ROADMAP.md](DEVELOPMENT_ROADMAP.md).
 | Test execution | per-language harnesses; Docker (default) or explicit local opt-in | `core/sandbox.py`, `sandbox/<lang>/` |
 | Test validation | syntax / name checks, repair loop, outcome classification, judge | `core/testcheck.py` |
 | RAG | AST chunking, embeddings (Ollama `nomic-embed-text`), keyword + cosine hybrid | `core/rag.py` |
-| Storage | SQLite review history | `app/store.py` |
+| Storage | SQLAlchemy 2: SQLite file by default, Postgres optional (`DATABASE_URL`); Alembic migrations | `app/db.py`, `app/store.py`, `migrations/` |
+| Jobs | bounded review queue: in-process (default, 1 worker) or Redis (optional) with a standalone worker | `app/jobs.py`, `app/runs.py`, `app/worker.py` |
+| API security | optional API keys (localhost exempt by default), per-client rate limits, audit log | `app/auth.py` |
 | Frontend | plain HTML/CSS/JS, no build step | `web/` |
 | GitHub | GitHub App webhook, inline review comments with suggestion blocks | `app/github_bot.py` |
 | Evals | labelled dataset with planted bugs and traps, scorer | `evals/` |
@@ -168,25 +170,88 @@ only booleans (`configured`, `hosted`, `allowed`). The opt-in is checked before 
 a client is created, so no request is sent without it. Embeddings stay local (Ollama) unless the provider is an
 opted-in OpenAI-compatible API.
 
-## 5. API
+## 5. Backend and API
+
+### Services
+
+| Concern | Module |
+| --- | --- |
+| HTTP app, middleware, webhook | `app/main.py` |
+| Review endpoints | `app/api/reviews.py` |
+| Health, readiness, metrics, queue, audit | `app/api/system.py` |
+| Job queue (in-process / Redis) and worker process | `app/jobs.py`, `app/runs.py`, `app/worker.py` |
+| Persistence and migrations | `app/db.py`, `app/store.py`, `migrations/` |
+| Authentication, rate limiting | `app/auth.py` |
+| Review orchestration | `core/graph.py` (`run_review` is the only pipeline entry point) |
+| Static analysis, quality, repository index, verification, sandbox, tests, fixes, providers | `core/static.py`, `core/quality.py`, `core/repo_index.py`, `core/verify.py` + `core/policy.py`, `core/sandbox.py`, `core/testcheck.py`, `core/fixes.py`, `core/llm.py` + `core/routing.py` |
+| GitHub integration | `app/github_bot.py` |
+| Evaluation | `evals/` |
+
+### Jobs
+
+```mermaid
+flowchart LR
+    API[POST /api/reviews] -->|row status=queued| DB[(SQLite / Postgres)]
+    API --> Q{JOB_BACKEND}
+    Q -->|inprocess default| W1[REVIEW_WORKERS threads, default 1]
+    Q -->|redis| RL[(Redis list)] --> W2[worker threads in the API or python -m app.worker]
+    W1 --> RR[core.graph.run_review]
+    W2 --> RR
+    RR -->|status, review JSON, findings, agent executions, tests, patches| DB
+    W2 -->|live events| RE[(Redis events list)] --> SSE[GET /events]
+```
+
+One review runs at a time by default (`REVIEW_WORKERS=1`): the GPU serves one model call at a time, so a second
+review would only wait at the model gate. `JOB_MAX_QUEUE` (50) bounds the queue; beyond it new reviews get 503 with
+`Retry-After`. Queue time is stored per review (`review.queue_seconds`). Jobs left queued/running when an in-process
+server stops are marked `error` at the next start.
+
+### Database
+
+Tables: `reviews` (job + full review JSON + counts), `findings` (shown findings plus rejected ones with the reason),
+`agent_executions` (node, status, ms, model, calls, tokens, queue wait, fallbacks, error), `test_results`, `patches`,
+`approvals`, `feedback`, `audit_log`, `webhook_deliveries`. Alembic revisions: `0001` (the pre-Phase-6 `reviews`
+table, left untouched when it already exists) and `0002` (everything else). The app upgrades on first use
+(`DB_AUTO_MIGRATE=true`); `alembic upgrade head` does the same by hand. `RETENTION_DAYS` deletes old reviews at start,
+`DELETE /api/reviews/{id}` and `POST /api/retention/purge?days=N` delete on request.
+
+### Authentication and rate limiting
+
+Off by default. `API_KEYS=k1,k2` requires `X-API-Key` (or `Authorization: Bearer`) on `/api/*`, except the probes;
+requests from 127.0.0.1/::1 are exempt unless `AUTH_LOCALHOST_BYPASS=false`. Keys are compared in constant time and
+only a short hash is written to the audit log. Rate limits are per client (key, else IP), sliding one-minute window,
+kept in the process: `RATE_LIMIT_PER_MINUTE` (300), `RATE_LIMIT_REVIEWS_PER_MINUTE` (20); 429 with `Retry-After`.
+
+### Endpoints
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| GET | `/api/health` | provider, models, sandbox per language, static tools, readiness |
+| GET | `/api/health` | provider, models, sandbox per language, static tools, auth/jobs/database settings, model readiness |
+| GET | `/api/healthz` · `/api/ready` | liveness · readiness (database at latest migration, queue usable; model server reported) |
+| GET | `/api/resources` | live CPU/RAM/GPU/VRAM and loaded models |
+| GET | `/api/metrics` | totals: reviews, severity distribution, verified findings, durations (P50/P95), test pass rate, tokens, fix verification rate, feedback, model per node, queue |
+| GET | `/api/queue` · `/api/audit` | queue state and jobs · audit log |
 | POST | `/api/estimate` | agents, reasons, model calls and time estimate before a review |
-| POST | `/api/reviews` | start a review (`filename`, `code`, `repo_path?`, `mode?`) |
-| GET | `/api/reviews/{id}/events` | live server-sent events (node status, logs, result) |
-| POST | `/api/reviews/{id}/cancel` | cancel a running review |
-| GET | `/api/reviews` / `/api/reviews/{id}` | history / one review |
+| POST | `/api/reviews` | queue a review (`filename`, `code`, `repo_path?`, `mode?`) → `{id, status, position}` |
+| GET | `/api/reviews` | history with `q`, `risk`, `status`, `source`, `mode`, `limit`, `offset` |
+| GET | `/api/reviews/{id}` · `/status` · `/events` | full review · status, queue position and wait · live server-sent events |
+| POST | `/api/reviews/{id}/cancel` · `/rerun` | cancel (queued or running) · run the same file again |
+| DELETE | `/api/reviews/{id}` | delete the review and its rows |
+| GET | `/api/reviews/{id}/findings` | filters `severity`, `min_severity`, `status` (incl. `verified`), `category`, `confidence`, `include_rejected` |
+| GET | `/api/reviews/{id}/tests` · `/agents` | tests with sandbox stats and log · agent executions, routing, resources, tokens, errors |
 | GET | `/api/reviews/{id}/fixes` | proposed patches: diff, explanation, regression risk, status, evidence per attempt |
-| POST | `/api/reviews/{id}/fixes/{fix_id}/approve` · `/reject` | record a decision (failed fixes cannot be approved); never writes to a repository |
+| POST | `/api/reviews/{id}/fixes/{fix_id}/approve` · `/reject` | record a decision (+ approvals row, audit); failed fixes cannot be approved; never writes to a repository |
+| GET | `/api/reviews/{id}/approvals` | approval history |
+| POST/GET | `/api/reviews/{id}/findings/{fid}/feedback` · `/api/reviews/{id}/feedback` | accept / reject / false_positive / severity_change |
+| POST | `/api/retention/purge?days=N` | delete old reviews |
 | POST | `/webhook` | GitHub App pull-request events (signature checked) |
 
-FastAPI also serves OpenAPI docs at `/docs`.
+OpenAPI: `/docs` and `/openapi.json`.
 
-## 6. Known architectural limits (Phase 1)
+## 6. Known architectural limits
 
-- Single-process server with in-memory run registry; SQLite history. No job queue yet (Phase 6).
+- Live events are kept in the API process (mirrored to Redis only with `JOB_BACKEND=redis`); rate limits are per process.
+- No user accounts or repository management endpoints: API keys identify clients, not people.
 - Embeddings are cached in memory per process; the symbol index is cached on disk per file hash. No pgvector yet.
 - The call graph resolves calls through imports and unique names; calls on objects of unknown type are not resolved.
 - Frontend is a single page without a build step; dashboard sections are planned (Phase 8).

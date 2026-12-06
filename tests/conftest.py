@@ -14,6 +14,8 @@ os.environ.update({
     "CACHE_DIR": tempfile.mkdtemp(),
     "REVIEW_CACHE": "false",
     "LLM_CACHE": "false",
+    "DATABASE_URL": "", "JOB_BACKEND": "inprocess", "API_KEYS": "",
+    "RATE_LIMIT_PER_MINUTE": "0", "RATE_LIMIT_REVIEWS_PER_MINUTE": "0",
     "GITHUB_APP_ID": "", "GITHUB_PRIVATE_KEY": "", "GITHUB_PRIVATE_KEY_PATH": "", "GITHUB_WEBHOOK_SECRET": "",
 })
 

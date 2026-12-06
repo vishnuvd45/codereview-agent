@@ -528,13 +528,22 @@ def run_review(filename: str, code: str, repo_dir: str | None = None, emit: Emit
     if fallbacks:
         emit({"type": "log", "tag": "fallback", "level": "warn", "msg": "; ".join(fallbacks)})
         review.errors += [f"fallback {f}" for f in fallbacks]
+    review.usage = {role: _usage_of(c) for role, c in clients.items()}
+    tokens = sum(u["prompt_tokens"] + u["output_tokens"] for u in review.usage.values())
+    review.tokens = tokens
     if client is None and get_settings().review_cache and not review.errors:
         cache.put_review(ckey, review.model_dump())
-    tokens = sum(c.usage.prompt_tokens + c.usage.output_tokens for c in clients.values() if hasattr(c, "usage"))
     n = len(review.findings)
     emit({"type": "log", "tag": "done", "msg": f"{n} comment{'s' if n != 1 else ''} · risk {review.risk} · "
           f"{review.seconds}s · {tokens} tokens", "level": "info"})
     return review
+
+
+def _usage_of(c) -> dict:
+    u = getattr(c, "usage", None)
+    return {"model": getattr(c, "model", ""), "calls": getattr(u, "calls", 0) or 0,
+            "prompt_tokens": getattr(u, "prompt_tokens", 0) or 0, "output_tokens": getattr(u, "output_tokens", 0) or 0,
+            "seconds": round(getattr(u, "seconds", 0.0) or 0.0, 2), "fallbacks": list(getattr(c, "fallbacks", []) or [])}
 
 
 def run_single_agent(filename: str, code: str, client: Callable[[str], LLMClient] | None = None) -> Review:

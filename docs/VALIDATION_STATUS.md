@@ -4,7 +4,7 @@ What has been checked, and how. "Mock-tested" means automated tests with fake mo
 "Locally validated" means run on the target laptop with real models. Nothing below is marked validated until it has
 been run there and the output saved.
 
-Last updated: 2026-12-05.
+Last updated: 2026-12-06.
 
 | Feature | Mock-tested (CI, cloud) | Locally validated (laptop) |
 | --- | --- | --- |
@@ -44,6 +44,12 @@ Last updated: 2026-12-05.
 | tree-sitter parsing (optional) | yes when `tree-sitter-language-pack` is installed; regex path also tested | pending |
 | Secret-file deny-list | yes (unit + end-to-end: secrets never reach prompts) | pending |
 | Cross-file context in agent prompts (budgeted) | yes (prompt captured with a stub model) | pending — effect on model accuracy not measured |
+| SQLAlchemy store, Alembic migrations (fresh DB, legacy DB upgrade, downgrade/upgrade) on SQLite | yes — real SQLite files (`tests/test_backend.py`) | pending (`alembic upgrade head` on the existing `data/reviews.db`) |
+| Postgres backend | yes — **real Postgres 16 server in the cloud** (`TEST_DATABASE_URL`), migrations + save/query/metrics/delete; API + worker end-to-end | not needed for local use (SQLite default) |
+| In-process job queue: one review at a time, bounded queue (503), cancel while queued, queue time | yes | pending |
+| Redis queue + standalone worker (`python -m app.worker`) | yes — fakeredis, plus **real Redis 7 server** in the cloud; API + separate worker + Postgres end-to-end (fast mode, no model) | optional, not needed locally |
+| API keys (localhost exempt), rate limits, audit log | yes (TestClient) | pending |
+| Findings / tests / agents / approvals / feedback / metrics / probes endpoints | yes (stub model, end-to-end through `run_review`) | pending |
 
 ## How to validate on the laptop
 

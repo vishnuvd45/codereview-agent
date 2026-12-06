@@ -71,10 +71,29 @@ class Settings:
     max_pr_files: int
     # Storage
     db_path: str
+    # Backend (Phase 6)
+    database_url: str          # SQLAlchemy URL; default sqlite file at db_path, Postgres optional
+    db_auto_migrate: bool      # run Alembic migrations on first use
+    job_backend: str           # inprocess (default) | redis
+    redis_url: str
+    review_workers: int        # reviews processed at the same time (1: the GPU serves one model call at a time)
+    job_max_queue: int         # queued reviews accepted before new ones get HTTP 503
+    api_keys: tuple[str, ...]  # empty = authentication off
+    auth_localhost_bypass: bool  # requests from 127.0.0.1 / ::1 need no key even when keys are set
+    rate_limit_per_minute: int   # per client, all /api requests (0 = off)
+    rate_limit_reviews_per_minute: int  # per client, POST /api/reviews and re-runs (0 = off)
+    retention_days: int        # reviews older than this are deleted at startup (0 = keep forever)
+    # Quality gate (Phase 7)
+    gate_severity: str         # block when a VERIFIED finding has at least this severity (none = never block)
+    github_check_runs: bool    # create a check run / commit status when the App has permission
 
     @property
     def github_enabled(self) -> bool:
         return bool(self.github_app_id and self.github_private_key and self.github_webhook_secret)
+
+
+def _flag(name: str, default: bool) -> bool:
+    return _env(name, "true" if default else "false").lower() in ("1", "true", "yes")
 
 
 def _private_key() -> str:
@@ -143,4 +162,17 @@ def get_settings() -> Settings:
         github_webhook_secret=_env("GITHUB_WEBHOOK_SECRET"),
         max_pr_files=int(_env("MAX_PR_FILES", "5")),
         db_path=_env("DB_PATH", "data/reviews.db"),
+        database_url=_env("DATABASE_URL") or "sqlite:///" + _env("DB_PATH", "data/reviews.db"),
+        db_auto_migrate=_flag("DB_AUTO_MIGRATE", True),
+        job_backend=_env("JOB_BACKEND", "inprocess").lower(),
+        redis_url=_env("REDIS_URL", "redis://localhost:6379/0"),
+        review_workers=max(1, min(8, int(_env("REVIEW_WORKERS", "1")))),
+        job_max_queue=max(1, int(_env("JOB_MAX_QUEUE", "50"))),
+        api_keys=tuple(k.strip() for k in _env("API_KEYS").split(",") if k.strip()),
+        auth_localhost_bypass=_flag("AUTH_LOCALHOST_BYPASS", True),
+        rate_limit_per_minute=max(0, int(_env("RATE_LIMIT_PER_MINUTE", "300"))),
+        rate_limit_reviews_per_minute=max(0, int(_env("RATE_LIMIT_REVIEWS_PER_MINUTE", "20"))),
+        retention_days=max(0, int(_env("RETENTION_DAYS", "0"))),
+        gate_severity=_env("GATE_SEVERITY", "high").lower(),
+        github_check_runs=_flag("GITHUB_CHECK_RUNS", True),
     )

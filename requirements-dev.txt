@@ -1,0 +1,5 @@
+# Test and CI extras (not needed to run the app locally)
+-r requirements.txt
+fakeredis>=2.20
+redis>=5
+psycopg[binary]>=3.1

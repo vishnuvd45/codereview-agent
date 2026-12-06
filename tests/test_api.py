@@ -18,7 +18,7 @@ def wait_done(run_id, timeout=10):
     end = time.time() + timeout
     while time.time() < end:
         r = client.get(f"/api/reviews/{run_id}").json()
-        if r["status"] != "running":
+        if r["status"] not in ("queued", "running"):
             return r
         time.sleep(0.1)
     raise AssertionError("review did not finish")

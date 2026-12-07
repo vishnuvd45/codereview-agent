@@ -237,3 +237,18 @@ bounds are clamped silently (e.g. `FIX_MAX_FINDINGS` ≤ 10, `SANDBOX_TIMEOUT` 5
 
 **Next (on the laptop):** `scripts\benchmark.ps1` → fill the pending rows in `docs/BENCHMARK_BASELINE.md`, README and
 `docs/RESUME.md`; mark rows in `docs/VALIDATION_STATUS.md`; record the demo video with `docs/DEMO_SCRIPT.md`.
+
+## 2026-12-07 · First run on the laptop (Windows, user-reported) · fixes
+
+`scripts\setup.ps1` on the target laptop (Windows, Python 3.12, Docker Desktop not started): **178 passed, 8 failed,
+19 skipped**. This is the first time the suite ran on Windows. Causes and fixes:
+
+| Failure | Cause | Fix |
+| --- | --- | --- |
+| setup.ps1 stopped at the Docker check | PowerShell 5.1 + `$ErrorActionPreference="Stop"` turns `docker info 2>$null` stderr into a terminating error | check runs with `Continue`; clear message in setup.ps1 and check.ps1 |
+| 5 tests (bandit missing from `used` tools, B603 hint, CLI gate status, hard-coded password regression, unreachable-model test) | **real bug:** tools were looked up on PATH only; the scripts call `.venv\Scripts\python.exe` without activating the venv, so bandit was never found and reviews ran without it | `core.code_utils.tool_path()` checks the running Python's scripts folder first; used for every Python tool (static analysis, test checks, eval tool versions); test added |
+| `test_backup_sqlite_and_prune` (WinError 32) | **real bug:** `with sqlite3.connect()` does not close the connection; Windows keeps the backup file locked, so pruning failed | `contextlib.closing` in `scripts/backup.py` |
+| `test_report_...` (`vram_peak_mb` 15.0, expected n/a) | the laptop has a GPU; the test assumed none | test simulates "no GPU" explicitly. (First real VRAM reading from the laptop resource monitor: confirmed working.) |
+| `test_shell_scripts_parse` | `bash` on Windows is the WSL launcher with no distribution | skipped on Windows |
+
+Cloud suite after the fixes: 203 passed, 3 skipped. Waiting for the laptop re-run.

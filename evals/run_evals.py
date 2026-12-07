@@ -45,6 +45,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from core.code_utils import tool_path
 from core.graph import Options, run_review, run_single_agent
 from core.llm import model_for
 
@@ -371,9 +372,12 @@ def tool_versions() -> dict:
             "go": ["go", "version"], "radon": [sys.executable, "-m", "radon", "--version"]}
     out = {}
     for name, cmd in cmds.items():
-        if name != "radon" and not shutil.which(cmd[0]):
-            out[name] = None
-            continue
+        if name != "radon":
+            exe = tool_path(cmd[0])
+            if not exe:
+                out[name] = None
+                continue
+            cmd = [exe, *cmd[1:]]
         try:
             p = subprocess.run(cmd, capture_output=True, text=True, timeout=60,
                                env={**os.environ, "SEMGREP_ENABLE_VERSION_CHECK": "0"})

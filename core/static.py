@@ -21,12 +21,12 @@ import ast
 import json
 import logging
 import re
-import shutil
 import subprocess
 import tempfile
 from functools import lru_cache
 from pathlib import Path
 
+from core.code_utils import tool_path
 from core.models import Finding
 
 log = logging.getLogger(__name__)
@@ -47,7 +47,7 @@ INSTALL_HINT = {"ruff": "pip install ruff", "bandit": "pip install bandit", "myp
 
 @lru_cache
 def tools_available() -> dict[str, bool]:
-    return {t: bool(shutil.which(b)) for t, b in TOOL_BINARIES.items()}
+    return {t: bool(tool_path(b)) for t, b in TOOL_BINARIES.items()}
 
 
 def applicable(language: str) -> list[str]:
@@ -74,6 +74,7 @@ RUFF_TITLES = {"F401": "Unused import", "F841": "Unused variable", "F821": "Unde
 
 
 def _run(cmd: list[str], cwd: str, timeout: int = 60) -> str:
+    cmd = [tool_path(cmd[0]) or cmd[0], *cmd[1:]]   # venv tools are found without activating the venv
     try:
         p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace",
                            timeout=timeout)

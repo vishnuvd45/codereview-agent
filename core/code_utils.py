@@ -1,5 +1,7 @@
 """Small helpers for working with source code."""
-from pathlib import PurePosixPath
+import shutil
+import sys
+from pathlib import Path, PurePosixPath
 
 LANGUAGES = {
     "py": "python", "js": "javascript", "jsx": "javascript", "mjs": "javascript", "ts": "typescript",
@@ -29,3 +31,15 @@ def numbered(code: str) -> str:
 
 def line_count(code: str) -> int:
     return len(code.rstrip("\n").split("\n")) if code.strip() else 0
+
+
+def tool_path(name: str) -> str | None:
+    """Executable for a command-line tool. The running Python's own scripts folder comes first, so tools installed in a
+    virtual environment are found even when it is not activated (scripts\\setup.ps1 and run.ps1 call
+    .venv\\Scripts\\python.exe directly, so .venv\\Scripts is not on PATH); then PATH."""
+    exe = Path(sys.executable)
+    for folder in (exe.parent, exe.parent / "Scripts", exe.parent / "bin"):
+        found = shutil.which(name, path=str(folder))
+        if found:
+            return found
+    return shutil.which(name)

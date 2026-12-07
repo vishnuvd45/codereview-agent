@@ -40,7 +40,9 @@ SARIF_SUBSET = {
 
 
 @pytest.fixture
-def deep_review(fake, tmp_path):
+def deep_review(fake, tmp_path, monkeypatch):
+    from core import resources
+    monkeypatch.setattr(resources, "gpu", lambda: None)   # behave like a machine without a GPU (VRAM -> n/a)
     repo = tmp_path / "repo"
     repo.mkdir()
     (repo / "helpers.py").write_text(SAMPLE)

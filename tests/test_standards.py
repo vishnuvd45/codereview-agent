@@ -163,3 +163,22 @@ def test_unreachable_model_is_reported_without_a_traceback(caplog):
     assert any(f.rule_id.startswith("bandit") for f in review.findings)
     failed = [r for r in caplog.records if "failed" in r.getMessage() and r.name == "core.graph"]
     assert failed and all(r.exc_info is None for r in failed)
+
+
+def test_tools_in_an_unactivated_venv_are_found(tmp_path, monkeypatch):
+    """Windows laptop bug: setup.ps1 / run.ps1 call .venv\\Scripts\\python.exe without activating the venv, so
+    bandit (installed in .venv\\Scripts) was not on PATH and every review silently ran without it."""
+    import os
+    import sys
+
+    from core.code_utils import tool_path
+    scripts = tmp_path / ("Scripts" if os.name == "nt" else "bin")
+    scripts.mkdir()
+    name = "fake-linter"
+    exe = scripts / (name + (".exe" if os.name == "nt" else ""))
+    exe.write_text("#!/bin/sh\necho ok\n")
+    exe.chmod(0o755)
+    monkeypatch.setattr(sys, "executable", str(scripts / "python"))
+    monkeypatch.setenv("PATH", str(tmp_path / "empty"))
+    assert tool_path(name) == str(exe)
+    assert tool_path("definitely-not-a-tool-xyz") is None

@@ -1,5 +1,6 @@
 """Phase 13: lightweight default compose + optional profiles, lockfile, Dockerfile, monitoring config, backups."""
 import json
+import os
 import re
 import shutil
 import sqlite3
@@ -132,7 +133,7 @@ def test_docker_compose_config_validates(tmp_path):
 
 
 def test_shell_scripts_parse():
-    if not shutil.which("bash"):
-        pytest.skip("bash not available")
+    if not shutil.which("bash") or os.name == "nt":   # on Windows "bash" is usually the WSL launcher
+        pytest.skip("bash not available (Linux/macOS scripts)")
     for f in ("compose.sh", "setup.sh", "run.sh"):
         assert subprocess.run(["bash", "-n", str(ROOT / "scripts" / f)]).returncode == 0, f

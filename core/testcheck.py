@@ -18,7 +18,6 @@ A failing AI-written test is never treated as proof of a bug unless its outcome 
 import ast
 import json
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -26,6 +25,7 @@ from pathlib import Path
 
 from pydantic import BaseModel, Field
 
+from core.code_utils import tool_path
 from core.models import TestResult
 
 PHASES = {"load file", "load tests", "collect tests"}
@@ -44,13 +44,14 @@ LOCATION = re.compile(r"\((?:target\.\w+|[\w]+\.java) line (\d+)\)|target\.go li
 
 def _undefined_names(code: str, tests: str) -> list[tuple[str, int]]:
     """Names the tests use that neither the tests nor the file define (ruff F821)."""
-    if not shutil.which("ruff"):
+    ruff = tool_path("ruff")
+    if not ruff:
         return []
     offset = code.count("\n") + 2
     with tempfile.TemporaryDirectory() as tmp:
         p = Path(tmp) / "combined.py"
         p.write_text(code.rstrip("\n") + "\n\n" + tests, encoding="utf-8")
-        out = subprocess.run(["ruff", "check", "--select", "F821", "--output-format", "json", "--no-cache",
+        out = subprocess.run([ruff, "check", "--select", "F821", "--output-format", "json", "--no-cache",
                               "--exit-zero", p.name], cwd=tmp, capture_output=True, text=True, encoding="utf-8")
     try:
         items = json.loads(out.stdout or "[]")

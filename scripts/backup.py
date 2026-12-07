@@ -17,6 +17,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+from contextlib import closing
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -38,9 +39,10 @@ def backup_sqlite(src: Path, out_dir: Path, stamp: str) -> Path:
         raise SystemExit(f"no database at {src}")
     out_dir.mkdir(parents=True, exist_ok=True)
     dest = out_dir / f"reviews-{stamp}.db"
-    with sqlite3.connect(f"file:{src}?mode=ro", uri=True) as s, sqlite3.connect(dest) as d:
+    # closing(): `with sqlite3.connect()` only commits; an unclosed connection keeps the file locked on Windows
+    with closing(sqlite3.connect(f"file:{src}?mode=ro", uri=True)) as s, closing(sqlite3.connect(dest)) as d:
         s.backup(d)
-    with sqlite3.connect(dest) as d:
+    with closing(sqlite3.connect(dest)) as d:
         ok = d.execute("PRAGMA integrity_check").fetchone()[0]
         reviews = d.execute("SELECT count(*) FROM reviews").fetchone()[0] if d.execute(
             "SELECT name FROM sqlite_master WHERE type='table' AND name='reviews'").fetchone() else 0

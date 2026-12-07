@@ -56,8 +56,8 @@ _SEC = [
                severity="critical", title="SQL injection in find_order",
                message="order_id is interpolated into the SQL text; a crafted id can read or change any row.",
                fix='    query = "SELECT * FROM orders WHERE id = ?"\n    return db.execute(query, (order_id,)).fetchone()'),
-    RawFinding(quote='API_KEY = "sk-live-9f2a71c0"', line=4, end_line=4, severity="high",
-               title="Hard-coded live API key", message="The key is in source control; anyone with the repo can use it.",
+    RawFinding(quote='API_KEY = "FAKE-DEMO-KEY-not-a-real-secret"', line=4, end_line=4, severity="high",
+               title="Hard-coded API key", message="The key is in source control; anyone with the repo can use it.",
                fix='API_KEY = os.environ["API_KEY"]'),
     # A deliberate hallucination: there is no SQL on this line. The deterministic verifier must reject it.
     RawFinding(quote="return price - price * percent / 100", line=19, end_line=19, severity="high",

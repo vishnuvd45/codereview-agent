@@ -2,7 +2,7 @@
 window.CRA_SAMPLES = {
   "python": {
     "name": "orders.py",
-    "code": "import os\nimport sqlite3\n\nAPI_KEY = \"sk-live-9f2a71c0\"\n\n\ndef average_order(totals):\n    return sum(totals) / len(totals)\n\n\ndef find_order(db, order_id):\n    query = f\"SELECT * FROM orders WHERE id = {order_id}\"\n    return db.execute(query).fetchone()\n\n\ndef apply_discount(price, percent):\n    if percent > 100:\n        raise ValueError(\"percent must be <= 100\")\n    return price - price * percent / 100\n\n\ndef top_customers(orders, n=3):\n    \"\"\"Return the n customers who spent the most.\"\"\"\n    totals = {}\n    for o in orders:\n        totals[o[\"customer\"]] = totals.get(o[\"customer\"], 0) + o[\"total\"]\n    ranked = sorted(totals.items(), key=lambda kv: kv[1])\n    return [name for name, _ in ranked[:n]]\n",
+    "code": "import os\nimport sqlite3\n\nAPI_KEY = \"FAKE-DEMO-KEY-not-a-real-secret\"\n\n\ndef average_order(totals):\n    return sum(totals) / len(totals)\n\n\ndef find_order(db, order_id):\n    query = f\"SELECT * FROM orders WHERE id = {order_id}\"\n    return db.execute(query).fetchone()\n\n\ndef apply_discount(price, percent):\n    if percent > 100:\n        raise ValueError(\"percent must be <= 100\")\n    return price - price * percent / 100\n\n\ndef top_customers(orders, n=3):\n    \"\"\"Return the n customers who spent the most.\"\"\"\n    totals = {}\n    for o in orders:\n        totals[o[\"customer\"]] = totals.get(o[\"customer\"], 0) + o[\"total\"]\n    ranked = sorted(totals.items(), key=lambda kv: kv[1])\n    return [name for name, _ in ranked[:n]]\n",
     "label": "Python"
   },
   "javascript": {

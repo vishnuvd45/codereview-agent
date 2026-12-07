@@ -278,7 +278,7 @@ injection" is a planted hallucination by the stub; the verifier rejected it beca
 Merge risk: critical · standard mode · 7 findings (7 verified, 0 unverified) · rejected 2 · tests 1/3 passed · fixes verified 3/3
 
 critical  SQL injection in find_order        L12-13  supported · CWE-89 · A03:2021      Security
-high      Hard-coded live API key            L4      supported · CWE-798 · A07:2021     Security
+high      Hard-coded API key                 L4      supported · CWE-798 · A07:2021     Security
 medium    Crash on empty order list          L8      confirmed · CWE-369 (failing test test_average_order_empty)
 medium    Returns lowest spenders, not top   L27     confirmed (failing test test_top_customers_returns_biggest_spender)
 low       Unused import 'os' / 'sqlite3'     L1, L2  confirmed · ruff:F401

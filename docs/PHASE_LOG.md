@@ -126,3 +126,67 @@ dashboard JSON — structured JSON logs with correlation ids and redaction; read
 then Phase 11 (≥50-case benchmark, dev/held-out split, 6 configurations, P50/P95, tokens), Phase 12 (feedback: the
 table and `POST /findings/{id}/feedback` exist; add the UI and use it in evals) and Phase 13 (Compose with worker,
 Postgres, Redis, Ollama, Prometheus, Grafana; CPU/GPU profiles).
+
+## 2026-12-07 · Day 3 · Phases 10, 11, 12, 13 · done
+
+Starting state: 152 passed, 3 skipped (Redis/Postgres servers not set, tree-sitter optional); nothing left unfinished
+from Day 2 (the lint fix from PR #1 was already merged). Each phase was committed and pushed separately; CI was green
+on Phases 10, 11 and 12 (Phase 13 CI was still running when this log was written; see the commit's checks).
+
+| Phase | Commit | Delivered |
+| --- | --- | --- |
+| 10 | 5cd0d67 | `core/observability.py`: Prometheus `/metrics` (review requests, end-to-end and per-agent latency, tokens, model per agent, model failures, retries, fallbacks, model switches, LLM/review cache hits, queue length, tool and sandbox failures, tests, fix status, feedback, peak RAM/VRAM from `core/resources.py`); optional OpenTelemetry (`OTEL_ENABLED`, no-op by default) with `review` → `agent.<node>` → `llm.generate` spans; JSON logs with correlation ids (`X-Request-ID`, review id in jobs) and redaction of credentials and code fields; `/healthz`, `/readyz` aliases. |
+| 11 | b451130 | 52 new hand-labelled cases (`evals/cases_v2.py`) → 64 cases in Python, JavaScript, TypeScript, Java, Go; 44 dev / 20 held-out; SQL injection + parameterized-SQL traps, auth, financial, performance, concurrency, leaks, wrong generated tests, multi-file, prompt injection. `run_evals.py --configs` (six configurations), `--split`, `--suite`, `--tags`, `--no-model`; FP/FN rate, severity and line accuracy, injection followed, test validity/execution, patch success, regression rate, P50/P95, tokens, cost, tool versions + hardware. Ablation flags `Options.use_static` / `use_verifier`. |
+| 12 | 669f4db | Feedback: correct / false positive / not useful / severity change on each finding and "report missed problem" (API + UI card), stored with a finding snapshot (Alembic 0003), counted in metrics, audited; `GET /api/feedback/export` and `python -m evals.feedback_export` build candidate eval cases (git-ignored `evals/candidates/`) that `run_evals.py --dataset` can score. No code path uses feedback during a review (tested). |
+| 13 | 2ecccff | Compose: default = app only (1 GB limit); profiles `full` (Postgres, Redis, worker), `monitoring` (Prometheus, Grafana + provisioned dashboard), `ollama-cpu`, `ollama-gpu`; mem_limit + health check on every service; `requirements.lock` (uv, universal, Python 3.11+); Dockerfile from the lock; `scripts/compose.ps1`, `compose.sh`, `setup.sh`, `run.sh`, `backup.py`; `docs/DEPLOYMENT.md` (memory budget, backups, Azure/AWS approach). |
+
+Files added: `core/observability.py`, `evals/cases_v2.py`, `evals/feedback_export.py`, 52 `evals/dataset/*.json`,
+`migrations/versions/0003_feedback_detail.py`, `web/feedback.js`, `deploy/` (full.env.example, Prometheus config,
+Grafana provisioning + dashboard), `requirements-deploy.txt`, `requirements.lock`, `scripts/compose.ps1`,
+`scripts/compose.sh`, `scripts/setup.sh`, `scripts/run.sh`, `scripts/backup.py`, `docs/OBSERVABILITY.md`,
+`docs/FEEDBACK.md`, `docs/DEPLOYMENT.md`, `tests/test_observability.py`, `tests/test_feedback.py`,
+`tests/test_deployment.py`. Changed: `app/main.py`, `app/runs.py`, `app/worker.py`, `app/api/system.py`,
+`app/api/reviews.py`, `app/db.py`, `app/store.py`, `core/graph.py`, `core/llm.py`, `evals/make_dataset.py`,
+`evals/run_evals.py`, `web/app.js`, `web/index.html`, `web/styles.css`, `docker-compose.yml`, `Dockerfile`,
+`scripts/setup.ps1`, `scripts/benchmark.ps1`, `.github/workflows/ci.yml`, `requirements*.txt`, `.env.example`,
+`.gitignore`, docs.
+
+Tests: **183 passed, 3 skipped** (`pytest -q`, about 95 s). Skips: Redis server (`TEST_REDIS_URL`), Postgres server
+(`TEST_DATABASE_URL`), optional `tree_sitter_language_pack` not installed. The lockfile was also checked by installing
+it into a fresh Python 3.11 venv and running the suite there (174 passed, 3 skipped, before the Phase 13 tests).
+
+Measured (real, cloud, no model; Linux x86_64, 2 CPUs, 7.8 GB RAM, Python 3.13.18, ruff 0.16.9, bandit 1.9.4,
+semgrep 1.188.0, mypy 2.3.1, radon 6.0.1, eslint 10.1.0, tsc 7.0.2, go 1.24.7):
+- Static-only, all 64 cases: **45% recall, 79% precision, F1 0.57**, 1 hallucination (bandit B608 on an allow-listed
+  `ORDER BY`), 4 comments on clean files, severity accuracy 25%, line accuracy 88%, 0/5 prompt injections repeated,
+  1.29 s/file average (P50 1.84 s, P95 2.25 s), 0 tokens, cost 0.
+- Dev (44): 51% recall, 81% precision. Held-out (20): 25% recall, 62% precision.
+- Original 12 files (`--suite v1`): **82% recall, 84% precision, 0 hallucinations** — unchanged; still the CI gate.
+- By language (static-only recall): Python v2 33%, JavaScript 50%, Go 20%, Java 11%, TypeScript 9%. The deterministic
+  layer misses nearly all concurrency, auth-logic, financial and wrong-test problems; those are what the model
+  configurations have to add.
+- Feedback UI checked in headless Chromium against the real server with stub models: buttons, severity menu, missed
+  problem form, export download; no horizontal scroll at 390 px; every control labelled. Only console error: Google
+  Fonts blocked by the cloud network.
+- `docker compose config` passes for the default file and every profile (Compose v5.7.1).
+
+Not measured / blockers:
+- No GPU / Ollama: none of the model configurations (single, multi-agent-noverify, hybrid, hybrid+rag,
+  hybrid+verify+remediation) or per-model runs (1.5B/3B/7B/routed) have numbers. The exact commands are in
+  `docs/BENCHMARK_BASELINE.md` section C.
+- No Docker daemon in this run (and the image registry is blocked here): no container of the new compose file was
+  started, so container memory use, health checks, the Grafana dashboard and the GPU profile are unverified. CI builds
+  the image from the lockfile and runs the compose config checks.
+- No OTLP collector: tracing verified with the SDK's in-memory exporter only.
+- PowerShell scripts (`compose.ps1`, changed `setup.ps1`, `benchmark.ps1`) were written but not executed (no Windows).
+
+Laptop notes: new pip requirement `prometheus-client` (`scripts\setup.ps1` now installs `requirements.lock`, which
+includes it). The database is upgraded to Alembic 0003 on first start (adds nullable columns to `feedback`; old rows
+stay). Logs are JSON by default; set `LOG_FORMAT=text` in `.env` for the old one-line format. `scripts\benchmark.ps1`
+now defaults to the `hybrid` pipeline and takes `-Configs`, `-Split`, `-NoModel`.
+
+**Day 4 starts with:** Phase 14 (README rewrite with the real numbers above and any laptop numbers the user has
+added, Mermaid diagrams, screenshot list, 3-5 minute demo script, resume description, interview preparation), then
+Phases 15/16 (standards audit: type hints, ruff, dependency pinning — regenerate `requirements.lock` if requirements
+change —, bounded retries, unsafe defaults; final full regression; update every doc with measured results and the
+remaining limitations). Check the Phase 13 CI run (docker build from the lock + compose config) first.

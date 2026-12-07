@@ -285,6 +285,20 @@ limitations. `check_counts()` runs before every render and fails if a displayed 
 API: `GET /api/reviews/{id}/report?format=json|md|html|sarif|pdf` (attachment). CLI:
 `python cli.py file.py [--static-only] --report sarif --output results.sarif` (several files go into one report).
 
+## 5d. Observability, evaluation, feedback, deployment (Phases 10-13)
+
+- Observability (`core/observability.py`, [OBSERVABILITY.md](OBSERVABILITY.md)): Prometheus registry in the process,
+  `GET /metrics`; optional OpenTelemetry spans `review` → `agent.<node>` → `llm.generate` (no-op by default); JSON logs
+  with a correlation id (request `X-Request-ID`, or the review id inside a job) and redaction of credentials and code.
+- Evaluation (`evals/`, [BENCHMARK_BASELINE.md](BENCHMARK_BASELINE.md)): 64 labelled cases in five languages with a
+  dev / held-out split; `run_evals.py --configs` compares static-only, single, multi-agent-noverify, hybrid,
+  hybrid+rag and hybrid+verify+remediation (ablations via `Options.use_static`, `use_verifier`, `use_rag`,
+  `use_tests`, `use_critic`, `use_fixes`); `--models` compares 1.5B / 3B / 7B / routed.
+- Feedback ([FEEDBACK.md](FEEDBACK.md)): verdicts and missed problems stored in the `feedback` table with a snapshot
+  of the finding; exported as candidate eval cases for a person to check. The pipeline never reads feedback.
+- Deployment ([DEPLOYMENT.md](DEPLOYMENT.md)): default Compose = app only; Postgres, Redis, worker, Prometheus,
+  Grafana and containerised Ollama are optional profiles with memory limits.
+
 ## 6. Known architectural limits
 
 - Live events are kept in the API process (mirrored to Redis only with `JOB_BACKEND=redis`); rate limits are per process.

@@ -261,3 +261,29 @@ case-insensitively). Cloud: 203 passed, 3 skipped.
 Laptop re-run (`.venv\Scripts\python.exe -m pytest -q`, Windows, Python 3.12): **186 passed, 0 failed, 20 skipped**
 in 148 s. First locally validated result. Skips: language runtimes not installed (Ruby, PHP, Go, C/C++ and similar),
 Docker Desktop not started, Redis/Postgres servers, optional tree-sitter.
+
+## 2026-12-07 · First real-model reviews on the laptop · findings and fixes
+
+Two standard-mode dashboard reviews on the laptop (Ollama, Docker sandbox): `orders.py` (28 lines) **157.6 s, 11,855
+tokens, peak VRAM 2,438 MB, 2 model switches**; `user_service.py` (52 lines) **152.4 s, 17,256 tokens, peak VRAM
+2,438 MB, 4 model switches**. Peak RAM 15.1–15.2 of 15.7 GB: **every 7B call fell back to 3B** (pre-check: 0.7–1.1 GB
+available, 4 GB required), logged as fallbacks. These are 3B-only results, not routed-model results.
+
+What worked: all 6 tool-detectable problems in `user_service.py` found, the parameterized-query trap not flagged;
+Docker sandbox ran 16 generated tests; `source_bug` tests proved the division by zero and the `page()` off-by-one;
+the regression check rejected a patch that deleted `AVATAR_DIR` (new F821) and empty/repeated patches; one fix verified.
+
+Problems seen and fixed (tests in `tests/test_laptop_regressions.py`):
+- The critic restated tool facts with a stretched span (+1 line) and relabelled ruff F401 as "Performance ·
+  unverified · low"; fixes then replaced the wrong lines. `verify.protect` now gives tool facts priority (lines, rule,
+  status, confidence, CWE); a wider span is kept only when the critic's fix replaces exactly those lines; the AI agent
+  keeps credit when it found the issue independently (different title).
+- Proven failing tests were dropped: two `source_bug` tests proved the `page()` off-by-one but no finding was
+  reported. `verify.unreported_test_failures` turns them into a "Test runner" finding on the function the test calls.
+- Missing files / tables / network in the sandbox were classified `source_bug` (`/srv/app/avatars/...`) or left to the
+  judge. `testcheck.ENV_ERROR` classifies them as `environment` (never used as proof).
+
+Open (needs a measurement, not fixed blind): the 3B bug / security / performance agents returned 0 findings in about
+1 s of generation on both files, so path traversal and the negative `withdraw` amount were not reported. To be
+compared with 7B once enough RAM is free, and quantified by the benchmark's `single` vs `hybrid` configurations.
+Static benchmark unchanged after the fixes (v1: 82% / 84%). Suite: 210 passed, 3 skipped.

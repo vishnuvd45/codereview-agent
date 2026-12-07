@@ -103,6 +103,15 @@ def _source_line(code: str, error: str) -> str:
     return lines[n - 1] if 0 < n <= len(lines) else ""
 
 
+# Failures caused by what the sandbox does not have (no files outside the work folder, no network, empty databases).
+# Seen on the laptop: FileNotFoundError for '/srv/app/avatars/...' was reported as a source bug.
+ENV_ERROR = re.compile(r"^(FileNotFoundError|PermissionError|IsADirectoryError|NotADirectoryError|ConnectionError|"
+                       r"ConnectionRefusedError|ConnectionResetError|TimeoutError|socket\.gaierror|gaierror|"
+                       r"(?:sqlite3\.)?OperationalError: (?:no such table|unable to open database))|"
+                       r"^ENOENT|^EACCES|^ECONNREFUSED|java\.io\.FileNotFoundException|no such file or directory",
+                       re.I)
+
+
 def classify(results: list[TestResult], code: str) -> None:
     for r in results:
         e = r.error
@@ -126,6 +135,8 @@ def classify(results: list[TestResult], code: str) -> None:
             r.outcome, r.reason = "skipped", "an earlier test stopped the runner"
         elif re.search(r"ModuleNotFoundError|ImportError|Cannot find module|LoadError", e) and not LOCATION.search(e):
             r.outcome, r.reason = "dependency", "a library is missing"
+        elif ENV_ERROR.search(e):
+            r.outcome, r.reason = "environment", "the sandbox lacks a file, database table, network or permission the code needs"
         elif LOCATION.search(e) or re.search(r"^(SIGFPE|SIGSEGV|SIGBUS|panic)", e):
             src = _source_line(code, e)
             if re.search(r"\b(raise|throw|panic\(|abort\(|die\()", src):

@@ -209,6 +209,37 @@ def attach_test_evidence(findings: list[Finding], tests: list[TestResult], test_
             best.status = "confirmed"
 
 
+def unreported_test_failures(findings: list[Finding], tests: list[TestResult], test_source: str,
+                             code: str) -> list[Finding]:
+    """Proven failures (outcome source_bug) that no finding mentions become findings on the function the test calls.
+    Laptop run 2026-12-07: two failing tests proved the page() off-by-one, but the critic reported nothing there."""
+    funcs = _functions(code)
+    by_func: dict[str, list[TestResult]] = {}
+    for t in tests:
+        if t.ok or t.outcome != "source_bug" or any(t.name in f.evidence for f in findings):
+            continue
+        body = _test_body(test_source, t.name)
+        called = [n for n in funcs if re.search(rf"\b{re.escape(n)}\s*\(", body)]
+        if len(called) == 1:                  # only when it is unambiguous which function the test proves wrong
+            by_func.setdefault(called[0], []).append(t)
+    out = []
+    for name, ts in by_func.items():
+        start, end = funcs[name]
+        lines = code.split("\n")
+        while end > start and not lines[end - 1].strip():   # no trailing blank lines in the fix target
+            end -= 1
+        line, end_line = (start, end) if end - start <= 15 else (start, start)
+        first = ts[0]
+        why = f" ({first.reason})" if first.reason else ""
+        out.append(Finding(
+            agent="Test runner", line=line, end_line=end_line, severity="medium",
+            title=f"{name}() fails {len(ts)} generated test{'s' if len(ts) > 1 else ''}",
+            message=f"{first.name}: {first.error[:200]}{why}",
+            evidence="; ".join(f"failing test {t.name}: {t.error[:200]}" for t in ts),
+            status="confirmed", confidence="high", rule_id="sandbox-test"))
+    return out
+
+
 def summarize(findings: list[Finding], rejected: int, tests: list[TestResult]) -> str:
     """A summary built only from verified findings, so it can never repeat a rejected claim."""
     if not findings:
@@ -229,6 +260,9 @@ def summarize(findings: list[Finding], rejected: int, tests: list[TestResult]) -
     return text
 
 
+TOOL_AGENTS = ("Static:", "Quality:")
+
+
 def protect(kept: list[Finding], static: list[Finding], tests: list[TestResult], code: str,
             test_source: str = "") -> list[Finding]:
     """Facts the critic may not drop: static-tool findings and failing tests with a line number."""
@@ -237,10 +271,36 @@ def protect(kept: list[Finding], static: list[Finding], tests: list[TestResult],
         match = _covered(f, out)
         if match is None:
             out.append(f)
-        elif not match.evidence:
-            match.evidence = f.evidence
-        elif f.evidence not in match.evidence:
-            match.evidence = f"{match.evidence}; {f.evidence}"
+        elif match.agent.startswith(TOOL_AGENTS) or match.rule_id == f.rule_id:
+            if f.evidence not in match.evidence:      # already a tool fact: only add the evidence
+                match.evidence = f"{match.evidence}; {f.evidence}" if match.evidence else f.evidence
+        else:
+            # The critic restated a tool fact. The tool's facts win (exact lines, tool name, rule, status, CWE): a
+            # small model stretched spans by a line and relabelled ruff findings "Performance · unverified", which
+            # broke the fix patches (laptop run, 2026-12-07). The critic may only contribute wording and a fix that
+            # targets exactly the same lines.
+            same_span = (match.line, match.end_line) == (f.line, f.end_line)
+            # A wider span is kept only when the critic's fix replaces exactly those lines (e.g. a parameterized query
+            # rewriting the SQL line and the execute line). A 1-line fix over 2 lines is the stretched-span bug.
+            span = match.end_line - match.line + 1
+            wider_ok = (bool(match.fix.strip()) and match.line <= f.line and match.end_line >= f.end_line and span <= 4
+                        and len(match.fix.rstrip("\n").split("\n")) == span)
+            if wider_ok:
+                same_span = True
+            if not match.evidence or match.evidence in f.evidence:
+                evidence = f.evidence
+            elif f.evidence in match.evidence:
+                evidence = match.evidence
+            else:
+                evidence = f"{f.evidence}; {match.evidence}"
+            restated = match.title.strip().lower() == f.title.strip().lower()   # copied, not found independently
+            merged = match.model_copy(update={
+                "line": match.line if wider_ok else f.line, "end_line": match.end_line if wider_ok else f.end_line,
+                "quote": f.quote or match.quote, "status": f.status,
+                "confidence": f.confidence, "rule_id": f.rule_id, "cwe": f.cwe or match.cwe,
+                "owasp": f.owasp or match.owasp, "evidence": evidence, "agent": f.agent if restated else match.agent,
+                "fix": f.fix or (match.fix if same_span else "")})
+            out[next(i for i, g in enumerate(out) if g is match)] = merged
     n = len(code.rstrip("\n").split("\n"))
     for t in tests:
         if t.ok or t.outcome != "source_bug":
@@ -261,5 +321,6 @@ def protect(kept: list[Finding], static: list[Finding], tests: list[TestResult],
             match.status = "confirmed"
     if test_source:
         attach_test_evidence(out, tests, test_source, code)
+        out.extend(unreported_test_failures(out, tests, test_source, code))
     from core.policy import SEV_ORDER
     return sorted(out, key=lambda f: (SEV_ORDER[f.severity], f.line))

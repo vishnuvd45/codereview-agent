@@ -1,327 +1,378 @@
 # CodeReview Agent
 
-**A multi-agent AI code reviewer for any language that runs on your own machine.** Static analysis tools (Ruff, Bandit, Semgrep and built-in rules) and four AI specialists review in parallel, AI-written tests run in an isolated sandbox to prove bugs, a critic removes noise, and a deterministic verifier rejects any claim the code does not support. It works three ways: a live web console, a command-line tool, and a GitHub App that reviews pull requests with one-click fix suggestions.
+**A hybrid multi-agent code reviewer that runs on a 4 GB laptop GPU.** Deterministic analysers find what they can
+prove, small local models (Qwen2.5-Coder 1.5B / 3B / 7B through [Ollama](https://ollama.com)) look for what the tools
+cannot see, AI-written tests run in an isolated Docker sandbox to prove bugs, and a deterministic verifier rejects every
+AI claim the code does not support. Fixes are re-tested in an isolated copy and are only ever *proposed*: a human
+approves, nothing is merged.
 
-Runs free on local open-source models with [Ollama](https://ollama.com). It can also use any OpenAI-compatible API (Groq, Gemini, OpenRouter).
+Three ways in: a web dashboard, a CLI / CI quality gate, and a GitHub App that reviews pull requests.
+Free by default (local models); hosted providers are opt-in.
 
-![CI](https://github.com/YOUR_USERNAME/codereview-agent/actions/workflows/ci.yml/badge.svg)
+[![CI](https://github.com/vishnuvd45/codereview-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/vishnuvd45/codereview-agent/actions/workflows/ci.yml)
+![Python](https://img.shields.io/badge/python-3.11%2B-blue) ![License](https://img.shields.io/badge/license-MIT-green)
+
+> **Validation status in one line:** everything below runs and is tested in CI with stand-in models; the
+> deterministic layer has real benchmark numbers; **real-model quality, latency and VRAM numbers are still pending a run
+> on the target laptop.** The exact split is in [docs/VALIDATION_STATUS.md](docs/VALIDATION_STATUS.md).
 
 ---
 
-## Documentation
+**Contents:** [Problem](#problem) · [Solution](#solution) · [Architecture](#architecture) ·
+[Hardware-aware design](#hardware-aware-design-4-gb-gpu) · [Features](#features) · [Tech stack](#tech-stack) ·
+[Install](#installation) · [Usage](#usage) · [API](#rest-api) · [Screenshots](#screenshots) ·
+[Example review](#example-review) · [Benchmark](#benchmark) · [Security](#security-architecture) ·
+[Limitations](#known-limitations) · [Roadmap](#roadmap) · [Contributing](#contributing) · [License](#license)
 
-[Architecture](docs/ARCHITECTURE.md) · [Security](docs/SECURITY.md) · [Benchmark baseline](docs/BENCHMARK_BASELINE.md) ·
-[Implementation plan](docs/IMPLEMENTATION_PLAN.md) · [Roadmap](docs/DEVELOPMENT_ROADMAP.md) · [Phase log](docs/PHASE_LOG.md) ·
-[Hardware profile](docs/HARDWARE_PROFILE.md) · [Validation status](docs/VALIDATION_STATUS.md)
+Docs: [Architecture](docs/ARCHITECTURE.md) · [Hardware profile](docs/HARDWARE_PROFILE.md) ·
+[Validation status](docs/VALIDATION_STATUS.md) · [Benchmark baseline](docs/BENCHMARK_BASELINE.md) ·
+[Security](docs/SECURITY.md) · [CI and GitHub](docs/CI_AND_GITHUB.md) · [Deployment](docs/DEPLOYMENT.md) ·
+[Observability](docs/OBSERVABILITY.md) · [Feedback](docs/FEEDBACK.md) · [Demo script](docs/DEMO_SCRIPT.md) ·
+[Interview prep](docs/INTERVIEW_PREP.md) · [Phase log](docs/PHASE_LOG.md)
 
-## Windows quick start (PowerShell)
+## Problem
 
-Tuned for a 4 GB GPU + 16 GB RAM laptop. From the repo folder:
+"Paste the diff into an LLM" reviewers fail in predictable ways. The first version of this project did too — a real
+run on a 132-line file with a 7B model took 433 s and 15,021 tokens, and produced hallucinated findings (a hard-coded
+password "found" inside a SQL string), generated tests with missing imports, test failures blamed on the code, wrong
+severities and line numbers, and a critic that deleted valid findings ([16 recorded problems](docs/BENCHMARK_BASELINE.md#a-runs-on-the-developer-laptop-reported-by-the-user),
+each now a regression test). On top of that, the target machine has **4 GB of VRAM**: a 7B model does not even fit.
 
-```powershell
-powershell -ExecutionPolicy Bypass -File scripts\setup.ps1        # venv, packages, models, self-test
-powershell -ExecutionPolicy Bypass -File scripts\ollama-env.ps1   # one model in memory, one request at a time; then restart Ollama
-powershell -ExecutionPolicy Bypass -File scripts\wsl-config.ps1   # Docker/WSL2 limited to 4 GB RAM (-MemoryGB 6 to change)
-powershell -ExecutionPolicy Bypass -File scripts\check.ps1        # GPU, RAM, models, Docker, routing table
-powershell -ExecutionPolicy Bypass -File scripts\run.ps1          # http://127.0.0.1:8000  (-Mode fast | standard | deep)
-powershell -ExecutionPolicy Bypass -File scripts\benchmark.ps1    # 1.5B vs 3B vs 7B vs routed, same labelled files
-```
-CLI: `.\.venv\Scripts\python.exe cli.py path\to\file.py --mode fast`
+## Solution
 
-## Review modes
+A **hybrid** pipeline where code decides what code can decide, and models are used only where judgement is needed:
 
-| Mode | What runs | Typical model calls |
-| --- | --- | --- |
-| **Fast** | static analysis + one combined AI reviewer + verifier | 1 |
-| **Standard** (default) | static analysis + code quality + only the specialists the file needs + tests + judge + critic + verified fixes | 3–6 (+0–3 fix calls) |
-| **Deep** | everything, including a planner model | 6–8 (+0–3 fix calls) |
-
-The supervisor picks agents from the code itself (no model call): a file with no SQL, shell, files, network,
-crypto or auth code skips the security agent. The UI shows the agents and an estimate before you start.
-
-## Why this is different from "send the diff to an LLM"
-
-| Problem with single-prompt reviewers | What this project does |
+| Single-prompt reviewer | CodeReview Agent |
 | --- | --- |
-| Too many vague or wrong comments | A **critic agent** merges duplicates and removes weak findings, then an **evidence verifier** (code, not AI) rejects claims the cited lines cannot support, for example "SQL injection" on a parameterized query |
-| LLMs miss obvious issues | **Static analysis** (Ruff, Bandit, mypy, eslint, tsc, go vet, Semgrep, built-in rules; tools that are not installed are reported as unavailable) finds them deterministically, and the critic is not allowed to drop these facts |
-| Claims with no proof | AI-written tests **actually run** in a Docker sandbox in **9 languages**. Failing tests become evidence on the comment |
-| Reviews code in isolation | **Repository intelligence**: a symbol index and call graph (Python ast, tree-sitter or regex for JS/TS/Go/Java) give the agents the functions the file calls and the functions that call it, then hybrid RAG fills the rest, within a token budget. Secret files are never indexed |
-| Locked to one vendor | **Providers**: Ollama (default, free, local), any OpenAI-compatible API, Anthropic and Gemini share one routing table, with a fallback provider, bounded retries, rate-limit handling and an explicit opt-in before code leaves your machine |
-| One model does everything | **Specialists** (bugs, security, performance, tests) run **in parallel** with LangGraph, and each role can use a different model |
-| Suggested fixes nobody checked | A **fix agent** writes a minimal patch for each verified finding; a **regression check** applies it to an isolated copy, re-runs the generated tests and static analysis before/after, and marks it **verified** only when the failing test passes and nothing new breaks (≤ 3 attempts, failures fed back). You approve or reject; nothing is written to your repository |
-| Noise about style | A deterministic **code-quality agent** (radon complexity and maintainability, function size, dead code) reports only measured facts |
-| "It seems to work" | An **eval suite** with planted bugs measures recall, precision and false alarms, and compares against a single-agent baseline |
+| Vague or invented comments | Every finding must quote its line; a **deterministic verifier** rejects claims the code contradicts (e.g. "SQL injection" on a parameterized query) and shows the reason |
+| Misses obvious issues | **Static analysis first** (Ruff, Bandit, mypy, Semgrep, eslint, tsc, go vet, built-in rules); tool facts cannot be dropped by the critic |
+| Claims without proof | AI-written tests **run in a sandbox** (9 languages); only failures classified as `source_bug` count as proof |
+| Severity guessed by the model | Severity clamped and CWE/OWASP assigned by a **policy table**, never by the model |
+| Reviews a file in isolation | **Repository intelligence**: symbol index + call graph + budgeted hybrid RAG; secret files never indexed |
+| "Here's a fix" (untested) | **Fix agent + regression validation** in an isolated copy (tests and static analysis before/after, ≤ 3 attempts); human approval only records a decision |
+| One big model for everything | **Tiered routing**: 1.5B / 3B / 7B by task and risk, one call at a time, OOM fallback — fits a 4 GB GPU |
+
+**Why hybrid instead of LLM-only:** static tools are exact, fast, free and reproducible but blind to logic; small
+models see intent but hallucinate. Letting tools produce the facts and models produce *candidates* that must survive
+deterministic checks gives precision you can measure, and keeps model calls (the expensive part on 4 GB) to the few
+places that need them. The ablation configurations in the benchmark (`static-only` vs `single` vs `hybrid` vs
+`hybrid+verify+remediation`) exist to measure exactly this trade-off.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-    A[PR webhook / Web UI / CLI] --> R[Retrieve<br/>RAG over repo]
-    R --> ST[Static analysis<br/>ruff, bandit, semgrep, rules]
-    R --> P[Planner]
-    P --> B[Bug hunter]
-    P --> S[Security]
-    P --> F[Performance]
-    P --> T[Test writer]
-    T --> X[Sandbox<br/>9 languages, no network]
-    B --> C[Critic]
-    S --> C
-    F --> C
-    X --> C
-    ST --> C
-    C --> V[Evidence verifier<br/>rejects unsupported claims]
-    V --> O[Review<br/>inline comments + proof + fixes]
+    subgraph Entry
+      UI[Web dashboard] & CLI[CLI / CI gate] & GH[GitHub App webhook]
+    end
+    Entry --> API[FastAPI + bounded job queue<br/>1 review at a time]
+    API --> G[LangGraph pipeline<br/>core/graph.py]
+    G --> DB[(SQLite default<br/>Postgres optional)]
+    G --> LLM[Routed model client<br/>core/llm.py · core/routing.py]
+    LLM --> OL[Ollama local<br/>default, free]
+    LLM -. opt-in .-> HOST[OpenAI-compatible · Anthropic · Gemini]
+    G --> SB[Docker sandbox<br/>no network · read-only · 512 MB]
+    G --> RES[Resource monitor<br/>CPU · RAM · GPU · VRAM · ollama ps]
+    API --> OBS[/metrics Prometheus · OTel traces · JSON logs/]
+    API --> REP[Reports: JSON · MD · HTML · SARIF · PDF]
 ```
 
-- **LangGraph** state graph: the four branches fan out from the planner and join at the critic. Findings merge through a reducer.
-- **Structured outputs**: every agent must answer in a Pydantic schema (enforced by Ollama's JSON-schema mode), validated and retried on failure.
-- **Evidence first**: every final comment carries proof: a tool result (for example `bandit B324`), a failing test, or the code the claim is about. Facts from tools and failing tests can't be removed by the critic, and AI claims the code can't support are rejected with a reason you can see.
-- **Fault tolerant**: if one agent fails, the review still finishes. If the critic fails, verified raw findings are shown with a note.
-- **Live streaming**: every node reports progress through server-sent events, so the web UI shows the graph working in real time.
+### Multi-agent workflow
 
-## Quick start (about 10 minutes)
-
-### 1. Install the models (one time)
-Install Ollama from https://ollama.com, then:
-```bash
-ollama pull qwen2.5-coder:1.5b
-ollama pull qwen2.5-coder:3b
-ollama pull qwen2.5-coder:7b
-ollama pull nomic-embed-text
+```mermaid
+flowchart LR
+    IN[file + optional repo] --> CTX[Context<br/>symbol index · call graph · RAG]
+    IN --> ST[Static analysis<br/>ruff · bandit · mypy · semgrep · rules]
+    IN --> Q[Code quality<br/>radon · size · dead code]
+    IN --> SUP[Supervisor<br/>deterministic agent selection]
+    SUP --> B[Bug hunter<br/>3B]
+    SUP --> S[Security<br/>3B · 7B if risky code]
+    SUP --> P[Performance<br/>3B]
+    SUP --> TW[Test writer<br/>7B]
+    TW --> SB[Sandbox<br/>validate · run · repair ≤2 · classify]
+    SB --> J[Test judge<br/>1.5B, only inconclusive]
+    B & S & P & J & ST & Q & CTX --> C[Critic<br/>3B]
+    C --> V[Verifier + policy<br/>reject · restore · protect · severity · CWE]
+    V --> FX[Fix agent + regression check<br/>reviewer fix first · 7B on failure · ≤3 tries]
+    FX --> OUT[Review · inline comments · evidence · fixes awaiting approval]
 ```
-> Tip: to let the specialists really run at the same time on your GPU, set the environment variable `OLLAMA_NUM_PARALLEL=4` before starting Ollama.
 
-### 2. Get the code
-```bash
-git clone https://github.com/YOUR_USERNAME/codereview-agent.git
+Model sizes shown are the **standard** mode defaults. Deterministic nodes (static, quality, supervisor, verifier,
+policy, regression check) make **no model calls**.
+
+### Model routing tiers
+
+```mermaid
+flowchart TB
+    T{task + code risk} -->|planning, test judging| S1[small · qwen2.5-coder:1.5b<br/>~1 GB, fully on GPU]
+    T -->|bug, performance, critic, security on normal code| S3[medium · qwen2.5-coder:3b<br/>~1.9 GB, fully on GPU]
+    T -->|tests, fixes, security on SQL/shell/eval/auth/crypto/deserialisation, deep mode| S7[large · qwen2.5-coder:7b<br/>~4.7 GB, CPU/GPU split]
+    S7 -->|OOM or low RAM/VRAM| S3
+    S3 -->|OOM| S1
+```
+
+| Agent | fast | standard | deep |
+| --- | --- | --- | --- |
+| planner | deterministic supervisor | deterministic supervisor | 1.5B |
+| combined reviewer | 3B | — | — |
+| bug / performance | — | 3B | 7B / 3B |
+| security | — | 3B, **7B when the code is risky** | 7B |
+| test writer / judge | tests off | 7B / 1.5B | 7B / 3B |
+| critic | — | 3B | 7B |
+| fix | 3B | 7B | 7B |
+
+Every cell is configurable (`MODEL_<AGENT>`, `ROUTE_<MODE>_<AGENT>`, `MODEL_FORCE`). Source: `core/routing.py`.
+
+## Hardware-aware design (4 GB GPU)
+
+Target: Dell G16, **RTX 3050 Ti 4 GB VRAM, 16 GB RAM**, Windows + Docker Desktop (WSL2 capped at 4 GB) + native
+Ollama. This constraint shaped the architecture and is treated as a feature, not an afterthought — full rationale in
+[docs/HARDWARE_PROFILE.md](docs/HARDWARE_PROFILE.md).
+
+| Technique | Default | Where |
+| --- | --- | --- |
+| Tiered routing (1.5B → 3B → 7B by task and risk) | on | `core/routing.py` |
+| **One model call at a time**; waiting calls for the already-loaded model go first | `LLM_MAX_CONCURRENCY=1` | `core/llm.py` (`ModelGate`) |
+| One model in memory, one request per model | `OLLAMA_MAX_LOADED_MODELS=1`, `OLLAMA_NUM_PARALLEL=1`, flash attention, q8_0 KV cache | `scripts/ollama-env.ps1` |
+| Unload previous model on switch; per-tier keep-alive | on; 5 min / 2 min for 7B | `core/llm.py` |
+| Context starts at 4096 tokens, grows only when needed (cap 8192); large files compressed with original line numbers | on | `core/llm.py`, `core/compress.py` |
+| OOM / low-memory fallback 7B → 3B → 1.5B, always logged in the review | on | `RoutedClient` |
+| LLM response cache + whole-review cache | on | `core/cache.py` |
+| Live resource monitor (psutil, nvidia-smi, Ollama `/api/ps`), peaks saved per review | on | `core/resources.py`, `/api/resources`, header chip |
+| One review at a time, bounded queue (503 when full) | `REVIEW_WORKERS=1` | `app/jobs.py` |
+| Lightweight deployment: app-only compose (1 GB), sandbox 512 MB / 1 CPU, optional services behind profiles | default | `docker-compose.yml`, `scripts/wsl-config.ps1` |
+
+## Features
+
+- **Review modes** — fast (static + 1 call), standard (only the specialists the file needs; 3–6 calls + 0–3 fix
+  calls), deep (every agent). The supervisor picks agents from code signals without a model call.
+- **Evidence model** — `confirmed` (tool or failing test), `supported` (code shows the pattern), `unverified`
+  (AI only, never blocks the gate), `rejected` (shown with reason, never posted).
+- **Test sandbox** — Python, JavaScript, TypeScript, Java, Go, Ruby, PHP, C, C++; per-test 3 s timeout; generated tests
+  validated, repaired (≤ 2), and classified (`source_bug`, `invalid_test`, `environment`, `inconclusive`).
+- **Fixes** — reviewer fix first (no model call), fix agent only on failure, verified / failed / unverified with
+  per-attempt evidence and regression risk; approve / reject records a decision only.
+- **Repository intelligence** — Python `ast`, tree-sitter (optional) or regex for JS/TS/Go/Java; imports, call graph,
+  file-hash cache, secret-file deny-list, `REPO_CONTEXT_CHARS` budget.
+- **Providers** — Ollama (default), OpenAI-compatible, Anthropic, Gemini; fallback provider, bounded retries,
+  `Retry-After`, timeouts, `ALLOW_HOSTED_CODE` opt-in, key redaction.
+- **Backend** — FastAPI, bounded queue (in-process or Redis + worker), SQLAlchemy + Alembic (SQLite / Postgres),
+  optional API keys (localhost exempt), rate limits, audit log, retention.
+- **GitHub** — changed-lines review through the same queue, fingerprinted inline comments (never duplicated), one
+  summary comment edited in place, check run → commit-status fallback, COMMENT reviews only (never approves/merges).
+- **CI** — ruff, bandit, pip-audit, tests with Postgres + Redis, Docker build + probe, static benchmark thresholds,
+  PR quality gate (blocks only on *verified* findings ≥ `GATE_SEVERITY`).
+- **Dashboard** — Overview, Code Review, Security Center, Test Center, Fix Center, Agent Monitoring, History
+  (plain HTML/JS, no build step; keyboard-accessible tabs, labelled controls).
+- **Reports** — JSON, Markdown, HTML, SARIF 2.1.0 (validated against the OASIS schema), PDF.
+- **Observability** — Prometheus `/metrics`, optional OpenTelemetry spans, JSON logs with correlation ids + redaction.
+- **Feedback** — correct / false positive / not useful / severity change / missed problem; exported as candidate eval
+  cases; never used automatically during a review.
+
+## Tech stack
+
+Python 3.11+, FastAPI, Pydantic v2, LangGraph, SQLAlchemy 2 + Alembic, httpx · Ollama (Qwen2.5-Coder 1.5B/3B/7B,
+nomic-embed-text) · Ruff, Bandit, mypy, Semgrep, radon, eslint, tsc, go vet · Docker · Redis / Postgres (optional) ·
+Prometheus, Grafana, OpenTelemetry (optional) · reportlab · plain HTML/CSS/JS · pytest, Playwright · GitHub Actions ·
+`uv` lockfile (`requirements.lock`).
+
+## Installation
+
+### Windows (PowerShell) — the target laptop
+
+Prerequisites: Python 3.11+, [Ollama](https://ollama.com), Docker Desktop (for the isolated test sandbox), Git.
+
+```powershell
+git clone https://github.com/vishnuvd45/codereview-agent.git
 cd codereview-agent
-python -m venv venv
-# Windows PowerShell:  venv\Scripts\activate
-# macOS / Linux / WSL: source venv/bin/activate
-pip install -r requirements.txt
-cp .env.example .env          # Windows: copy .env.example .env
+powershell -ExecutionPolicy Bypass -File scripts\setup.ps1        # venv, requirements.lock, pulls 1.5B/3B/7B + embeddings, self-test
+powershell -ExecutionPolicy Bypass -File scripts\ollama-env.ps1   # MAX_LOADED_MODELS=1, NUM_PARALLEL=1, flash attn, q8_0 KV — then restart Ollama
+powershell -ExecutionPolicy Bypass -File scripts\wsl-config.ps1   # WSL2/Docker capped at 4 GB (-MemoryGB 6 to change)
+powershell -ExecutionPolicy Bypass -File scripts\check.ps1        # GPU, RAM, models, Docker, routing table
+powershell -ExecutionPolicy Bypass -File scripts\run.ps1          # http://127.0.0.1:8000  (-Mode fast | standard | deep)
 ```
 
-Ruff and Bandit are installed by `pip install -r requirements.txt`. Semgrep is optional (Linux, macOS or WSL: `pip install semgrep`) and adds rules for JavaScript, TypeScript, Java, Go and PHP.
+Optional containers: `scripts\compose.ps1` (default = app only; profiles `full`, `monitoring`, `ollama-cpu`,
+`ollama-gpu`; see [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)).
 
-### 3. Docker for the test sandbox (required to run tests on untrusted code)
-By default, generated tests run **only inside Docker**. If Docker is not running, tests are skipped and the review
-continues. To run tests on your own code without Docker, set `SANDBOX_MODE=local` in `.env` (not isolated).
+### Linux / macOS
 
-Install Docker Desktop and start it, then pull the sandbox images once (about 3 GB in total; pull only the languages you need):
 ```bash
-docker pull python:3.11-slim
-docker pull node:22-slim
-docker pull eclipse-temurin:21-jdk
-docker pull golang:1.23
-docker pull ruby:3.3-slim
-docker pull php:8.3-cli
-docker pull gcc:14
+git clone https://github.com/vishnuvd45/codereview-agent.git && cd codereview-agent
+scripts/setup.sh                 # venv + requirements.lock + models
+scripts/run.sh standard 8000     # sets OLLAMA_MAX_LOADED_MODELS=1 / NUM_PARALLEL=1 and starts the app
+# or with Docker Compose:  scripts/compose.sh   (app only)   scripts/compose.sh full monitoring
 ```
-Without Docker, tests run with the tools installed on your machine (python, node, javac, go, ruby, php, gcc), with a timeout.
 
-### 4. Run
+Sandbox images are pulled on first use (`python:3.11-slim`, `node:22-slim`, `eclipse-temurin:21-jdk`, `golang:1.23`,
+`ruby:3.3-slim`, `php:8.3-cli`, `gcc:14`). Without Docker, generated tests are **skipped** (the review still runs);
+`SANDBOX_MODE=local` runs them on the host and is meant for your own trusted code only.
+
+### Try it without Ollama
+
+`python scripts/demo_stub.py` starts the real server and pipeline with a **scripted stand-in model** (model names
+`stub-*`, 0 tokens) for the Python sample — useful to see the UI. Results from it are not model results.
+
+## Usage
+
+**Web:** open http://127.0.0.1:8000, pick a sample or paste/upload a file, choose a mode, press **Run review**.
+
+**CLI / CI:**
 ```bash
-uvicorn app.main:app --port 8000
+python cli.py path/to/file.py --mode standard                  # review with models
+python cli.py src/app.py --repo .                              # with cross-file context
+python cli.py $(git diff --name-only origin/main) --static-only --fail-on high   # CI gate, no model
+python cli.py app.py --report sarif --output review.sarif      # json | md | html | sarif | pdf
 ```
-Open **http://localhost:8000**. The bar at the top shows the models, the sandbox mode and whether Ollama is ready. If something is missing, it tells you the exact command to fix it.
+Exit codes: 0 pass, 1 gate blocked (verified finding ≥ `--fail-on`), 2 usage error, 3 review error.
 
-Press **Run review** on the sample file, or paste your own.
+**GitHub App:** permissions *Pull requests: read & write*, *Contents: read*, optional *Checks* or *Commit statuses*;
+subscribe to *Pull request*; set `GITHUB_APP_ID`, `GITHUB_PRIVATE_KEY_PATH`, `GITHUB_WEBHOOK_SECRET`. Step-by-step:
+[docs/CI_AND_GITHUB.md](docs/CI_AND_GITHUB.md).
 
-## Languages
+Configuration lives in `.env` (all keys documented in `.env.example`).
 
-Every language is reviewed by the planner, the specialists and the critic. For 9 languages the test writer's tests also **run** in the sandbox:
+## REST API
 
-| Language | Sandbox image | Test style the agent writes |
+Interactive OpenAPI docs at `/docs`. Optional `X-API-Key` (localhost exempt by default).
+
+| Method | Path | Purpose |
 | --- | --- | --- |
-| Python | `python:3.11-slim` | `def test_x(): assert ...` |
-| JavaScript | `node:22-slim` | `test("x", () => assert.strictEqual(...))` |
-| TypeScript | `node:22-slim` | same as JavaScript (types are stripped) |
-| Java | `eclipse-temurin:21-jdk` | `public static void testX()` with `Check.eq(...)` |
-| Go | `golang:1.23` | standard `func TestX(t *testing.T)` |
-| Ruby | `ruby:3.3-slim` | `test "x" do assert_equal ... end` |
-| PHP | `php:8.3-cli` | `test('x', function () { assert_equal(...); })` |
-| C | `gcc:14` | `TEST(x) { CHECK_EQ_INT(...); }` |
-| C++ | `gcc:14` | `TEST(x) { CHECK(...); }` (exceptions count as failures) |
+| POST | `/api/reviews` | Submit a review (queued) → `{id}` |
+| POST | `/api/estimate` | Agents, model calls and time estimate before running |
+| GET | `/api/reviews/{id}/events` | Live progress (server-sent events) |
+| GET | `/api/reviews/{id}/status` · `POST …/cancel` · `POST …/rerun` · `DELETE /api/reviews/{id}` | Job control |
+| GET | `/api/reviews` · `/api/reviews/{id}` | History (search, filters) and full result |
+| GET | `/api/reviews/{id}/findings` · `/api/findings` | Findings with filters (severity, status, category) |
+| GET | `/api/reviews/{id}/tests` · `/agents` | Sandbox results; per-agent model, time, tokens, fallbacks |
+| GET / POST | `/api/reviews/{id}/fixes` · `…/fixes/{fix_id}/approve` · `…/reject` · `…/approvals` | Patches with regression evidence; decisions (never write to a repo) |
+| GET | `/api/reviews/{id}/report?format=json\|md\|html\|sarif\|pdf` | Export |
+| POST / GET | `/api/reviews/{id}/findings/{fid}/feedback` · `…/feedback/missed` · `/api/feedback` · `/api/feedback/export` | Human feedback |
+| GET | `/api/health` · `/api/healthz` · `/api/ready` · `/api/resources` · `/api/metrics` · `/api/queue` · `/api/audit` | System |
+| GET | `/metrics` | Prometheus |
+| POST | `/webhook` | GitHub App (HMAC signature checked, delivery dedup) |
 
-Other languages (Rust, C#, Kotlin, Swift and more) are still fully reviewed. Only the test run is skipped, and the agent graph shows the reason.
+## Screenshots
 
-Each test has its own 3-second limit, so an infinite loop fails that test instead of hanging the review. Crashes (division by zero, null access, segfaults, panics) are reported as failures with the line number. Code that needs a library the sandbox doesn't have is labeled "environment problem, not a bug", so the critic does not report it.
+Captured with Playwright (`scripts/ui_smoke.py`) against the real server and pipeline, using the scripted stub model
+(`scripts/demo_stub.py`) — the model names in the header read `stub-*` and the sandbox is `local`. Static analysis,
+verifier, sandbox runs, fixes and reports in these images are real; the model answers are scripted.
 
-## Using it
-
-### Web console
-Tabs: **Overview** (totals, severity distribution, times, test pass rate, tokens, fix verification rate, live
-resources), **Code Review**, **Security Center** (verified security findings with CWE/OWASP), **Test Center**
-(outcomes, stdout/stderr, exit code, duration), **Fix Center** (side-by-side and unified diff, before/after tests,
-approve/reject), **Agent Monitoring** (model per agent, time, queue wait, tokens, fallbacks, errors, peak RAM/VRAM)
-and **History** (search, filter, compare, export, re-run). Every review exports as **JSON, Markdown, HTML, SARIF 2.1.0
-or PDF** (`GET /api/reviews/{id}/report?format=...`).
-- Paste or **upload** a file and press **Run review** (Ctrl + Enter). Filter findings by severity and confidence.
-- Watch the **agent graph** and the **live trace** as each agent works.
-- Each comment shows **evidence** and a **suggested fix**. **Apply fix** edits the code in place. **Re-run on fixed code** reviews it again.
-- The **Fixes** card lists each patch as a unified diff with its status (**verified**, **unverified** or
-  **failed**), the evidence (which failing test now passes, any new finding or broken test), the regression risk and
-  the number of attempts. **Approve** / **Reject** records your decision (API: `GET /api/reviews/{id}/fixes`,
-  `POST /api/reviews/{id}/fixes/{fix_id}/approve|reject`). Approval never writes to your repository.
-- **Repo folder** (optional): point at a local repo to give the agents related code through RAG.
-- **History** keeps every review (SQLite by default, Postgres optional). Reviews are queued and run one at a time
-  by default; the full REST API (findings, tests, fixes, approvals, feedback, metrics, readiness) is listed at `/docs`
-  and in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#5-backend-and-api).
-
-### Command line
-```bash
-python cli.py path/to/file.py
-python cli.py path/to/file.py --repo .     # with RAG context
-python cli.py path/to/file.py --json       # JSON output
-python cli.py $(git diff --name-only origin/main) --static-only --fail-on high   # CI quality gate, no model
-python cli.py app.py --report pdf --output review.pdf   # report: json | md | html | sarif | pdf
-```
-
-Exit code 1 means the quality gate blocked: a **verified** finding (tool- or test-proven) at or above `--fail-on`
-(default `GATE_SEVERITY=high`; `none` never blocks). Unverified AI claims never fail the gate.
-
-### GitHub App (reviews every pull request)
-1. Expose your local server: go to https://smee.io, start a channel, then run
-   `npx smee-client --url https://smee.io/YOUR_CHANNEL --target http://localhost:8000/webhook`
-2. GitHub → Settings → Developer settings → GitHub Apps → **New GitHub App**
-   - Webhook URL: your smee URL. Webhook secret: a long random string.
-   - Repository permissions: **Pull requests: Read & write**, **Contents: Read-only**; optional **Checks: Read & write**
-     (check run with the quality gate) or **Commit statuses: Read & write** (fallback). Nothing else is needed.
-   - Subscribe to: **Pull request**
-3. Create it, **generate a private key** (save as `private-key.pem` in the project folder), and **install** it on a repo.
-4. In `.env` set `GITHUB_APP_ID`, `GITHUB_PRIVATE_KEY_PATH=./private-key.pem`, `GITHUB_WEBHOOK_SECRET`, then restart.
-
-Open a PR. The bot fetches the PR commit, queues one review per changed file (up to 5, same queue as the web UI, so
-only one review uses the GPU at a time), keeps findings on **changed lines** (`PR_REVIEW_SCOPE=changed`), and posts
-inline comments with GitHub **suggestion blocks**. On later pushes it adds only comments that are not already on the PR
-and **edits its one summary comment** instead of adding another. Redelivered webhooks (`X-GitHub-Delivery`) and a
-second event for the same commit are ignored. A check run (or commit status) reports the quality gate. The bot never
-approves, merges or pushes. Details: [docs/CI_AND_GITHUB.md](docs/CI_AND_GITHUB.md).
-
-## Evaluation
-
-`evals/` has 12 files with 33 planted bugs (logic, security, performance, quality), clean files to measure false alarms, and **traps**: correct code that weak reviewers wrongly flag (a parameterized query called "SQL injection", a loop of numbers called "sensitive data"). Hitting a trap counts as a **hallucination**.
-
-```bash
-python evals/run_evals.py              # full pipeline
-python evals/run_evals.py --compare    # full vs no-critic vs single-agent vs static-only
-```
-A comment counts as correct only if it is within 2 lines of a planted bug **and** talks about that issue.
-
-Measured without any model (deterministic, reproducible):
-
-| Mode | Recall | Precision | Hallucinations | False alarms on clean files |
-| --- | ---: | ---: | ---: | ---: |
-| static-only | 79% | 86% | 0 | 1 |
-
-**Run the full pipeline on your machine and add your numbers:**
-
-| Mode | Recall | Precision | F1 | Hallucinations | False alarms on clean files | Avg s/file |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| full | _run it_ | | | | | |
-| no-critic | | | | | | |
-| single | | | | | | |
-
-The `bank_service` case reproduces a real failed run (10 target issues, 2 traps). A replay of that run, with the AI making the same mistakes, is part of the test suite: the final review finds 10/10 issues with 0 hallucinations, and all 4 failing tests are attached as proof.
-
-## Speed and memory
-
-Each agent gets a model by task difficulty: 1.5B for planning and judging, 3B for everyday analysis, 7B only for test
-writing, fixes and security review of risky code (details in [docs/HARDWARE_PROFILE.md](docs/HARDWARE_PROFILE.md)).
-By default one model call runs at a time, calls are grouped by model, the previous model is unloaded before another
-loads, the context starts at 4096 tokens, and out-of-memory errors fall back to a smaller model (logged, never hidden).
-Repeated prompts and unchanged files come from a cache. Live CPU/RAM/GPU/VRAM is shown in the header and saved per review.
-
-On a bigger GPU, raise `LLM_MAX_CONCURRENCY` and `OLLAMA_NUM_PARALLEL` to run agents in parallel.
-
-## Configuration
-
-Everything is in `.env` (see `.env.example`):
-
-| Setting | Default | What it does |
-| --- | --- | --- |
-| `LLM_PROVIDER` | `ollama` | `ollama` (local, free), `openai` (any OpenAI-compatible API), `anthropic` or `gemini` |
-| `ALLOW_HOSTED_CODE` | `false` | Explicit opt-in before code is sent to a hosted provider (reviews refuse to start without it) |
-| `LLM_FALLBACK_PROVIDER` | — | Second provider used when the first fails, e.g. `ollama` behind a hosted API |
-| `LLM_RETRIES`, `LLM_RETRY_MAX_WAIT` | `2`, `30` | Bounded retries for hosted calls; longest `Retry-After` honoured |
-| `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENAI_API_KEY` | — | Keys (only in `.env`; sent in headers, redacted from logs, never returned by the API) |
-| `<PROVIDER>_MODEL_<TIER>` | see `.env.example` | What small / medium / large mean for that provider |
-| `MODEL_SMALL`, `MODEL_MEDIUM`, `MODEL_LARGE` | 1.5B, 3B, 7B | What each routing tier means |
-| `MODEL_<AGENT>` / `ROUTE_<MODE>_<AGENT>` | — | Pin an agent to a model, or change its tier (agents: planner, single, bug, security, performance, tests, critic, judge, fix) |
-| `LLM_MAX_CONCURRENCY` | `1` | Model calls at the same time |
-| `LLM_CTX_START`, `LLM_NUM_CTX`, `LLM_NUM_CTX_LARGE` | 4096, 8192, 8192 | Context start and caps |
-| `OLLAMA_KEEP_ALIVE`, `OLLAMA_KEEP_ALIVE_LARGE` | `5m`, `2m` | How long models stay loaded |
-| `MODEL_FALLBACK`, `MIN_FREE_RAM_GB_LARGE`, `MIN_FREE_VRAM_MB` | on, 4, 300 | Smaller model on OOM or low memory |
-| `LLM_CACHE`, `REVIEW_CACHE` | on | Reuse answers / whole reviews |
-| `SANDBOX_MODE` | `docker` | `docker` (isolated), `local` (your own trusted code only), `off` |
-| `SANDBOX_MEMORY`, `SANDBOX_CPUS` | `512m`, `1` | Test container limits |
-| `SANDBOX_TMPFS`, `SANDBOX_MAX_FILE_MB`, `SANDBOX_MAX_OUTPUT_KB` | `256m`, `50`, `200` | Artifact limits: writable /tmp size, largest file, captured output |
-| `SANDBOX_SECCOMP` | `default` | Docker's default seccomp profile, or a path to a stricter JSON profile (`unconfined` is refused) |
-| `RAG_ENABLED`, `RAG_TOP_K` | `true`, `4` | Repo context retrieval |
-| `REPO_CONTEXT_CHARS` | `6000` | Budget for cross-file context in prompts (about 1,500 tokens) |
-| `REPO_INDEX_TREE_SITTER` | `true` | Use tree-sitter for JS/TS/Go/Java when `tree-sitter-language-pack` is installed (regex otherwise) |
-| `FIX_MAX_FINDINGS`, `FIX_MAX_ITERATIONS` | `3`, `3` | Verified findings that get a patch, and attempts per patch |
-| `QUALITY_MAX_CC`, `QUALITY_MIN_MI`, `QUALITY_MAX_FUNC_LINES` | `10`, `20`, `60` | Code-quality thresholds |
-| `DB_PATH` / `DATABASE_URL` | `data/reviews.db` / — | SQLite file, or a Postgres URL (`postgresql+psycopg://...`, needs `psycopg[binary]`) |
-| `DB_AUTO_MIGRATE` | `true` | Run Alembic migrations on first use (`alembic upgrade head` by hand otherwise) |
-| `JOB_BACKEND`, `REVIEW_WORKERS`, `JOB_MAX_QUEUE` | `inprocess`, `1`, `50` | Review queue; `redis` (+ `REDIS_URL`, `python -m app.worker`) is optional |
-| `API_KEYS`, `AUTH_LOCALHOST_BYPASS` | —, `true` | Optional API keys (`X-API-Key`); this machine needs none by default |
-| `RATE_LIMIT_PER_MINUTE`, `RATE_LIMIT_REVIEWS_PER_MINUTE` | `300`, `20` | Per-client limits (0 = off) |
-| `RETENTION_DAYS` | `0` | Delete reviews older than this at startup (0 = keep) |
-| `GATE_SEVERITY` | `high` | Quality gate threshold for verified findings (`none` = never block) |
-| `PR_REVIEW_SCOPE`, `PR_REVIEW_TIMEOUT`, `GITHUB_CHECK_RUNS` | `changed`, `3600`, `true` | PR bot: changed lines or whole file, wait limit, check run / commit status |
-
-A fast hosted demo with a free tier, for example Groq:
-```
-LLM_PROVIDER=openai
-OPENAI_BASE_URL=https://api.groq.com/openai/v1
-OPENAI_API_KEY=...
-MODEL_DEFAULT=llama-3.3-70b-versatile   # used for every tier unless MODEL_SMALL/MEDIUM/LARGE are set
-RAG_ENABLED=false
-```
-
-## Project structure
-
-```
-app/            FastAPI server: routers (app/api), job queue, SQLAlchemy store + Alembic (migrations/), auth, GitHub webhook
-core/graph.py   LangGraph pipeline (nodes, fan-out/fan-in, cancel, timings)
-core/prompts.py Prompts for every agent
-core/llm.py     Ollama + OpenAI-compatible clients with schema validation, retries, timing (queue vs generate)
-core/static.py  Ruff, Bandit, Semgrep and built-in rules (deterministic findings)
-core/verify.py  Evidence verifier, protected facts, test-to-finding linking, verified summary
-core/rag.py     AST chunking, embeddings with cache, hybrid retrieval
-core/sandbox.py Test runner for 9 languages: Docker or local, limits, timeouts, result parsing
-sandbox/        Test harnesses that run inside the sandbox (one per language)
-web/            Web console (plain HTML/CSS/JS, no build step)
-evals/          Dataset with planted bugs + scoring script
-tests/          49 tests: graph, parallelism, sandbox in 9 languages, static analysis, verifier, bad-run replay, RAG, API, webhook, evals
-cli.py          Command-line reviewer
-```
-
-## Tests
-
-```bash
-pytest -q
-```
-Tests use a stand-in model, so they run in seconds without Ollama. CI runs them on every push.
-
-## Security notes
-- The webhook checks GitHub's HMAC signature. The app token is read-only for code.
-- AI-written tests run in a container with **no network**, limited memory, CPU and processes, and a read-only file system.
-- Secrets are never committed (`.env` and `*.pem` are git-ignored), and secret-like environment variables are not passed to local test runs.
-
-## Troubleshooting
-
-| Message | Fix |
+| | |
 | --- | --- |
-| "Ollama is not reachable" | Open the Ollama app, or run `ollama serve` |
-| "Missing models" | Run the `ollama pull ...` command shown in the bar |
-| Reviews are slow | Use a smaller model for planner/tests (`MODEL_PLANNER=qwen2.5-coder:3b`), set `OLLAMA_NUM_PARALLEL=4`, or use a hosted provider |
-| Sandbox shows `local` | Start Docker Desktop to get the isolated sandbox |
-| "No tests for go, c, ..." | Start Docker Desktop (and pull the images above), or install that language's tools |
-| Tests show "load file: ModuleNotFoundError" | The file imports a package that isn't in the sandbox image; the critic treats this as an environment issue, not a bug |
+| ![Review results](docs/screenshots/02-review-results.png) Review summary, tool status, verified fixes | ![Agent monitoring](docs/screenshots/15-agents.png) Agent graph with the model per agent |
+| ![Security center](docs/screenshots/12-security.png) Security Center (verified findings, CWE/OWASP) | ![Fix center](docs/screenshots/14-fixes.png) Fix Center (diff, before/after tests, approve/reject) |
+| ![Test center](docs/screenshots/13-tests.png) Test Center (sandbox outcomes) | ![Overview](docs/screenshots/10-overview.png) Overview |
+
+More: [inline findings with evidence](docs/screenshots/03-findings.png) ·
+[rejected claims](docs/screenshots/04-rejected.png) · [submit](docs/screenshots/01-submit.png) ·
+[history](docs/screenshots/16-history.png).
+
+## Example review
+
+Excerpt of the Markdown report for the Python sample (`orders.py`) from the stub-model run above. The second "SQL
+injection" is a planted hallucination by the stub; the verifier rejected it because there is no SQL on that line.
+
+```text
+Merge risk: critical · standard mode · 7 findings (7 verified, 0 unverified) · rejected 2 · tests 1/3 passed · fixes verified 3/3
+
+critical  SQL injection in find_order        L12-13  supported · CWE-89 · A03:2021      Security
+high      Hard-coded live API key            L4      supported · CWE-798 · A07:2021     Security
+medium    Crash on empty order list          L8      confirmed · CWE-369 (failing test test_average_order_empty)
+medium    Returns lowest spenders, not top   L27     confirmed (failing test test_top_customers_returns_biggest_spender)
+low       Unused import 'os' / 'sqlite3'     L1, L2  confirmed · ruff:F401
+info      Missing type hints                 L7      confirmed · ruff:ANN
+
+Rejected: "SQL injection in apply_discount" (Security) — Verifier: no SQL statement on or near these lines
+Fix FX-… verified: failing test now passes (test_average_order_empty); no new findings, no broken tests
+```
+
+## Benchmark
+
+### Methodology
+
+- **Dataset:** 64 hand-labelled files (29 Python, 11 JavaScript, 8 TypeScript, 7 Java, 9 Go), 95 labelled problems,
+  20 **traps** (correct code weak reviewers flag, e.g. parameterized SQL), 11 clean files, 5 prompt-injection cases,
+  multi-file cases and wrong generated tests. Split: 44 dev / 20 **held-out** (never used to tune rules or prompts).
+- **Scoring:** a comment is correct only if it overlaps the labelled lines (±2) **and** names the issue; a comment on a
+  trap is a **hallucination**; comments on clean files are false alarms. Also: severity and line accuracy, injection
+  followed, test validity, patch success, regression rate, P50/P95 latency, tokens, cost, tool versions and hardware.
+- **Configurations:** `static-only`, `single`, `multi-agent-noverify`, `hybrid`, `hybrid+rag`,
+  `hybrid+verify+remediation`; per model: 1.5B, 3B, 7B, routed. Command: `python evals/run_evals.py --configs all`
+  (Windows: `scripts\benchmark.ps1`).
+
+### Actual results
+
+Measured 2026-12-07 in the cloud build environment, **no model** (Linux x86_64, 2 CPUs; ruff 0.16.9, bandit 1.9.4,
+semgrep 1.188.0). Source: [docs/BENCHMARK_BASELINE.md](docs/BENCHMARK_BASELINE.md).
+
+| Configuration | Cases | Recall | Precision | F1 | Hallucinations | Clean-file FPs | Injection followed | P50 s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| static-only · all | 64 | 45% | 79% | 0.57 | 1 | 4 | 0/5 | 1.84 |
+| static-only · dev | 44 | 51% | 81% | 0.62 | 0 | 2 | 0/3 | 0.43 |
+| static-only · held-out | 20 | 25% | 62% | 0.36 | 1 | 2 | 0/2 | 1.93 |
+| static-only · original 12 files (CI gate) | 12 | 82% | 84% | 0.83 | 0 | 1 | — | — |
+
+| Configuration | Status |
+| --- | --- |
+| single · multi-agent-noverify · hybrid · hybrid+rag · hybrid+verify+remediation | **pending — needs a laptop run with Ollama** |
+| per model 1.5B / 3B / 7B / routed (accuracy, latency, peak RAM/VRAM) | **pending — needs a laptop run with Ollama** |
+
+What the static numbers say: the deterministic layer is precise on injection, secrets, unsafe eval/deserialisation and
+some performance patterns, but catches almost none of the concurrency, auth-logic, financial or wrong-test problems
+(Java 11%, TypeScript 9% recall). That gap is what the model agents are for, and what the pending runs will quantify.
+
+Earlier real-model runs reported by the user (7B, *before* the hardware optimisation): 255 s / 7,111 tokens on a
+46-line file; 433 s / 15,021 tokens on a 132-line file. A new measurement is pending.
+
+## Security architecture
+
+- **Untrusted code never runs on the host by default:** `SANDBOX_MODE=docker`; containers have no network, read-only
+  root, tmpfs `/tmp` (size-limited), 512 MB / 1 CPU / 256 pids, `--cap-drop ALL`, `no-new-privileges`, default
+  seccomp (`unconfined` refused), file-size and output caps. Without Docker, tests are skipped, not run locally.
+- **Repository content is untrusted:** prompts label code and retrieved context as data; prompt-injection cases are
+  in the benchmark (0/5 followed in static-only); secret files (`.env`, keys, private-key blocks) are never indexed.
+- **No autonomous changes:** fixes are applied only to an in-memory copy; approval records a decision; the GitHub bot
+  posts COMMENT reviews only and never approves, merges or pushes.
+- **Secrets:** only in `.env` (git-ignored); sent in headers; redacted from logs and errors; `/api/health` reports
+  booleans only; hosted providers need `ALLOW_HOSTED_CODE=true`.
+- **API:** optional API keys, per-client rate limits, input size limits, audit log; webhook HMAC + delivery dedup.
+- **Supply chain:** pinned lockfile, bandit + pip-audit in CI.
+
+Threat model and sandbox details: [docs/SECURITY.md](docs/SECURITY.md).
+
+## Known limitations
+
+- **No real-model numbers yet** for any model configuration (needs the laptop run above); model fix quality and the
+  benefit of cross-file context are unmeasured.
+- Docker sandbox, Compose services, Grafana and the GPU profile have not been run in a container here (the cloud build
+  environment had no usable Docker registry); CI builds the image and checks compose configs.
+- PowerShell scripts were written but never executed on Windows.
+- The PR bot is tested with fake PyGithub objects; no real GitHub App installation has been exercised.
+- Static coverage for Java and TypeScript is low; concurrency and business-logic bugs depend on the models.
+- Rate limits are per process (not shared through Redis); no user accounts / repository management; no pgvector.
+- 7B always spills to CPU on a 4 GB GPU and is the slowest tier by design.
+
+## Roadmap
+
+1. Laptop benchmark: six configurations + per-model table, filled into this README.
+2. Use held-out results to tune routing (e.g. whether 3B is enough for the security agent on risky code).
+3. Repository Intelligence tab (file tree, dependency graph) in the dashboard.
+4. Shared (Redis) rate limiting, user accounts, pgvector for large repositories.
+5. More static coverage for Java/TypeScript (SpotBugs / typescript-eslint security rules).
+
+## Contributing
+
+1. `pip install -r requirements.txt -r requirements-dev.txt`
+2. `ruff check .` and `pytest -q` must pass (tests use stand-in models; no Ollama needed).
+3. Behaviour changes need a test; benchmark changes need the numbers re-run — never edited by hand.
+4. Keep the hardware defaults (`LLM_MAX_CONCURRENCY=1`, app-only compose) unless the change is behind a setting.
+5. If `requirements.txt` changes, regenerate `requirements.lock` (`uv pip compile --universal`).
+
+Project structure: `app/` (API, jobs, storage, GitHub), `core/` (pipeline, agents, routing, static, verifier,
+sandbox, fixes, reports), `sandbox/` (per-language harnesses), `web/` (dashboard), `evals/` (dataset + scorer),
+`scripts/` (setup / run / benchmark / demo), `deploy/` (Prometheus, Grafana), `migrations/` (Alembic), `tests/`.
 
 ## License
-MIT
+
+[MIT](LICENSE) © 2026 Vishnu Dukanam

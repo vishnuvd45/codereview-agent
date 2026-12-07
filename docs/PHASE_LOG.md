@@ -131,7 +131,8 @@ Postgres, Redis, Ollama, Prometheus, Grafana; CPU/GPU profiles).
 
 Starting state: 152 passed, 3 skipped (Redis/Postgres servers not set, tree-sitter optional); nothing left unfinished
 from Day 2 (the lint fix from PR #1 was already merged). Each phase was committed and pushed separately; CI was green
-on Phases 10, 11 and 12 (Phase 13 CI was still running when this log was written; see the commit's checks).
+on all four phase commits and on the log commit (GitHub Actions run 47776648840 for Phase 13: Docker image built from
+requirements.lock, metrics smoke check and `docker compose config` for every profile passed).
 
 | Phase | Commit | Delivered |
 | --- | --- | --- |
@@ -189,4 +190,4 @@ now defaults to the `hybrid` pipeline and takes `-Configs`, `-Split`, `-NoModel`
 added, Mermaid diagrams, screenshot list, 3-5 minute demo script, resume description, interview preparation), then
 Phases 15/16 (standards audit: type hints, ruff, dependency pinning — regenerate `requirements.lock` if requirements
 change —, bounded retries, unsafe defaults; final full regression; update every doc with measured results and the
-remaining limitations). Check the Phase 13 CI run (docker build from the lock + compose config) first.
+remaining limitations).

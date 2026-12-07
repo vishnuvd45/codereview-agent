@@ -70,6 +70,8 @@ Run once, then restart Ollama: `scripts\ollama-env.ps1`
   the old file, and restarts WSL.
 - Test sandbox containers: 512 MB, 1 CPU, 256 processes, no network, read-only (`SANDBOX_MEMORY`, `SANDBOX_CPUS`).
 - Ollama runs natively on Windows (it needs the GPU); only the sandbox uses Docker.
+- Optional containers (Postgres, Redis, worker, Prometheus, Grafana, containerised Ollama) are Compose profiles with
+  memory limits; the default Compose start is the app alone (1 GB). Budget table: [DEPLOYMENT.md](DEPLOYMENT.md).
 
 ## Expected behaviour (to be confirmed by benchmark)
 

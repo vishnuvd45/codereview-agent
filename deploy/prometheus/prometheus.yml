@@ -1,0 +1,15 @@
+# Scrapes the app (and the worker of the "full" profile). Profile: monitoring.
+global:
+  scrape_interval: 15s
+  evaluation_interval: 30s
+scrape_configs:
+  - job_name: codereview-agent
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["app:8000"]
+        labels: { component: api }
+  - job_name: codereview-worker
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["worker:9101"]   # only up with --profile full; shows as down otherwise
+        labels: { component: worker }

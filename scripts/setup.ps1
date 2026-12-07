@@ -1,5 +1,7 @@
 # One-time setup on Windows. Run from the repo folder:
-#   powershell -ExecutionPolicy Bypass -File scripts\setup.ps1
+#   powershell -ExecutionPolicy Bypass -File scripts\setup.ps1             # pinned versions (requirements.lock)
+#   powershell -ExecutionPolicy Bypass -File scripts\setup.ps1 -Unpinned   # newest versions allowed by requirements.txt
+param([switch]$Unpinned)
 $ErrorActionPreference = "Stop"
 Set-Location (Split-Path $PSScriptRoot -Parent)
 
@@ -10,7 +12,8 @@ python --version
 
 if (-not (Test-Path .venv)) { python -m venv .venv }
 & .\.venv\Scripts\python.exe -m pip install --upgrade pip -q
-& .\.venv\Scripts\python.exe -m pip install -r requirements.txt -q
+if ($Unpinned) { & .\.venv\Scripts\python.exe -m pip install -r requirements.txt -q }
+else { & .\.venv\Scripts\python.exe -m pip install -r requirements.lock -q }
 Write-Host "Packages installed in .venv" -ForegroundColor Green
 
 if (-not (Test-Path .env)) { Copy-Item .env.example .env; Write-Host "Created .env from .env.example" }

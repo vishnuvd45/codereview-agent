@@ -94,12 +94,21 @@ jobs:
       - uses: actions/checkout@v4
       - name: build the server image
         run: docker build -t codereview-agent:ci .
-      - name: smoke test (liveness and readiness)
+      - name: smoke test (liveness, readiness, Prometheus metrics)
         run: |
           docker run -d --name cra -p 8000:8000 codereview-agent:ci
           for i in $(seq 1 30); do curl -fs localhost:8000/api/healthz && break; sleep 1; done
           curl -fs localhost:8000/api/ready
+          curl -fs localhost:8000/metrics | grep -q cra_review_requests_total
           docker rm -f cra
+      - name: compose files are valid (default and every optional profile)
+        run: |
+          cp deploy/full.env.example "$RUNNER_TEMP/full.env"
+          docker compose config --quiet
+          docker compose --profile monitoring config --quiet
+          docker compose --env-file "$RUNNER_TEMP/full.env" --profile full config --quiet
+          docker compose --profile ollama-cpu config --quiet
+          docker compose --profile ollama-gpu config --quiet
 
   benchmark:
     runs-on: ubuntu-latest

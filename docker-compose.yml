@@ -1,20 +1,226 @@
-# Optional: runs the web app in a container. Ollama keeps running natively on Windows (it uses the GPU there).
-# Most people should run the app natively (scripts/run.ps1); this file is for a clean, isolated install.
+# CodeReview Agent — Docker Compose
+#
+# DEFAULT (lightweight, fits a 4 GB WSL2 budget): only the app container. SQLite file in ./data, in-process review
+# queue, generated tests run inside the app container, Ollama runs NATIVELY on the host (it needs the GPU there).
+#   docker compose up -d --build                        # app only, ~1 GB limit
+#
+# OPTIONAL PROFILES (each service has a memory limit; see docs/DEPLOYMENT.md for the budget table):
+#   --profile full         Postgres + Redis + a separate review worker. Use with the full env file:
+#                          docker compose --env-file deploy/full.env --profile full up -d --build
+#   --profile monitoring   Prometheus + Grafana with a provisioned dashboard (http://127.0.0.1:3000)
+#   --profile ollama-cpu   Ollama in a container, CPU only (slow; 1.5B/3B only within 4 GB). Set OLLAMA_BASE_URL=http://ollama:11434
+#   --profile ollama-gpu   Ollama in a container with the NVIDIA GPU (needs the NVIDIA container toolkit / Docker Desktop GPU support)
+# Profiles combine: docker compose --env-file deploy/full.env --profile full --profile monitoring up -d
+#
+# All ports are bound to 127.0.0.1 only. Change POSTGRES_PASSWORD and GRAFANA_ADMIN_PASSWORD before using the
+# optional services anywhere but your own machine (never commit real secrets).
+
+x-app-env: &app-env
+  OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+  SANDBOX_MODE: local          # the container itself is the sandbox boundary here
+  LLM_MAX_CONCURRENCY: "1"     # one model call at a time (4 GB GPU)
+  LOG_FORMAT: json
+  DATABASE_URL: ${DATABASE_URL:-}          # empty = SQLite in ./data
+  JOB_BACKEND: ${JOB_BACKEND:-inprocess}   # inprocess (default) | redis (profile full)
+  REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+  REDIS_WORKERS_IN_API: ${REDIS_WORKERS_IN_API:-true}
+
 services:
   app:
     build: .
+    image: codereview-agent:local
     ports:
       - "127.0.0.1:8000:8000"   # only reachable from this machine
-    env_file: .env
-    environment:
-      OLLAMA_BASE_URL: http://host.docker.internal:11434
-      SANDBOX_MODE: local       # the container itself is the sandbox boundary here
-      LLM_MAX_CONCURRENCY: "1"
+    env_file:
+      - path: .env
+        required: false
+    environment: *app-env
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
       - ./data:/app/data
-    mem_limit: 1g               # the app itself is light; models live in Ollama, outside this container
+    mem_limit: 1g               # the app is light; models live in Ollama, outside this container
     cpus: 2
     pids_limit: 256
-    restart: "no"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/readyz', timeout=4)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    depends_on:
+      postgres: { condition: service_healthy, required: false }
+      redis: { condition: service_healthy, required: false }
+
+  # ---------------------------------------------------------------- profile: full
+  worker:
+    profiles: ["full"]
+    image: codereview-agent:local
+    build: .
+    command: ["python", "-m", "app.worker"]
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      <<: *app-env
+      WORKER_METRICS_PORT: "9101"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ./data:/app/data
+    mem_limit: 1g
+    cpus: 2
+    pids_limit: 256
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:9101/metrics', timeout=4)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+
+  postgres:
+    profiles: ["full"]
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: cra
+      POSTGRES_USER: cra
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me-local-only}
+    command: ["postgres", "-c", "shared_buffers=64MB", "-c", "max_connections=30", "-c", "work_mem=4MB"]
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    mem_limit: 256m
+    cpus: 1
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U cra -d cra"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    profiles: ["full"]
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "64mb", "--maxmemory-policy", "noeviction"]
+    volumes:
+      - redisdata:/data
+    mem_limit: 128m
+    cpus: 0.5
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  # ---------------------------------------------------------------- profile: monitoring
+  prometheus:
+    profiles: ["monitoring"]
+    image: prom/prometheus:v2.55.1
+    command: ["--config.file=/etc/prometheus/prometheus.yml", "--storage.tsdb.retention.time=7d",
+              "--storage.tsdb.retention.size=512MB"]
+    volumes:
+      - ./deploy/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - promdata:/prometheus
+    ports:
+      - "127.0.0.1:9090:9090"
+    mem_limit: 256m
+    cpus: 0.5
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:9090/-/healthy"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  grafana:
+    profiles: ["monitoring"]
+    image: grafana/grafana:11.3.0
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-change-me-local-only}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+    volumes:
+      - ./deploy/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./deploy/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafanadata:/var/lib/grafana
+    ports:
+      - "127.0.0.1:3000:3000"
+    mem_limit: 256m
+    cpus: 0.5
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:3000/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    depends_on:
+      prometheus: { condition: service_started }
+
+  # ---------------------------------------------------------------- profiles: ollama-cpu / ollama-gpu
+  # On the 4 GB laptop the recommended setup is NATIVE Ollama on Windows (default above). A containerised Ollama
+  # lives inside the WSL2 memory budget: the 7B model (~4.7 GB) does not fit in 4 GB; use 1.5B/3B or raise
+  # scripts\wsl-config.ps1 -MemoryGB.
+  ollama-cpu:
+    profiles: ["ollama-cpu"]
+    image: ollama/ollama:0.5.7
+    environment: &ollama-env
+      OLLAMA_MAX_LOADED_MODELS: "1"
+      OLLAMA_NUM_PARALLEL: "1"
+      OLLAMA_FLASH_ATTENTION: "1"
+      OLLAMA_KV_CACHE_TYPE: q8_0
+      OLLAMA_KEEP_ALIVE: 5m
+    volumes:
+      - ollama:/root/.ollama
+    ports:
+      - "127.0.0.1:11435:11434"   # 11435 so it never clashes with a native Ollama on 11434
+    networks:
+      default:
+        aliases: [ollama]
+    mem_limit: ${OLLAMA_MEM_LIMIT:-3g}
+    cpus: ${OLLAMA_CPUS:-4}
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  ollama-gpu:
+    profiles: ["ollama-gpu"]
+    image: ollama/ollama:0.5.7
+    environment: *ollama-env
+    volumes:
+      - ollama:/root/.ollama
+    ports:
+      - "127.0.0.1:11435:11434"
+    networks:
+      default:
+        aliases: [ollama]
+    mem_limit: ${OLLAMA_MEM_LIMIT:-3g}
+    restart: unless-stopped
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+volumes:
+  pgdata:
+  redisdata:
+  promdata:
+  grafanadata:
+  ollama:

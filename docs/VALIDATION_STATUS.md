@@ -65,6 +65,11 @@ Last updated: 2026-12-07.
 | Six configurations (static-only, single, multi-agent-noverify, hybrid, hybrid+rag, hybrid+verify+remediation) | harness + ablation options tested with stub models; only static-only has real numbers | **pending — no model numbers yet** |
 | Feedback: correct / false positive / not useful / severity change / missed problem; stored with the review (Alembic 0003), metrics, audit | yes — API tests + headless Chromium against the real server with stub models (buttons, severity menu, missed-problem form, export download, no horizontal scroll at 390 px, all controls labelled) | pending |
 | Feedback export to candidate eval cases (`python -m evals.feedback_export`, `GET /api/feedback/export`), scored with `run_evals.py --dataset` | yes | pending |
+| Compose: lightweight default (app only) + profiles full / monitoring / ollama-cpu / ollama-gpu, mem_limit + health check on every service | `docker compose config` passes for every profile (Compose v5.7.1 in the cloud); YAML structure tests; **no container started** (no Docker daemon, image registry blocked) | pending (`scripts\compose.ps1`, then `docker stats --no-stream`) |
+| Grafana dashboard + Prometheus scrape config | every PromQL metric name checked against the real registry | pending (open http://127.0.0.1:3000) |
+| `requirements.lock` (universal, Python 3.11+) | installed into a fresh Python 3.11 venv; full suite passed | pending (Windows install with `scripts\setup.ps1`) |
+| `scripts/backup.py` (SQLite online backup + integrity check, prune; Postgres pg_dump via compose) | SQLite path tested; Postgres path not run | pending |
+| Windows `scripts\compose.ps1`, Linux/macOS `scripts/*.sh` | shell scripts: `bash -n` + `compose.sh --config` run; PowerShell written, not executed | pending |
 
 ## How to validate on the laptop
 

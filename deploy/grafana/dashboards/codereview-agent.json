@@ -1,0 +1,597 @@
+{
+  "uid": "cra-overview",
+  "title": "CodeReview Agent",
+  "tags": [
+    "codereview-agent"
+  ],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "30s",
+  "time": {
+    "from": "now-6h",
+    "to": "now"
+  },
+  "panels": [
+    {
+      "type": "stat",
+      "title": "Reviews finished (24h)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "cra-prometheus"
+      },
+      "description": "",
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 4,
+        "h": 4
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "cra-prometheus"
+          },
+          "refId": "A",
+          "expr": "sum(increase(cra_reviews_finished_total{status=\"done\"}[24h]))",
+          "legendFormat": ""
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "colorMode": "value",
+        "graphMode": "none"
+      },
+      "id": 1
+    },
+    {
+      "type": "stat",
+      "title": "Review errors (24h)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "cra-prometheus"
+      },
+      "description": "",
+      "gridPos": {
+        "x": 4,
+        "y": 0,
+        "w": 4,
+        "h": 4
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "cra-prometheus"
+          },
+          "refId": "A",
+          "expr": "sum(increase(cra_reviews_finished_total{status=\"error\"}[24h]))",
+          "legendFormat": ""
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "colorMode": "value",
+        "graphMode": "none"
+      },
+      "id": 2
+    },
+    {
+      "type": "stat",
+      "title": "Queue length",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "cra-prometheus"
+      },
+      "description": "",
+      "gridPos": {
+        "x": 8,
+        "y": 0,
+        "w": 4,
+        "h": 4
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "cra-prometheus"
+          },
+          "refId": "A",
+          "expr": "sum(cra_queue_length)",
+          "legendFormat": ""
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "colorMode": "value",
+        "graphMode": "none"
+      },
+      "id": 3
+    },
+    {
+      "type": "stat",
+      "title": "P95 review time (1h)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "cra-prometheus"
+      },
+      "description": "",
+      "gridPos": {
+        "x": 12,
+        "y": 0,
+        "w": 4,
+        "h": 4
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "cra-prometheus"
+          },
+          "refId": "A",
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(cra_review_duration_seconds_bucket[1h])))",
+          "legendFormat": ""
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "colorMode": "value",
+        "graphMode": "none"
+      },
+      "id": 4
+    },
+    {
+      "type": "stat",
+      "title": "Cache hit rate (24h)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "cra-prometheus"
+      },
+      "description": "",
+      "gridPos": {
+        "x": 16,
+        "y": 0,
+        "w": 4,
+        "h": 4
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "cra-prometheus"
+          },
+          "refId": "A",
+          "expr": "sum(increase(cra_cache_total{result=\"hit\"}[24h])) / clamp_min(sum(increase(cra_cache_total[24h])), 1)",
+          "legendFormat": ""
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "colorMode": "value",
+        "graphMode": "none"
+      },
+      "id": 5
+    },
+    {
+      "type": "stat",
+      "title": "Peak VRAM, last review",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "cra-prometheus"
+      },
+      "description": "",
+      "gridPos": {
+        "x": 20,
+        "y": 0,
+        "w": 4,
+        "h": 4
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "decmbytes"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "cra-prometheus"
+          },
+          "refId": "A",
+          "expr": "max(cra_review_peak_vram_mb)",
+          "legendFormat": ""
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "colorMode": "value",
+        "graphMode": "none"
+      },
+      "id": 6
+    },
+    {
+      "type": "timeseries",
+      "title": "Review latency P50 / P95",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "cra-prometheus"
+      },
+      "description": "",
+      "gridPos": {
+        "x": 0,
+        "y": 4,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "cra-prometheus"
+          },
+          "refId": "A",
+          "expr": "histogram_quantile(0.5, sum by (le) (rate(cra_review_duration_seconds_bucket[30m])))",
+          "legendFormat": "P50"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "cra-prometheus"
+          },
+          "refId": "B",
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(cra_review_duration_seconds_bucket[30m])))",
+          "legendFormat": "P95"
+        }
+      ],
+      "id": 7
+    },
+    {
+      "type": "timeseries",
+      "title": "Agent latency P95 by agent",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "cra-prometheus"
+      },
+      "description": "",
+      "gridPos": {
+        "x": 12,
+        "y": 4,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "cra-prometheus"
+          },
+          "refId": "A",
+          "expr": "histogram_quantile(0.95, sum by (le, agent) (rate(cra_agent_duration_seconds_bucket[30m])))",
+          "legendFormat": "{{agent}}"
+        }
+      ],
+      "id": 8
+    },
+    {
+      "type": "timeseries",
+      "title": "Tokens per minute by model",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "cra-prometheus"
+      },
+      "description": "",
+      "gridPos": {
+        "x": 0,
+        "y": 12,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "cra-prometheus"
+          },
+          "refId": "A",
+          "expr": "sum by (model, kind) (rate(cra_llm_tokens_total[5m])) * 60",
+          "legendFormat": "{{model}} {{kind}}"
+        }
+      ],
+      "id": 9
+    },
+    {
+      "type": "timeseries",
+      "title": "Model calls per agent (model per agent)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "cra-prometheus"
+      },
+      "description": "",
+      "gridPos": {
+        "x": 12,
+        "y": 12,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "cra-prometheus"
+          },
+          "refId": "A",
+          "expr": "sum by (role, model) (increase(cra_llm_calls_total[1h]))",
+          "legendFormat": "{{role}} \u2192 {{model}}"
+        }
+      ],
+      "id": 10
+    },
+    {
+      "type": "timeseries",
+      "title": "Fallbacks, retries, model switches",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "cra-prometheus"
+      },
+      "description": "",
+      "gridPos": {
+        "x": 0,
+        "y": 20,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "cra-prometheus"
+          },
+          "refId": "A",
+          "expr": "sum by (kind) (increase(cra_model_fallbacks_total[1h]))",
+          "legendFormat": "fallback {{kind}}"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "cra-prometheus"
+          },
+          "refId": "B",
+          "expr": "sum(increase(cra_llm_retries_total[1h]))",
+          "legendFormat": "retries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "cra-prometheus"
+          },
+          "refId": "C",
+          "expr": "sum(increase(cra_model_switches_total[1h]))",
+          "legendFormat": "model switches"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "cra-prometheus"
+          },
+          "refId": "D",
+          "expr": "sum(increase(cra_model_failures_total[1h]))",
+          "legendFormat": "model failures"
+        }
+      ],
+      "id": 11
+    },
+    {
+      "type": "timeseries",
+      "title": "Peak RAM / VRAM per review",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "cra-prometheus"
+      },
+      "description": "",
+      "gridPos": {
+        "x": 12,
+        "y": 20,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "decgbytes"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "cra-prometheus"
+          },
+          "refId": "A",
+          "expr": "cra_review_peak_ram_gb",
+          "legendFormat": "RAM GB (last review)"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "cra-prometheus"
+          },
+          "refId": "B",
+          "expr": "cra_review_peak_vram_mb / 1024",
+          "legendFormat": "VRAM GB (last review)"
+        }
+      ],
+      "id": 12
+    },
+    {
+      "type": "timeseries",
+      "title": "Sandbox runs and fixes",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "cra-prometheus"
+      },
+      "description": "",
+      "gridPos": {
+        "x": 0,
+        "y": 28,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "cra-prometheus"
+          },
+          "refId": "A",
+          "expr": "sum by (outcome) (increase(cra_sandbox_runs_total[1h]))",
+          "legendFormat": "sandbox {{outcome}}"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "cra-prometheus"
+          },
+          "refId": "B",
+          "expr": "sum by (status) (increase(cra_fixes_total[1h]))",
+          "legendFormat": "fix {{status}}"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "cra-prometheus"
+          },
+          "refId": "C",
+          "expr": "sum by (tool) (increase(cra_tool_failures_total[1h]))",
+          "legendFormat": "tool failed: {{tool}}"
+        }
+      ],
+      "id": 13
+    },
+    {
+      "type": "timeseries",
+      "title": "Feedback by verdict",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "cra-prometheus"
+      },
+      "description": "",
+      "gridPos": {
+        "x": 12,
+        "y": 28,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "cra-prometheus"
+          },
+          "refId": "A",
+          "expr": "sum by (verdict) (increase(cra_feedback_total[24h]))",
+          "legendFormat": "{{verdict}}"
+        }
+      ],
+      "id": 14
+    }
+  ],
+  "editable": false
+}

@@ -8,3 +8,5 @@ __pycache__/
 data/
 evals/results/
 evals/candidates/
+deploy/full.env
+backups/

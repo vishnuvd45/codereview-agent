@@ -111,3 +111,12 @@ def test_wider_span_is_kept_when_the_fix_replaces_exactly_those_lines():
                       message="oid is interpolated", fix=fix, status="unverified")]
     (f,) = verify.protect(critic, static, [], code)
     assert (f.line, f.end_line, f.fix, f.status, f.rule_id) == (2, 3, fix, "supported", "bandit:B608")
+
+
+def test_cli_refuses_an_empty_file(tmp_path, capsys):
+    """Laptop: Notepad saved user_service.py with 0 characters and the CLI printed 'Passed'."""
+    import cli
+    empty = tmp_path / "user_service.py"
+    empty.write_text("")
+    assert cli.main([str(empty), "--static-only"]) == 2
+    assert "File is empty" in capsys.readouterr().err

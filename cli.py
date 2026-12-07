@@ -82,6 +82,13 @@ def main(argv: list[str] | None = None) -> int:
     paths = [p for p in paths if p.is_file() and is_reviewable(p.name)]
     for p in missing:
         print(f"skipped (not found): {p}", file=sys.stderr)
+    empty = [p for p in paths if not p.read_text(encoding="utf-8", errors="replace").strip()]
+    if empty and len(args.files) == 1:   # an empty file must not "pass" the gate (laptop: Notepad saved 0 characters)
+        print(f"File is empty: {empty[0]} (nothing to review; save the code into it first)", file=sys.stderr)
+        return 2
+    for p in empty:
+        print(f"skipped (empty): {p}", file=sys.stderr)
+    paths = [p for p in paths if p not in empty]
 
     def emit(e):
         if args.json:

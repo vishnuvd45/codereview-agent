@@ -15,9 +15,10 @@ import hmac
 import threading
 import time
 from collections import defaultdict, deque
+from collections.abc import Awaitable, Callable
 
 from fastapi import Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 
 from app.config import get_settings
 
@@ -78,7 +79,7 @@ class RateLimiter:
 limiter = RateLimiter()
 
 
-async def auth_and_rate_limit(request: Request, call_next):
+async def auth_and_rate_limit(request: Request, call_next: Callable[[Request], Awaitable[Response]]) -> Response:
     path = request.url.path
     if not (path.startswith("/api/") or path == "/webhook"):
         return await call_next(request)

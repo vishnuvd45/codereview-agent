@@ -14,7 +14,7 @@ PR_ACTIONS = {"opened", "synchronize", "reopened", "ready_for_review"}
 
 
 @router.post("/webhook", summary="GitHub App pull-request events (signature checked)")
-async def webhook(request: Request, background: BackgroundTasks):
+async def webhook(request: Request, background: BackgroundTasks) -> dict:
     s = get_settings()
     if not s.github_enabled:
         raise HTTPException(503, "GitHub App is not configured (set GITHUB_APP_ID, key and webhook secret)")

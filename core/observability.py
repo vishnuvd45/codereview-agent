@@ -18,7 +18,7 @@ import os
 import re
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from typing import Any
 
 from prometheus_client import CollectorRegistry, Counter, Gauge, Histogram, generate_latest
@@ -130,7 +130,7 @@ _QUEUE = _QueueCollector()
 REGISTRY.register(_QUEUE)
 
 
-def set_queue_source(fn) -> None:
+def set_queue_source(fn: Callable[[], dict]) -> None:
     _QUEUE.source = fn
 
 

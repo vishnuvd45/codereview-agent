@@ -20,6 +20,7 @@ import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
+from typing import Any
 
 from core import cache
 from core.code_utils import is_reviewable, language_of
@@ -178,7 +179,8 @@ def _ts_callee(node, src: bytes) -> str | None:
     return None
 
 
-def parse_tree_sitter(path: str, source: str, sha: str, language: str, parser) -> FileIndex:
+def parse_tree_sitter(path: str, source: str, sha: str, language: str,
+                      parser: Any) -> FileIndex:  # parser: tree_sitter.Parser (optional dependency)
     fi = FileIndex(path=path, sha=sha, language=language, parser="tree-sitter")
     src = source.encode("utf-8")
     tree = parser.parse(src)

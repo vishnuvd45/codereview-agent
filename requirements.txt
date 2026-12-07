@@ -7,7 +7,7 @@ PyGithub>=2.4,<3
 numpy>=1.26
 psutil>=5.9
 python-dotenv>=1.0
-ruff>=0.6
+ruff==0.16.9               # pinned: lint results and the static benchmark depend on its rule set (same as CI)
 bandit>=1.7
 # optional, for extra rules in JS/TS/Java/Go/PHP (Linux, macOS or WSL): semgrep
 pytest>=8.0

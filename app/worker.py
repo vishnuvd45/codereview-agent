@@ -31,7 +31,7 @@ def main() -> None:
     q = RedisQueue(manager._work_id, s.redis_url, s.review_workers, s.job_max_queue, in_api=False)
     manager.use_queue(q)
     signal.signal(signal.SIGTERM, lambda *_: q.stop())
-    log.info("worker ready: %s, %d review(s) at a time", s.redis_url, s.review_workers)
+    log.info("worker ready: %s, %d review(s) at a time", obs.redact_text(s.redis_url), s.review_workers)
     q.start_workers()
     while not q._stop.wait(1):
         pass

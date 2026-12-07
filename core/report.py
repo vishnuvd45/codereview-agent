@@ -36,7 +36,7 @@ def area(f: dict) -> str:
     return "Bugs and correctness"
 
 
-def na(v, unit: str = "") -> str:
+def na(v: object, unit: str = "") -> str:
     return "n/a" if v is None or v == "" else f"{v}{unit}"
 
 

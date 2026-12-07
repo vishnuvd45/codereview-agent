@@ -58,7 +58,7 @@ class RunManager:
                 self._queue = InProcessQueue(self._work_id, s.review_workers, s.job_max_queue)
         return self._queue
 
-    def use_queue(self, q) -> None:
+    def use_queue(self, q: InProcessQueue | RedisQueue) -> None:
         """Tests and the standalone worker swap the queue implementation."""
         self._queue = q
 

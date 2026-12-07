@@ -19,6 +19,7 @@ import subprocess  # nosec B404
 import tempfile
 from collections.abc import Callable
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 from github import Auth, GithubIntegration
 from github.GithubException import GithubException
@@ -28,6 +29,12 @@ from core import gate
 from core.code_utils import is_reviewable
 from core.diff_utils import added_lines, commentable_lines
 from core.models import Finding, Review
+
+if TYPE_CHECKING:
+    from github.PullRequest import PullRequest
+    from github.Repository import Repository
+
+CheckHandle = tuple[str, Any] | None   # ("check", CheckRun) | ("status", sha) | None
 
 log = logging.getLogger(__name__)
 TAG = "<!-- codereview-agent -->"
@@ -100,7 +107,7 @@ def scope_to_changed(review: Review, patch: str) -> tuple[Review, int]:
     return out, len(review.findings) - len(keep)
 
 
-def existing_fingerprints(pr) -> set[str]:
+def existing_fingerprints(pr: PullRequest) -> set[str]:
     found: set[str] = set()
     try:
         for c in pr.get_review_comments():
@@ -145,7 +152,7 @@ def summary_body(reviews: list[Review], other: list[tuple[str, Finding]], inline
     return "\n".join(lines)
 
 
-def upsert_summary(pr, body: str) -> str:
+def upsert_summary(pr: PullRequest, body: str) -> str:
     """Edit the bot's existing summary comment instead of adding another one."""
     try:
         for c in pr.get_issue_comments():
@@ -160,7 +167,7 @@ def upsert_summary(pr, body: str) -> str:
 
 # ---------------- checks ----------------
 
-def start_check(repo, sha: str):
+def start_check(repo: Repository, sha: str) -> CheckHandle:
     """Check run (needs Checks: write), else a pending commit status (Commit statuses: write), else nothing."""
     if not get_settings().github_check_runs:
         return None
@@ -176,7 +183,7 @@ def start_check(repo, sha: str):
         return None
 
 
-def finish_check(repo, handle, verdict: dict, summary: str, errored: bool) -> None:
+def finish_check(repo: Repository, handle: CheckHandle, verdict: dict, summary: str, errored: bool) -> None:
     if handle is None:
         return
     title = gate.describe(verdict)
@@ -210,7 +217,7 @@ def _queue_review(filename: str, code: str, repo_dir: str, source: str) -> tuple
     return status, Review.model_validate(data) if data else None
 
 
-def run_pr_review(repo, pr, token: str, fetch: Callable[[str, str, str, str], None] = _fetch_commit,
+def run_pr_review(repo: Repository, pr: PullRequest, token: str, fetch: Callable[[str, str, str, str], None] = _fetch_commit,
                   review_file: Callable[[str, str, str, str], tuple[str, Review | None]] = _queue_review) -> dict:
     s = get_settings()
     name, sha = repo.full_name, pr.head.sha

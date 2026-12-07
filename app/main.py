@@ -4,6 +4,7 @@ OpenAPI docs: /docs (Swagger UI) and /openapi.json.
 """
 import logging
 import os
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -30,7 +31,7 @@ MAX_CODE_CHARS = reviews_api.MAX_CODE_CHARS
 
 
 @asynccontextmanager
-async def lifespan(_app: FastAPI):
+async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     s = get_settings()
     try:
         if s.job_backend == "inprocess":
@@ -56,7 +57,7 @@ app.middleware("http")(auth_and_rate_limit)
 
 
 @app.middleware("http")
-async def correlation_id(request: Request, call_next):
+async def correlation_id(request: Request, call_next: Callable[[Request], Awaitable[Response]]) -> Response:
     """Every request gets a correlation id (the caller's X-Request-ID if it is safe, else a new one). It is in every
     log line of the request and returned in the X-Request-ID response header."""
     with obs.correlation(request.headers.get("x-request-id") or request.headers.get("x-correlation-id") or ""):
@@ -66,7 +67,7 @@ async def correlation_id(request: Request, call_next):
 
 
 @app.get("/metrics", include_in_schema=True, tags=["system"], summary="Prometheus metrics (text format)")
-def prometheus_metrics():
+def prometheus_metrics() -> Response:
     if os.getenv("METRICS_ENABLED", "true").strip().lower() not in ("1", "true", "yes"):
         return Response("metrics disabled (METRICS_ENABLED=false)\n", status_code=404, media_type="text/plain")
     return Response(obs.metrics_text(), media_type="text/plain; version=0.0.4; charset=utf-8")
@@ -77,5 +78,5 @@ app.include_router(github_api.router)
 
 
 @app.get("/", include_in_schema=False)
-def index():
+def index() -> FileResponse:
     return FileResponse(WEB / "index.html")

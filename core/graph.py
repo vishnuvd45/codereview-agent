@@ -17,7 +17,9 @@ import time
 from dataclasses import dataclass, field
 from typing import Annotated, Callable, TypedDict
 
+from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, START, StateGraph
+from langgraph.graph.state import CompiledStateGraph
 
 from app.config import get_settings
 from core import (
@@ -108,11 +110,11 @@ class State(TypedDict, total=False):
     profile: Annotated[dict, _merge]
 
 
-def _rt(config) -> Runtime:
+def _rt(config: RunnableConfig) -> Runtime:
     return config["configurable"]["runtime"]
 
 
-def _run(config, node: str, fn: Callable[[], dict]) -> dict:
+def _run(config: RunnableConfig, node: str, fn: Callable[[], dict]) -> dict:
     """Wraps a node: checks for cancel, times it, reports start/done/error, never crashes the graph."""
     rt = _rt(config)
     if rt.cancelled():
@@ -163,13 +165,13 @@ def _stats(client) -> dict | None:
     return stats.last() if stats else None
 
 
-def _log(config, tag: str, msg: str, level: str = "info"):
+def _log(config: RunnableConfig, tag: str, msg: str, level: str = "info") -> None:
     _rt(config).emit({"type": "log", "tag": tag, "msg": msg, "level": level})
 
 
 # ---------------- nodes ----------------
 
-def retrieve_node(state: State, config) -> dict:
+def retrieve_node(state: State, config: RunnableConfig) -> dict:
     def work():
         rt = _rt(config)
         repo = state.get("repo_dir")
@@ -192,7 +194,7 @@ def retrieve_node(state: State, config) -> dict:
     return _run(config, "retrieve", work)
 
 
-def static_node(state: State, config) -> dict:
+def static_node(state: State, config: RunnableConfig) -> dict:
     def work():
         if not _rt(config).options.use_static:
             return {"static_findings": [], "static_tools": [], "_status": "skip", "_note": "off (ablation)"}
@@ -209,7 +211,7 @@ def static_node(state: State, config) -> dict:
     return out
 
 
-def quality_node(state: State, config) -> dict:
+def quality_node(state: State, config: RunnableConfig) -> dict:
     """Code Quality agent: radon complexity / maintainability, function size, dead code. Deterministic."""
     def work():
         if not _rt(config).options.use_static:
@@ -227,7 +229,7 @@ def quality_node(state: State, config) -> dict:
     return out
 
 
-def planner_node(state: State, config) -> dict:
+def planner_node(state: State, config: RunnableConfig) -> dict:
     """Supervisor: chooses the agents for this review; in deep mode also asks the planner model for a brief."""
     def work():
         rt = _rt(config)
@@ -257,10 +259,10 @@ def planner_node(state: State, config) -> dict:
     return out
 
 
-def make_specialist(kind: str):
+def make_specialist(kind: str) -> Callable[[State, RunnableConfig], dict]:
     name = prompts.ROLES[kind][0]
 
-    def node(state: State, config) -> dict:
+    def node(state: State, config: RunnableConfig) -> dict:
         def work():
             rt = _rt(config)
             if kind not in state.get("selected", []):
@@ -279,7 +281,7 @@ def make_specialist(kind: str):
     return node
 
 
-def test_writer_node(state: State, config) -> dict:
+def test_writer_node(state: State, config: RunnableConfig) -> dict:
     def work():
         rt = _rt(config)
         lang = state["language"]
@@ -301,7 +303,7 @@ def test_writer_node(state: State, config) -> dict:
 MAX_TEST_REPAIRS = 2
 
 
-def sandbox_node(state: State, config) -> dict:
+def sandbox_node(state: State, config: RunnableConfig) -> dict:
     """Validate the generated tests, run them, repair broken tests (max 2 tries), classify every failure."""
     def work():
         rt = _rt(config)
@@ -360,7 +362,7 @@ def sandbox_node(state: State, config) -> dict:
     return out
 
 
-def critic_node(state: State, config) -> dict:
+def critic_node(state: State, config: RunnableConfig) -> dict:
     raw = state.get("findings", [])
     facts = state.get("static_findings", []) + state.get("quality_findings", [])
     tests = state.get("tests", [])
@@ -443,7 +445,7 @@ def critic_node(state: State, config) -> dict:
     return out
 
 
-def fix_node(state: State, config) -> dict:
+def fix_node(state: State, config: RunnableConfig) -> dict:
     """Fix agent + regression validation for verified findings (see core/fixes.py)."""
     review: Review | None = state.get("review")
 
@@ -480,7 +482,7 @@ def fix_node(state: State, config) -> dict:
 
 # ---------------- build + run ----------------
 
-def build_graph():
+def build_graph() -> CompiledStateGraph:
     g = StateGraph(State)
     g.add_node("retrieve", retrieve_node)
     g.add_node("planner", planner_node)

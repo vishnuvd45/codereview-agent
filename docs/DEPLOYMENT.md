@@ -67,7 +67,9 @@ uv pip compile requirements.txt requirements-deploy.txt --universal --python-ver
 ```
 The Docker image and `scripts\setup.ps1` / `scripts/setup.sh` install from the lock (`-Unpinned` / `--unpinned` uses
 `requirements.txt` instead). The lock was checked on 2026-12-07 by installing it into a fresh Python 3.11 venv and
-running the full test suite (174 passed, 3 skipped). Regenerate it after changing `requirements*.txt`.
+running the full test suite (174 passed, 3 skipped). Regenerate it after changing `requirements*.txt`. Phase 15
+pinned ruff to 0.16.9 (the version CI and the benchmark use); `tests/test_standards.py` fails if a requirement is not
+satisfied by the lock or CI lints with a different ruff.
 
 ## Backups
 

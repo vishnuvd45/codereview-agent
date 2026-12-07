@@ -16,7 +16,7 @@ router = APIRouter(tags=["system"])
 
 
 @router.get("/api/health", summary="Configuration and model readiness")
-def health():
+def health() -> dict:
     s = get_settings()
     info = {
         "provider": s.llm_provider,
@@ -54,13 +54,13 @@ def health():
 
 @router.get("/healthz", include_in_schema=False)
 @router.get("/api/healthz", summary="Liveness probe")
-def liveness():
+def liveness() -> dict:
     return {"status": "ok"}
 
 
 @router.get("/readyz", include_in_schema=False)
 @router.get("/api/ready", summary="Readiness probe (database and job queue)")
-def readiness():
+def readiness() -> JSONResponse:
     """200 when the database answers at the latest migration and the job queue can accept work.
     The model server is reported but does not fail readiness: static analysis still works without it."""
     db_ok, db_msg = db.ping()
@@ -75,20 +75,20 @@ def readiness():
 
 
 @router.get("/api/resources", summary="Live CPU, RAM, GPU, VRAM and loaded models")
-def resource_snapshot():
+def resource_snapshot() -> dict:
     """null where a source is unavailable (no GPU, no nvidia-smi, Ollama not running)."""
     return resources.snapshot()
 
 
 @router.get("/api/metrics", summary="Totals for the dashboard (counted from stored reviews)")
-def metrics():
+def metrics() -> dict:
     m = store.metrics()
     m["queue"] = manager.queue.stats()
     return m
 
 
 @router.get("/api/queue", summary="Review queue state")
-def queue_state():
+def queue_state() -> dict:
     st = manager.queue.stats()
     st["jobs"] = [{"id": r.id, "filename": r.filename, "status": r.status, "position": manager.position(r.id)}
                   for r in list(manager.runs.values()) if r.status in ("queued", "running")]
@@ -96,12 +96,12 @@ def queue_state():
 
 
 @router.get("/api/audit", summary="Audit log (newest first)")
-def audit(limit: int = Query(100, ge=1, le=1000)):
+def audit(limit: int = Query(100, ge=1, le=1000)) -> list[dict]:
     return store.audit_log(limit)
 
 
 @router.post("/api/retention/purge", summary="Delete reviews older than N days")
-def purge(request: Request, days: int = Query(..., ge=1, le=3650)):
+def purge(request: Request, days: int = Query(..., ge=1, le=3650)) -> dict:
     n = store.purge_older_than(days)
     store.audit(actor(request), "retention.purge", detail={"days": days, "deleted": n})
     return {"deleted": n, "days": days}

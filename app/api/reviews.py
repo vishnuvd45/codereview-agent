@@ -3,9 +3,9 @@ feedback, re-run and delete."""
 import asyncio
 import json
 import os
-from typing import Literal
+from typing import Annotated, Literal
 
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, HTTPException, Path, Query, Request
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
 
@@ -19,13 +19,20 @@ from core import supervisor
 
 router = APIRouter(tags=["reviews"])
 MAX_CODE_CHARS = 60_000
+ID_PATTERN = r"^[A-Za-z0-9_.-]{1,64}$"
+# Path ids are validated before any lookup: letters, digits, "_", "-", "." and at most 64 characters.
+RunId = Annotated[str, Path(pattern=ID_PATTERN, description="Review id")]
+ItemId = Annotated[str, Path(pattern=ID_PATTERN, description="Fix or finding id")]
+Filter = Annotated[str, Query(max_length=200)]
+ModeName = Literal["", "fast", "standard", "deep"]
 
 
 class ReviewRequest(BaseModel):
     filename: str = Field(min_length=1, max_length=200)
-    code: str = Field(min_length=1)
-    repo_path: str | None = Field(default=None, description="Optional local repo folder used for RAG context")
-    mode: str = Field(default="", description="fast | standard | deep (empty = REVIEW_MODE setting)")
+    code: str = Field(min_length=1, max_length=MAX_CODE_CHARS * 4)  # exact limit (413) checked in _start
+    repo_path: str | None = Field(default=None, max_length=1000,
+                                  description="Optional local repo folder used for RAG context")
+    mode: str = Field(default="", max_length=20, description="fast | standard | deep (empty = REVIEW_MODE setting)")
 
 
 class ReviewCreated(BaseModel):
@@ -35,7 +42,7 @@ class ReviewCreated(BaseModel):
     position: int | None = None
 
 
-def _start(request: Request, filename: str, code: str, repo_path: str | None, mode: str, source: str = "web"):
+def _start(request: Request, filename: str, code: str, repo_path: str | None, mode: str, source: str = "web") -> ReviewCreated:
     if len(code) > MAX_CODE_CHARS:
         raise HTTPException(413, f"File too large for one review ({len(code)} chars, max {MAX_CODE_CHARS}).")
     repo = None
@@ -55,18 +62,18 @@ def _start(request: Request, filename: str, code: str, repo_path: str | None, mo
 
 
 @router.post("/api/reviews", response_model=ReviewCreated, summary="Submit a review (queued)")
-def create_review(req: ReviewRequest, request: Request):
+def create_review(req: ReviewRequest, request: Request) -> ReviewCreated:
     return _start(request, req.filename, req.code, req.repo_path, req.mode)
 
 
 class EstimateRequest(BaseModel):
     filename: str = Field(min_length=1, max_length=200)
-    code: str = Field(min_length=1)
-    mode: str = ""
+    code: str = Field(min_length=1, max_length=MAX_CODE_CHARS)
+    mode: ModeName = ""
 
 
 @router.post("/api/estimate", summary="Agents, model calls and time estimate before a review")
-def estimate(req: EstimateRequest):
+def estimate(req: EstimateRequest) -> dict:
     from core.code_utils import language_of
     sp = supervisor.plan(req.code, language_of(req.filename), (req.mode or get_settings().review_mode).lower())
     return {"mode": sp.mode, "complexity": sp.complexity, "lines": sp.lines, "functions": sp.functions,
@@ -75,7 +82,7 @@ def estimate(req: EstimateRequest):
 
 
 @router.get("/api/reviews/{run_id}/events", summary="Live progress (server-sent events)")
-async def review_events(run_id: str, request: Request):
+async def review_events(run_id: RunId, request: Request) -> StreamingResponse:
     run = manager.get(run_id)
     remote = isinstance(manager._queue, RedisQueue) and run is None and store.get(run_id) is not None
     if not run and not remote:
@@ -103,7 +110,7 @@ async def review_events(run_id: str, request: Request):
 
 
 @router.get("/api/reviews/{run_id}/status", summary="Job status, queue position and timings")
-def review_status(run_id: str):
+def review_status(run_id: RunId) -> dict:
     run = manager.get(run_id)
     if run:
         return {"id": run.id, "status": run.status, "position": manager.position(run.id), "filename": run.filename,
@@ -119,7 +126,7 @@ def review_status(run_id: str):
 
 
 @router.post("/api/reviews/{run_id}/cancel", summary="Cancel a queued or running review")
-def cancel_review(run_id: str, request: Request):
+def cancel_review(run_id: RunId, request: Request) -> dict:
     ok = manager.cancel(run_id)
     if ok:
         store.audit(actor(request), "review.cancel", run_id)
@@ -127,13 +134,13 @@ def cancel_review(run_id: str, request: Request):
 
 
 @router.get("/api/reviews", summary="Review history (search and filter)")
-def list_reviews(limit: int = Query(30, ge=1, le=500), offset: int = Query(0, ge=0), q: str = "", risk: str = "",
-                 status: str = "", source: str = "", mode: str = ""):
+def list_reviews(limit: int = Query(30, ge=1, le=500), offset: int = Query(0, ge=0), q: Filter = "",
+                 risk: Filter = "", status: Filter = "", source: Filter = "", mode: Filter = "") -> list[dict]:
     return store.recent(limit=limit, offset=offset, q=q, risk=risk, status=status, source=source, mode=mode)
 
 
 @router.get("/api/reviews/{run_id}", summary="One review (full result)")
-def get_review(run_id: str):
+def get_review(run_id: RunId) -> dict:
     run = manager.get(run_id)
     if run:
         return {"id": run.id, "filename": run.filename, "code": run.code, "status": run.status, "review": run.review,
@@ -145,7 +152,7 @@ def get_review(run_id: str):
 
 
 @router.delete("/api/reviews/{run_id}", summary="Delete a review and everything stored with it")
-def delete_review(run_id: str, request: Request):
+def delete_review(run_id: RunId, request: Request) -> dict:
     run = manager.get(run_id)
     if run and run.status not in FINISHED:
         raise HTTPException(409, "Cancel the review before deleting it")
@@ -157,7 +164,7 @@ def delete_review(run_id: str, request: Request):
 
 
 @router.post("/api/reviews/{run_id}/rerun", response_model=ReviewCreated, summary="Run the same file again")
-def rerun_review(run_id: str, request: Request, mode: str = ""):
+def rerun_review(run_id: RunId, request: Request, mode: ModeName = "") -> ReviewCreated:
     saved = get_review(run_id)
     repo = saved.get("repo_path") or (manager.get(run_id).repo_dir if manager.get(run_id) else None)
     if repo and not os.path.isdir(repo):
@@ -182,8 +189,8 @@ SEV = ("critical", "high", "medium", "low", "info")
 
 
 @router.get("/api/reviews/{run_id}/findings", summary="Findings with filters")
-def list_findings(run_id: str, severity: str = "", min_severity: str = "", status: str = "", category: str = "",
-                  confidence: str = "", include_rejected: bool = False):
+def list_findings(run_id: RunId, severity: Filter = "", min_severity: Filter = "", status: Filter = "",
+                  category: Filter = "", confidence: Filter = "", include_rejected: bool = False) -> dict:
     """status: confirmed | supported | unverified | verified (= confirmed or supported). Rejected findings
     (removed by the verifier or critic, with the reason) are only included with include_rejected=true."""
     review = review_dict(run_id)
@@ -209,15 +216,15 @@ def list_findings(run_id: str, severity: str = "", min_severity: str = "", statu
 
 
 @router.get("/api/findings", summary="Findings across reviews (e.g. verified security findings)")
-def all_findings(category: str = "", status: str = "", min_severity: str = "", q: str = "",
-                 limit: int = Query(200, ge=1, le=1000)):
+def all_findings(category: Filter = "", status: Filter = "", min_severity: Filter = "", q: Filter = "",
+                 limit: int = Query(200, ge=1, le=1000)) -> list[dict]:
     """category=security matches every security category (SQL, command, eval, XSS, path, deserialisation,
     secrets, weak hashes, sensitive data) and bandit findings other than process hints."""
     return store.all_findings(category, status, min_severity, q, limit)
 
 
 @router.get("/api/reviews/{run_id}/tests", summary="Generated tests and sandbox results")
-def list_tests(run_id: str):
+def list_tests(run_id: RunId) -> dict:
     r = review_dict(run_id)
     tests = r.get("tests", [])
     return {"count": len(tests), "passed": sum(t["ok"] for t in tests), "tests": tests,
@@ -226,7 +233,7 @@ def list_tests(run_id: str):
 
 
 @router.get("/api/reviews/{run_id}/agents", summary="Agent executions: model, time, tokens, fallbacks, errors")
-def list_agents(run_id: str):
+def list_agents(run_id: RunId) -> dict:
     from core.models import Review
     r = review_dict(run_id)
     return {"agents": store.agent_executions_of(Review.model_validate(r)), "routing": r.get("routing", {}),
@@ -237,7 +244,7 @@ def list_agents(run_id: str):
 # ---------------- fixes ----------------
 
 @router.get("/api/reviews/{run_id}/fixes", summary="Proposed patches with regression evidence")
-def list_fixes(run_id: str):
+def list_fixes(run_id: RunId) -> list[dict]:
     return review_dict(run_id).get("fixes", [])
 
 
@@ -267,17 +274,17 @@ def _decide(request: Request, run_id: str, fix_id: str, decision: str, note: str
 
 
 @router.post("/api/reviews/{run_id}/fixes/{fix_id}/approve", summary="Approve a fix (records the decision only)")
-def approve_fix(run_id: str, fix_id: str, request: Request, body: Decision | None = None):
+def approve_fix(run_id: RunId, fix_id: ItemId, request: Request, body: Decision | None = None) -> dict:
     return _decide(request, run_id, fix_id, "approved", body.note if body else "")
 
 
 @router.post("/api/reviews/{run_id}/fixes/{fix_id}/reject", summary="Reject a fix")
-def reject_fix(run_id: str, fix_id: str, request: Request, body: Decision | None = None):
+def reject_fix(run_id: RunId, fix_id: ItemId, request: Request, body: Decision | None = None) -> dict:
     return _decide(request, run_id, fix_id, "rejected", body.note if body else "")
 
 
 @router.get("/api/reviews/{run_id}/approvals", summary="Approval history for a review")
-def list_approvals(run_id: str):
+def list_approvals(run_id: RunId) -> list[dict]:
     review_dict(run_id)
     return store.approvals(run_id)
 
@@ -287,7 +294,8 @@ def list_approvals(run_id: str):
 @router.get("/api/reviews/{run_id}/report", summary="Export a report: json | md | html | sarif | pdf",
             responses={200: {"content": {t: {} for t in ("application/json", "text/markdown", "text/html",
                                                          "application/sarif+json", "application/pdf")}}})
-def export_report(run_id: str, request: Request, format: str = Query("md", pattern="^(json|md|html|sarif|pdf)$")):
+def export_report(run_id: RunId, request: Request,
+                  format: str = Query("md", pattern="^(json|md|html|sarif|pdf)$")) -> Response:
     from core import report
     from core.models import Review
     review = Review.model_validate(review_dict(run_id))
@@ -328,7 +336,7 @@ def _snapshot(f: dict) -> dict:
 
 
 @router.post("/api/reviews/{run_id}/findings/{finding_id}/feedback", summary="Record feedback on a finding")
-def add_feedback(run_id: str, finding_id: str, body: FeedbackIn, request: Request):
+def add_feedback(run_id: RunId, finding_id: ItemId, body: FeedbackIn, request: Request) -> dict:
     review = review_dict(run_id)
     finding = next((f for f in review.get("findings", []) if f.get("id") == finding_id), None)
     if finding is None:
@@ -346,7 +354,7 @@ def add_feedback(run_id: str, finding_id: str, body: FeedbackIn, request: Reques
 
 
 @router.post("/api/reviews/{run_id}/feedback/missed", summary="Report a problem the review missed")
-def add_missed(run_id: str, body: MissedIn, request: Request):
+def add_missed(run_id: RunId, body: MissedIn, request: Request) -> dict:
     review_dict(run_id)   # 404 unless the review exists and finished
     saved = store.get(run_id) or {}
     n_lines = len((saved.get("code") or "").rstrip("\n").split("\n"))
@@ -363,17 +371,17 @@ def add_missed(run_id: str, body: MissedIn, request: Request):
 
 
 @router.get("/api/reviews/{run_id}/feedback", summary="Feedback recorded for a review")
-def list_feedback(run_id: str):
+def list_feedback(run_id: RunId) -> list[dict]:
     return store.feedback(run_id)
 
 
 @router.get("/api/feedback", summary="All feedback (newest first)")
-def all_feedback(limit: int = Query(500, ge=1, le=5000)):
+def all_feedback(limit: int = Query(500, ge=1, le=5000)) -> list[dict]:
     return store.feedback(None, limit)
 
 
 @router.get("/api/feedback/export", summary="Feedback as candidate benchmark cases (for human review)")
-def export_feedback(request: Request, review_id: str | None = Query(None, max_length=40)):
+def export_feedback(request: Request, review_id: str | None = Query(None, pattern=ID_PATTERN)) -> dict:
     """Candidate eval cases built from feedback: accepted / severity-changed / missed problems become labelled
     problems, false positives become traps. They are returned for a person to check; nothing is written to the
     benchmark and nothing is retrained."""

@@ -69,11 +69,23 @@ def too_tight_for(model: str) -> str | None:
         return None
     s = get_settings()
     snap = snapshot(include_ollama=False)
-    if snap["ram_free_gb"] is not None and snap["ram_free_gb"] < s.min_free_ram_gb_large:
-        return f"only {snap['ram_free_gb']} GB RAM free (needs {s.min_free_ram_gb_large} GB)"
+    # Memory held by other Ollama models comes back before the large model loads (UNLOAD_ON_SWITCH, one loaded model),
+    # so it counts as free here. Laptop run 2026-12-07: the check saw 2.4 GB free while the 3B model still held ~2 GB,
+    # and skipped 7B although it would have fitted after the switch.
+    ram_back_gb, vram_back_mb = 0.0, 0.0
+    if s.unload_on_switch:
+        for m in ollama_loaded() or []:
+            if m["model"] != model:
+                ram_back_gb += max(0, m["size_mb"] - m["vram_mb"]) / 1024
+                vram_back_mb += m["vram_mb"]
+    if snap["ram_free_gb"] is not None:
+        ram = round(snap["ram_free_gb"] + ram_back_gb, 2)
+        if ram < s.min_free_ram_gb_large:
+            freed = f", counting {ram_back_gb:.1f} GB from unloading the current model" if ram_back_gb else ""
+            return f"only {ram} GB RAM free{freed} (needs {s.min_free_ram_gb_large} GB)"
     g = snap["gpu"]
-    if g and g["vram_free_mb"] < s.min_free_vram_mb:
-        return f"only {int(g['vram_free_mb'])} MB VRAM free (another program is using the GPU)"
+    if g and g["vram_free_mb"] + vram_back_mb < s.min_free_vram_mb:
+        return f"only {int(g['vram_free_mb'] + vram_back_mb)} MB VRAM free (another program is using the GPU)"
     return None
 
 

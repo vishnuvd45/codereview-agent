@@ -287,3 +287,9 @@ Open (needs a measurement, not fixed blind): the 3B bug / security / performance
 1 s of generation on both files, so path traversal and the negative `withdraw` amount were not reported. To be
 compared with 7B once enough RAM is free, and quantified by the benchmark's `single` vs `hybrid` configurations.
 Static benchmark unchanged after the fixes (v1: 82% / 84%). Suite: 210 passed, 3 skipped.
+
+Laptop CLI run (standard mode, 98 s, peak VRAM 3,527 MB, peak RAM 13.45 GB): the 7B test writer was skipped with
+"only 2.4 GB RAM free" while the 3B model was still loaded. **Bug:** the pre-check ignored that the loaded model is
+unloaded before the large model loads (`UNLOAD_ON_SWITCH`, one loaded model). `resources.too_tight_for` now counts the
+RAM/VRAM held by other loaded models as coming back (from Ollama `/api/ps`); test added. (That run reviewed a different,
+smaller file than the sample, so its findings are not comparable; `samples/user_service.py` was added to the repo.)

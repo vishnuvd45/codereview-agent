@@ -120,3 +120,22 @@ def test_cli_refuses_an_empty_file(tmp_path, capsys):
     empty.write_text("")
     assert cli.main([str(empty), "--static-only"]) == 2
     assert "File is empty" in capsys.readouterr().err
+
+
+def test_large_model_check_counts_memory_freed_by_unloading_the_current_model(monkeypatch):
+    """Laptop: 2.4 GB free while qwen2.5-coder:3b was loaded (part of it in RAM); 7B was skipped although the 3B
+    model is unloaded before 7B loads."""
+    from app.config import get_settings
+    from core import resources
+    snap = {"ram_free_gb": 2.4, "gpu": {"vram_free_mb": 1600.0}}
+    monkeypatch.setattr(resources, "snapshot", lambda include_ollama=True: snap)
+    monkeypatch.setattr(resources, "ollama_loaded",
+                        lambda: [{"model": "qwen2.5-coder:3b", "size_mb": 4200, "vram_mb": 2400}])
+    big = get_settings().model_large if hasattr(get_settings(), "model_large") else "qwen2.5-coder:7b"
+    monkeypatch.setattr("core.routing.tier_of", lambda m: "large" if m == big else "medium")
+    assert resources.too_tight_for(big) is None                      # 2.4 + 1.76 GB back = 4.16 GB >= 4 GB
+    snap["ram_free_gb"] = 1.0
+    reason = resources.too_tight_for(big)
+    assert reason and "counting 1.8 GB from unloading" in reason      # still too tight, and says why
+    monkeypatch.setattr(resources, "ollama_loaded", lambda: None)    # Ollama unreachable: no credit, plain check
+    assert "only 1.0 GB RAM free (needs" in resources.too_tight_for(big)

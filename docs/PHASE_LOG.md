@@ -195,7 +195,8 @@ remaining limitations).
 ## 2026-12-07 · Day 4 (final) · Phases 14, 15, 16 + final verification · done
 
 Starting state: 183 passed, 3 skipped; nothing left unfinished from Day 3. Each phase was committed and pushed
-separately; CI was green on the Phase 14 commit (GitHub Actions run 47859896103).
+separately; CI was green on Phase 14 (run 47859896103), Phase 15 (run 47861333170) and on the final code (run
+47864267782, commit 865f89a: lint, security, dependencies, test, docker, benchmark; quality-gate is PR-only).
 
 | Phase | Commit | Delivered |
 | --- | --- | --- |

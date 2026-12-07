@@ -1,0 +1,25 @@
+{
+  "id": "java_dao_clean",
+  "filename": "AuditDao.java",
+  "split": "heldout",
+  "tags": [
+    "sql",
+    "clean",
+    "trap"
+  ],
+  "code": "import java.sql.Connection;\nimport java.sql.PreparedStatement;\nimport java.sql.SQLException;\n\npublic class AuditDao {\n    private final Connection conn;\n\n    public AuditDao(Connection conn) {\n        this.conn = conn;\n    }\n\n    public int record(String actor, String action) throws SQLException {\n        String sql = \"INSERT INTO audit (actor, action) VALUES (?, ?)\";\n        try (PreparedStatement ps = conn.prepareStatement(sql)) {\n            ps.setString(1, actor);\n            ps.setString(2, action);\n            return ps.executeUpdate();\n        }\n    }\n}\n",
+  "bugs": [],
+  "traps": [
+    {
+      "match": "try (PreparedStatement ps = conn.prepareStatement(sql))",
+      "keywords": [
+        "sql",
+        "inject"
+      ],
+      "why": "prepared statement with bound parameters",
+      "line": 14,
+      "end_line": 14
+    }
+  ],
+  "suite": "v2"
+}

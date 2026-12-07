@@ -1,0 +1,31 @@
+{
+  "id": "js_wrong_jest_test",
+  "filename": "stats.test.js",
+  "split": "heldout",
+  "tags": [
+    "generated-tests",
+    "multi-file"
+  ],
+  "kind": "test_review",
+  "context_files": {
+    "stats.js": "function sum(xs) {\n  return xs.reduce((a, b) => a + b, 0);\n}\n\nfunction average(xs) {\n  return xs.length === 0 ? 0 : sum(xs) / xs.length;\n}\n\nmodule.exports = { sum, average };\n"
+  },
+  "code": "const { sum, average } = require(\"./stats\");\n\ntest(\"sum adds numbers\", () => {\n  expect(sum([1, 2, 3])).toBe(6);\n});\n\ntest(\"average of two numbers\", () => {\n  expect(average([2, 4])).toBe(6);\n});\n\ntest(\"average of empty list\", () => {\n  expect(average([])).toBe(0);\n});\n",
+  "bugs": [
+    {
+      "match": "expect(average([2, 4])).toBe(6);",
+      "category": "test",
+      "severity": "medium",
+      "keywords": [
+        "expect",
+        "wrong",
+        "incorrect",
+        "should",
+        "3"
+      ],
+      "line": 8,
+      "end_line": 8
+    }
+  ],
+  "suite": "v2"
+}

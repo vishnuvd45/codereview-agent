@@ -1,0 +1,27 @@
+{
+  "id": "js_timer_leak",
+  "filename": "prices.js",
+  "split": "dev",
+  "tags": [
+    "leak"
+  ],
+  "code": "function watchPrices(feed, onChange) {\n  const timer = setInterval(() => feed.poll(), 1000);\n  feed.on(\"price\", onChange);\n  return function stop() {\n    feed.removeListener(\"price\", onChange);\n  };\n}\n\nmodule.exports = { watchPrices };\n",
+  "bugs": [
+    {
+      "match": "const timer = setInterval(",
+      "category": "bug",
+      "severity": "medium",
+      "keywords": [
+        "clearinterval",
+        "interval",
+        "leak",
+        "timer",
+        "never cleared",
+        "never stopped"
+      ],
+      "line": 2,
+      "end_line": 2
+    }
+  ],
+  "suite": "v2"
+}

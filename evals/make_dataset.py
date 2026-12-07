@@ -4,7 +4,11 @@ Each bug is located by a unique code fragment ("match"), so line numbers never d
 Run: python evals/make_dataset.py
 """
 import json
+import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from evals.cases_v2 import CASES_V2  # noqa: E402
 
 OUT = Path(__file__).parent / "dataset"
 
@@ -298,15 +302,45 @@ def _locate(lines, item, case_id):
     item["end_line"] = end
 
 
+V1_TAGS = {"orders": ["sql", "secrets"], "auth_js": ["auth"], "files": ["security"], "pagination": ["logic"],
+           "dedupe": ["performance"], "cart": ["logic"], "users": ["auth"], "inventory": ["sql"],
+           "clean_math": ["clean"], "clean_slug": ["clean"], "clean_config_js": ["clean"],
+           "bank_service": ["financial", "sql", "leak", "trap"]}
+
+
+def all_cases() -> list[dict]:
+    """v1 cases (all "dev": rules were developed against them) + v2 cases with their own split."""
+    out = []
+    for case in CASES:
+        out.append({**case, "split": "dev", "suite": "v1", "tags": V1_TAGS.get(case["id"], [])})
+    out.extend({**c, "suite": "v2"} for c in CASES_V2)
+    ids = [c["id"] for c in out]
+    assert len(ids) == len(set(ids)), "duplicate case ids"
+    codes = [c["code"] for c in out]
+    assert len(codes) == len(set(codes)), "duplicate case code"
+    for c in out:
+        assert c.get("split") in ("dev", "heldout"), f"{c['id']}: split must be dev or heldout"
+    return out
+
+
 def main():
     OUT.mkdir(parents=True, exist_ok=True)
-    for case in CASES:
+    cases = all_cases()
+    keep = set()
+    for case in cases:
+        case = json.loads(json.dumps(case))  # never mutate the source lists
         lines = case["code"].split("\n")
         for item in case["bugs"] + case.get("traps", []):
             _locate(lines, item, case["id"])
-        (OUT / f"{case['id']}.json").write_text(json.dumps(case, indent=2))
-    print(f"wrote {len(CASES)} cases, {sum(len(c['bugs']) for c in CASES)} planted bugs, "
-          f"{sum(len(c.get('traps', [])) for c in CASES)} traps -> {OUT}")
+        (OUT / f"{case['id']}.json").write_text(json.dumps(case, indent=2) + "\n")
+        keep.add(f"{case['id']}.json")
+    for old in OUT.glob("*.json"):
+        if old.name not in keep:
+            old.unlink()
+    held = [c for c in cases if c["split"] == "heldout"]
+    print(f"wrote {len(cases)} cases ({len(cases) - len(held)} dev, {len(held)} held-out), "
+          f"{sum(len(c['bugs']) for c in cases)} labelled problems, "
+          f"{sum(len(c.get('traps', [])) for c in cases)} traps -> {OUT}")
 
 
 if __name__ == "__main__":

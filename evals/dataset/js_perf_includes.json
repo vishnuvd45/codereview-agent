@@ -1,0 +1,28 @@
+{
+  "id": "js_perf_includes",
+  "filename": "skus.js",
+  "split": "dev",
+  "tags": [
+    "performance"
+  ],
+  "code": "function missingSkus(catalog, ordered) {\n  return ordered.filter((sku) => !catalog.map((p) => p.sku).includes(sku));\n}\n\nmodule.exports = { missingSkus };\n",
+  "bugs": [
+    {
+      "match": "catalog.map((p) => p.sku).includes(sku)",
+      "category": "performance",
+      "severity": "low",
+      "keywords": [
+        "set",
+        "quadratic",
+        "o(n",
+        "map",
+        "each",
+        "repeated",
+        "every"
+      ],
+      "line": 2,
+      "end_line": 2
+    }
+  ],
+  "suite": "v2"
+}

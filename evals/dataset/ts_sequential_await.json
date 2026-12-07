@@ -1,0 +1,27 @@
+{
+  "id": "ts_sequential_await",
+  "filename": "profiles.ts",
+  "split": "dev",
+  "tags": [
+    "performance"
+  ],
+  "code": "export async function loadProfiles(ids: string[], fetchProfile: (id: string) => Promise<object>) {\n  const profiles = [];\n  for (const id of ids) {\n    profiles.push(await fetchProfile(id));\n  }\n  return profiles;\n}\n",
+  "bugs": [
+    {
+      "match": "profiles.push(await fetchProfile(id));",
+      "category": "performance",
+      "severity": "low",
+      "keywords": [
+        "sequential",
+        "parallel",
+        "promise.all",
+        "serial",
+        "concurrent",
+        "one at a time"
+      ],
+      "line": 4,
+      "end_line": 4
+    }
+  ],
+  "suite": "v2"
+}

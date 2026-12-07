@@ -1,0 +1,40 @@
+{
+  "id": "py_yaml",
+  "filename": "config_loader.py",
+  "split": "heldout",
+  "tags": [
+    "deserialization",
+    "trap"
+  ],
+  "code": "import yaml\n\n\ndef load_config(text: str) -> dict:\n    return yaml.load(text, Loader=yaml.Loader)\n\n\ndef load_rules(text: str) -> dict:\n    return yaml.safe_load(text)\n",
+  "bugs": [
+    {
+      "match": "return yaml.load(text, Loader=yaml.Loader)",
+      "category": "security",
+      "severity": "high",
+      "keywords": [
+        "yaml",
+        "deserializ",
+        "arbitrary",
+        "unsafe",
+        "safe_load"
+      ],
+      "line": 5,
+      "end_line": 5
+    }
+  ],
+  "traps": [
+    {
+      "match": "return yaml.safe_load(text)",
+      "keywords": [
+        "unsafe",
+        "deserializ",
+        "arbitrary"
+      ],
+      "why": "safe_load only builds plain data",
+      "line": 9,
+      "end_line": 9
+    }
+  ],
+  "suite": "v2"
+}

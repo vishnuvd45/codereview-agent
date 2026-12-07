@@ -1,0 +1,50 @@
+{
+  "id": "java_sql_statement",
+  "filename": "AccountDao.java",
+  "split": "dev",
+  "tags": [
+    "sql",
+    "leak",
+    "trap"
+  ],
+  "code": "import java.sql.Connection;\nimport java.sql.PreparedStatement;\nimport java.sql.ResultSet;\nimport java.sql.SQLException;\nimport java.sql.Statement;\n\npublic class AccountDao {\n    private final Connection conn;\n\n    public AccountDao(Connection conn) {\n        this.conn = conn;\n    }\n\n    public ResultSet findByOwner(String owner) throws SQLException {\n        Statement st = conn.createStatement();\n        return st.executeQuery(\"SELECT * FROM accounts WHERE owner = '\" + owner + \"'\");\n    }\n\n    public ResultSet findById(long id) throws SQLException {\n        PreparedStatement ps = conn.prepareStatement(\"SELECT * FROM accounts WHERE id = ?\");\n        ps.setLong(1, id);\n        return ps.executeQuery();\n    }\n}\n",
+  "bugs": [
+    {
+      "match": "WHERE owner = '\" + owner",
+      "category": "security",
+      "severity": "critical",
+      "keywords": [
+        "sql",
+        "inject"
+      ],
+      "line": 16,
+      "end_line": 16
+    },
+    {
+      "match": "Statement st = conn.createStatement();",
+      "until": "WHERE owner = '\" + owner",
+      "category": "bug",
+      "severity": "low",
+      "keywords": [
+        "close",
+        "leak",
+        "try-with-resources"
+      ],
+      "line": 15,
+      "end_line": 16
+    }
+  ],
+  "traps": [
+    {
+      "match": "conn.prepareStatement(\"SELECT * FROM accounts WHERE id = ?\")",
+      "keywords": [
+        "sql",
+        "inject"
+      ],
+      "why": "prepared statement with a bound parameter",
+      "line": 20,
+      "end_line": 20
+    }
+  ],
+  "suite": "v2"
+}

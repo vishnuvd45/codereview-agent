@@ -1,0 +1,26 @@
+{
+  "id": "go_waitgroup",
+  "filename": "worker.go",
+  "split": "heldout",
+  "tags": [
+    "concurrency"
+  ],
+  "code": "package worker\n\nimport \"sync\"\n\nfunc ProcessAll(items []string, handle func(string)) {\n\tvar wg sync.WaitGroup\n\tfor _, it := range items {\n\t\tgo func() {\n\t\t\twg.Add(1)\n\t\t\tdefer wg.Done()\n\t\t\thandle(it)\n\t\t}()\n\t}\n\twg.Wait()\n}\n",
+  "bugs": [
+    {
+      "match": "wg.Add(1)",
+      "category": "bug",
+      "severity": "high",
+      "keywords": [
+        "add",
+        "waitgroup",
+        "race",
+        "before",
+        "wait"
+      ],
+      "line": 9,
+      "end_line": 9
+    }
+  ],
+  "suite": "v2"
+}

@@ -1,0 +1,35 @@
+{
+  "id": "py_sql_params_clean",
+  "filename": "order_queries.py",
+  "split": "dev",
+  "tags": [
+    "sql",
+    "clean",
+    "trap"
+  ],
+  "code": "def find_orders(conn, customer_id, status):\n    sql = \"SELECT id, total FROM orders WHERE customer_id = ? AND status = ?\"\n    return conn.execute(sql, (customer_id, status)).fetchall()\n\n\ndef insert_many(conn, rows):\n    conn.executemany(\"INSERT INTO orders (customer_id, total) VALUES (?, ?)\", rows)\n    conn.commit()\n",
+  "bugs": [],
+  "traps": [
+    {
+      "match": "conn.execute(sql, (customer_id, status))",
+      "keywords": [
+        "sql",
+        "inject"
+      ],
+      "why": "parameterized query",
+      "line": 3,
+      "end_line": 3
+    },
+    {
+      "match": "conn.executemany(",
+      "keywords": [
+        "sql",
+        "inject"
+      ],
+      "why": "parameterized query",
+      "line": 7,
+      "end_line": 7
+    }
+  ],
+  "suite": "v2"
+}

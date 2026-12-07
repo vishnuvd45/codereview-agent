@@ -27,5 +27,11 @@
       "line": 20,
       "end_line": 20
     }
+  ],
+  "split": "dev",
+  "suite": "v1",
+  "tags": [
+    "sql",
+    "secrets"
   ]
 }

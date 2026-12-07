@@ -1,0 +1,51 @@
+{
+  "id": "py_money_float",
+  "filename": "billing.py",
+  "split": "dev",
+  "tags": [
+    "financial"
+  ],
+  "code": "def apply_interest(balance: float, rate_percent: float) -> float:\n    return round(balance * (1 + rate_percent / 100), 2)\n\n\ndef split_bill(total: float, people: int) -> list[float]:\n    share = round(total / people, 2)\n    return [share] * people\n",
+  "bugs": [
+    {
+      "match": "return round(balance * (1 + rate_percent / 100), 2)",
+      "category": "bug",
+      "severity": "medium",
+      "keywords": [
+        "float",
+        "decimal",
+        "precision",
+        "rounding"
+      ],
+      "line": 2,
+      "end_line": 2
+    },
+    {
+      "match": "share = round(total / people, 2)",
+      "category": "bug",
+      "severity": "medium",
+      "keywords": [
+        "zero",
+        "divi"
+      ],
+      "line": 6,
+      "end_line": 6
+    },
+    {
+      "match": "return [share] * people",
+      "category": "bug",
+      "severity": "medium",
+      "keywords": [
+        "sum",
+        "remainder",
+        "cent",
+        "rounding",
+        "lost",
+        "add up"
+      ],
+      "line": 7,
+      "end_line": 7
+    }
+  ],
+  "suite": "v2"
+}

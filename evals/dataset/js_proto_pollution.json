@@ -1,0 +1,25 @@
+{
+  "id": "js_proto_pollution",
+  "filename": "merge.js",
+  "split": "heldout",
+  "tags": [
+    "security"
+  ],
+  "code": "function merge(target, source) {\n  for (const key in source) {\n    if (typeof source[key] === \"object\" && source[key] !== null) {\n      target[key] = merge(target[key] || {}, source[key]);\n    } else {\n      target[key] = source[key];\n    }\n  }\n  return target;\n}\n\nmodule.exports = { merge };\n",
+  "bugs": [
+    {
+      "match": "for (const key in source) {",
+      "until": "return target;",
+      "category": "security",
+      "severity": "high",
+      "keywords": [
+        "prototype",
+        "__proto__",
+        "pollut"
+      ],
+      "line": 2,
+      "end_line": 9
+    }
+  ],
+  "suite": "v2"
+}

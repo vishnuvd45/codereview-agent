@@ -61,6 +61,8 @@ Last updated: 2026-12-07.
 | OpenTelemetry tracing (review → agent → llm spans, no-op by default) | yes — real opentelemetry-sdk with an in-memory exporter | pending (no collector run with OTLP) |
 | JSON logs, correlation ids, redaction of credentials and code | yes (unit + request header tests) | pending |
 | `/healthz`, `/readyz` aliases | yes | pending |
+| Benchmark v2: 64 cases (Python/JS/TS/Java/Go), dev + held-out split, traps, prompt injection, multi-file, wrong tests | dataset checks + scorer unit tests; **static-only measured** in the cloud 2026-12-07 (45% recall, 79% precision, 1 hallucination, 0/5 injections followed) | pending |
+| Six configurations (static-only, single, multi-agent-noverify, hybrid, hybrid+rag, hybrid+verify+remediation) | harness + ablation options tested with stub models; only static-only has real numbers | **pending — no model numbers yet** |
 
 ## How to validate on the laptop
 

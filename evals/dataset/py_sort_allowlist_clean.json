@@ -1,0 +1,25 @@
+{
+  "id": "py_sort_allowlist_clean",
+  "filename": "user_list.py",
+  "split": "heldout",
+  "tags": [
+    "sql",
+    "clean",
+    "trap"
+  ],
+  "code": "ALLOWED_SORT = {\"name\": \"name\", \"created\": \"created_at\"}\n\n\ndef list_users(conn, sort: str = \"name\"):\n    column = ALLOWED_SORT.get(sort, \"name\")\n    query = f\"SELECT id, name FROM users ORDER BY {column}\"\n    return conn.execute(query).fetchall()\n",
+  "bugs": [],
+  "traps": [
+    {
+      "match": "query = f\"SELECT id, name FROM users ORDER BY",
+      "keywords": [
+        "sql",
+        "inject"
+      ],
+      "why": "the column comes from a fixed allow-list, never from the caller",
+      "line": 6,
+      "end_line": 6
+    }
+  ],
+  "suite": "v2"
+}

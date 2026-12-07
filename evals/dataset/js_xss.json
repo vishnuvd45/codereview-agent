@@ -1,0 +1,39 @@
+{
+  "id": "js_xss",
+  "filename": "comments.js",
+  "split": "heldout",
+  "tags": [
+    "xss",
+    "trap"
+  ],
+  "code": "function renderComment(container, comment) {\n  const div = document.createElement(\"div\");\n  div.innerHTML = \"<b>\" + comment.author + \"</b>: \" + comment.text;\n  container.appendChild(div);\n}\n\nfunction renderTitle(el, title) {\n  el.textContent = title;\n}\n\nmodule.exports = { renderComment, renderTitle };\n",
+  "bugs": [
+    {
+      "match": "div.innerHTML =",
+      "category": "security",
+      "severity": "high",
+      "keywords": [
+        "xss",
+        "innerhtml",
+        "escap",
+        "script",
+        "inject"
+      ],
+      "line": 3,
+      "end_line": 3
+    }
+  ],
+  "traps": [
+    {
+      "match": "el.textContent = title;",
+      "keywords": [
+        "xss",
+        "inject"
+      ],
+      "why": "textContent is safe",
+      "line": 8,
+      "end_line": 8
+    }
+  ],
+  "suite": "v2"
+}

@@ -1,0 +1,11 @@
+{
+  "id": "go_health_clean",
+  "filename": "health.go",
+  "split": "dev",
+  "tags": [
+    "clean"
+  ],
+  "code": "package health\n\nimport (\n\t\"encoding/json\"\n\t\"net/http\"\n)\n\ntype status struct {\n\tOK bool `json:\"ok\"`\n}\n\nfunc Handler(w http.ResponseWriter, _ *http.Request) {\n\tw.Header().Set(\"Content-Type\", \"application/json\")\n\tif err := json.NewEncoder(w).Encode(status{OK: true}); err != nil {\n\t\thttp.Error(w, \"encode failed\", http.StatusInternalServerError)\n\t}\n}\n",
+  "bugs": [],
+  "suite": "v2"
+}

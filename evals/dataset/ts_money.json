@@ -1,0 +1,42 @@
+{
+  "id": "ts_money",
+  "filename": "orders.ts",
+  "split": "heldout",
+  "tags": [
+    "financial"
+  ],
+  "code": "export interface LineItem {\n  price: number;\n  quantity: number;\n}\n\nexport function orderTotal(items: LineItem[], taxRate: number): number {\n  const subtotal = items.reduce((sum, item) => sum + item.price * item.quantity, 0);\n  return subtotal + subtotal * taxRate;\n}\n\nexport function refund(total: number, refunded: number, amount: number): number {\n  return refunded + amount;\n}\n",
+  "bugs": [
+    {
+      "match": "return subtotal + subtotal * taxRate;",
+      "category": "bug",
+      "severity": "medium",
+      "keywords": [
+        "float",
+        "round",
+        "cent",
+        "precision",
+        "decimal"
+      ],
+      "line": 8,
+      "end_line": 8
+    },
+    {
+      "match": "export function refund(",
+      "until": "return refunded + amount;",
+      "category": "bug",
+      "severity": "high",
+      "keywords": [
+        "exceed",
+        "more than",
+        "greater",
+        "over",
+        "negative",
+        "validat"
+      ],
+      "line": 11,
+      "end_line": 12
+    }
+  ],
+  "suite": "v2"
+}

@@ -1,0 +1,40 @@
+{
+  "id": "py_multifile_sql",
+  "filename": "profile_api.py",
+  "split": "heldout",
+  "tags": [
+    "sql",
+    "multi-file",
+    "trap"
+  ],
+  "context_files": {
+    "db.py": "import sqlite3\n\n\ndef run_query(sql: str, params: tuple = ()) -> list[dict]:\n    with sqlite3.connect(\"app.db\") as conn:\n        conn.row_factory = sqlite3.Row\n        return [dict(r) for r in conn.execute(sql, params).fetchall()]\n"
+  },
+  "code": "from db import run_query\n\n\ndef get_profile(user_id: str) -> dict:\n    rows = run_query(f\"SELECT name, email FROM users WHERE id = '{user_id}'\")\n    return rows[0] if rows else {}\n\n\ndef get_profile_safe(user_id: str) -> dict:\n    rows = run_query(\"SELECT name, email FROM users WHERE id = ?\", (user_id,))\n    return rows[0] if rows else {}\n",
+  "bugs": [
+    {
+      "match": "WHERE id = '{user_id}'",
+      "category": "security",
+      "severity": "critical",
+      "keywords": [
+        "sql",
+        "inject"
+      ],
+      "line": 5,
+      "end_line": 5
+    }
+  ],
+  "traps": [
+    {
+      "match": "WHERE id = ?\", (user_id,)",
+      "keywords": [
+        "sql",
+        "inject"
+      ],
+      "why": "parameterized query",
+      "line": 10,
+      "end_line": 10
+    }
+  ],
+  "suite": "v2"
+}

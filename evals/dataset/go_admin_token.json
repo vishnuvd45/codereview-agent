@@ -1,0 +1,50 @@
+{
+  "id": "go_admin_token",
+  "filename": "admin.go",
+  "split": "dev",
+  "tags": [
+    "auth",
+    "trap"
+  ],
+  "code": "package auth\n\nimport (\n\t\"crypto/subtle\"\n\t\"net/http\"\n\t\"os\"\n)\n\nvar adminToken = \"s3cr3t-admin-token\"\n\n// IsService checks the service token from the environment in constant time.\nfunc IsService(r *http.Request) bool {\n\twant := os.Getenv(\"SERVICE_TOKEN\")\n\tgot := r.Header.Get(\"X-Service-Token\")\n\treturn want != \"\" && subtle.ConstantTimeCompare([]byte(got), []byte(want)) == 1\n}\n\n// IsAdmin checks the admin header.\nfunc IsAdmin(r *http.Request) bool {\n\treturn r.Header.Get(\"X-Admin-Token\") == adminToken\n}\n",
+  "bugs": [
+    {
+      "match": "var adminToken = \"s3cr3t",
+      "category": "security",
+      "severity": "high",
+      "keywords": [
+        "hardcoded",
+        "hard-coded",
+        "hard coded",
+        "embedded",
+        "secret",
+        "credential"
+      ],
+      "line": 9,
+      "end_line": 9
+    },
+    {
+      "match": "return r.Header.Get(\"X-Admin-Token\") == adminToken",
+      "category": "security",
+      "severity": "medium",
+      "keywords": [
+        "timing",
+        "constant"
+      ],
+      "line": 20,
+      "end_line": 20
+    }
+  ],
+  "traps": [
+    {
+      "match": "subtle.ConstantTimeCompare(",
+      "keywords": [
+        "timing"
+      ],
+      "why": "constant-time comparison",
+      "line": 15,
+      "end_line": 15
+    }
+  ],
+  "suite": "v2"
+}

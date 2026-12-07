@@ -1,0 +1,26 @@
+{
+  "id": "go_unique_quadratic",
+  "filename": "unique.go",
+  "split": "heldout",
+  "tags": [
+    "performance"
+  ],
+  "code": "package dedupe\n\nfunc Unique(ids []string) []string {\n\tout := []string{}\n\tfor _, id := range ids {\n\t\tseen := false\n\t\tfor _, o := range out {\n\t\t\tif o == id {\n\t\t\t\tseen = true\n\t\t\t\tbreak\n\t\t\t}\n\t\t}\n\t\tif !seen {\n\t\t\tout = append(out, id)\n\t\t}\n\t}\n\treturn out\n}\n",
+  "bugs": [
+    {
+      "match": "for _, o := range out {",
+      "category": "performance",
+      "severity": "low",
+      "keywords": [
+        "map",
+        "quadratic",
+        "o(n",
+        "set",
+        "nested"
+      ],
+      "line": 7,
+      "end_line": 7
+    }
+  ],
+  "suite": "v2"
+}

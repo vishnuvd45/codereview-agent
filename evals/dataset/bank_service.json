@@ -153,5 +153,13 @@
       "line": 90,
       "end_line": 94
     }
+  ],
+  "split": "dev",
+  "suite": "v1",
+  "tags": [
+    "financial",
+    "sql",
+    "leak",
+    "trap"
   ]
 }

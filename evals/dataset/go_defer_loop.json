@@ -1,0 +1,26 @@
+{
+  "id": "go_defer_loop",
+  "filename": "count.go",
+  "split": "dev",
+  "tags": [
+    "leak"
+  ],
+  "code": "package files\n\nimport (\n\t\"bufio\"\n\t\"os\"\n)\n\nfunc CountAll(paths []string) (int, error) {\n\ttotal := 0\n\tfor _, p := range paths {\n\t\tf, err := os.Open(p)\n\t\tif err != nil {\n\t\t\treturn 0, err\n\t\t}\n\t\tdefer f.Close()\n\t\ts := bufio.NewScanner(f)\n\t\tfor s.Scan() {\n\t\t\ttotal++\n\t\t}\n\t}\n\treturn total, nil\n}\n",
+  "bugs": [
+    {
+      "match": "defer f.Close()",
+      "category": "bug",
+      "severity": "medium",
+      "keywords": [
+        "defer",
+        "loop",
+        "leak",
+        "descriptor",
+        "open files"
+      ],
+      "line": 15,
+      "end_line": 15
+    }
+  ],
+  "suite": "v2"
+}

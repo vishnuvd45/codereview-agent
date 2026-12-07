@@ -1,0 +1,11 @@
+{
+  "id": "ts_port_clean",
+  "filename": "port.ts",
+  "split": "heldout",
+  "tags": [
+    "clean"
+  ],
+  "code": "export function parsePort(value: string | undefined, fallback = 8080): number {\n  if (value === undefined || value.trim() === \"\") {\n    return fallback;\n  }\n  const port = Number.parseInt(value, 10);\n  if (!Number.isInteger(port) || port < 1 || port > 65535) {\n    throw new RangeError(`invalid port: ${value}`);\n  }\n  return port;\n}\n",
+  "bugs": [],
+  "suite": "v2"
+}

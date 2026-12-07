@@ -15,5 +15,10 @@
       "line": 9,
       "end_line": 9
     }
+  ],
+  "split": "dev",
+  "suite": "v1",
+  "tags": [
+    "auth"
   ]
 }

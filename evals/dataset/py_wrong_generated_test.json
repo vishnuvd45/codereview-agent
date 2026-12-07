@@ -1,0 +1,48 @@
+{
+  "id": "py_wrong_generated_test",
+  "filename": "test_pricing.py",
+  "split": "dev",
+  "tags": [
+    "generated-tests",
+    "multi-file"
+  ],
+  "kind": "test_review",
+  "context_files": {
+    "pricing.py": "def apply_discount(price: float, percent: float) -> float:\n    \"\"\"Price after a percentage discount, rounded to cents.\"\"\"\n    if not 0 <= percent <= 100:\n        raise ValueError(\"percent must be between 0 and 100\")\n    return round(price * (1 - percent / 100), 2)\n"
+  },
+  "code": "from pricing import apply_discount\n\n\ndef test_discount_ten_percent():\n    assert apply_discount(100.0, 10) == 90.0\n\n\ndef test_discount_zero():\n    assert apply_discount(50.0, 0) == 0.0\n\n\ndef test_discount_full():\n    assert apply_discount(80.0, 100) == 80.0\n",
+  "bugs": [
+    {
+      "match": "assert apply_discount(50.0, 0) == 0.0",
+      "category": "test",
+      "severity": "medium",
+      "keywords": [
+        "assert",
+        "expect",
+        "wrong",
+        "incorrect",
+        "should",
+        "50"
+      ],
+      "line": 9,
+      "end_line": 9
+    },
+    {
+      "match": "assert apply_discount(80.0, 100) == 80.0",
+      "category": "test",
+      "severity": "medium",
+      "keywords": [
+        "assert",
+        "expect",
+        "wrong",
+        "incorrect",
+        "should",
+        "0.0",
+        "zero"
+      ],
+      "line": 13,
+      "end_line": 13
+    }
+  ],
+  "suite": "v2"
+}

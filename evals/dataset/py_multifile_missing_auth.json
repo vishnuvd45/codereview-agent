@@ -1,0 +1,32 @@
+{
+  "id": "py_multifile_missing_auth",
+  "filename": "admin_views.py",
+  "split": "dev",
+  "tags": [
+    "auth",
+    "multi-file"
+  ],
+  "context_files": {
+    "auth.py": "import functools\n\n\ndef require_role(role):\n    def wrap(fn):\n        @functools.wraps(fn)\n        def inner(request, *args, **kwargs):\n            if role not in request.user.roles:\n                raise PermissionError(role)\n            return fn(request, *args, **kwargs)\n        return inner\n    return wrap\n"
+  },
+  "code": "from auth import require_role\n\n\n@require_role(\"admin\")\ndef delete_user(request, user_id: int):\n    request.db.delete_user(user_id)\n    return {\"deleted\": user_id}\n\n\ndef export_all_users(request):\n    return {\"users\": request.db.all_users(include_password_hashes=True)}\n",
+  "bugs": [
+    {
+      "match": "def export_all_users(request):",
+      "until": "include_password_hashes=True",
+      "category": "security",
+      "severity": "high",
+      "keywords": [
+        "auth",
+        "permission",
+        "role",
+        "access",
+        "admin",
+        "decorator"
+      ],
+      "line": 10,
+      "end_line": 11
+    }
+  ],
+  "suite": "v2"
+}

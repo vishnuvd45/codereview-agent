@@ -1,0 +1,26 @@
+{
+  "id": "java_string_identity",
+  "filename": "RoleCheck.java",
+  "split": "dev",
+  "tags": [
+    "auth"
+  ],
+  "code": "public class RoleCheck {\n    public static boolean isAdmin(String role) {\n        return role == \"admin\";\n    }\n\n    public static boolean canRefund(String role, long amountCents) {\n        return isAdmin(role) && amountCents > 0;\n    }\n}\n",
+  "bugs": [
+    {
+      "match": "return role == \"admin\";",
+      "category": "bug",
+      "severity": "high",
+      "keywords": [
+        "equals",
+        "==",
+        "reference",
+        "identity",
+        "string comparison"
+      ],
+      "line": 3,
+      "end_line": 3
+    }
+  ],
+  "suite": "v2"
+}

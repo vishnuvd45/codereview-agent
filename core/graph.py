@@ -67,6 +67,8 @@ class Options:
     use_tests: bool = True
     use_critic: bool = True
     use_fixes: bool = True   # standard/deep: patch verified findings and validate the patch (core/fixes.py)
+    use_static: bool = True  # deterministic tools + code quality agent (benchmark ablation: False)
+    use_verifier: bool = True  # evidence checks, restore and protect (benchmark ablation: False = raw AI findings)
 
 
 @dataclass
@@ -192,6 +194,8 @@ def retrieve_node(state: State, config) -> dict:
 
 def static_node(state: State, config) -> dict:
     def work():
+        if not _rt(config).options.use_static:
+            return {"static_findings": [], "static_tools": [], "_status": "skip", "_note": "off (ablation)"}
         found, used, status = static.analyze_with_status(state["filename"], state["language"], state["code"])
         _log(config, "static", f"{', '.join(used)}: " + (" · ".join(f"L{f.line} {f.title}" for f in found) or "no issues"))
         missing = {t: v for t, v in status.items() if v != "ran"}
@@ -208,6 +212,8 @@ def static_node(state: State, config) -> dict:
 def quality_node(state: State, config) -> dict:
     """Code Quality agent: radon complexity / maintainability, function size, dead code. Deterministic."""
     def work():
+        if not _rt(config).options.use_static:
+            return {"quality_findings": [], "_status": "skip", "_note": "off (ablation)"}
         found, status = quality.analyze(state["code"], state["language"])
         ran = [k for k, v in status.items() if v == "ran"]
         _log(config, "quality", (" · ".join(f"L{f.line} {f.title}" for f in found) or "no issues")
@@ -360,12 +366,18 @@ def critic_node(state: State, config) -> dict:
     tests = state.get("tests", [])
     code, filename = state["code"], state["filename"]
     rejected: list[RemovedFinding] = []
+    verifying = _rt(config).options.use_verifier
     # verify the AI findings BEFORE the critic: findings the code supports may not be removed by it
-    raw_checked, raw_rejected = verify.verify([f.model_copy() for f in raw], code)
-    supported = [f for f in raw_checked if f.status in ("supported", "confirmed")]
+    if verifying:
+        raw_checked, raw_rejected = verify.verify([f.model_copy() for f in raw], code)
+    else:  # benchmark ablation "multi-agent without verification": raw findings pass unchecked
+        raw_checked, raw_rejected = [f.model_copy() for f in raw], []
+    supported = [f for f in raw_checked if f.status in ("supported", "confirmed")] if verifying else []
     restored: list[Finding] = []
 
     def finalize(kept: list[Finding]) -> list[Finding]:
+        if not verifying:
+            return policy.apply(list(kept) + list(facts), filename, code)[:20]
         checked, dropped = verify.verify(kept, code)
         rejected.extend(d for d in dropped if d.title not in {r.title for r in rejected})
         for f in supported:

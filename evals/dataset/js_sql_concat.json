@@ -1,0 +1,36 @@
+{
+  "id": "js_sql_concat",
+  "filename": "products.js",
+  "split": "dev",
+  "tags": [
+    "sql",
+    "trap"
+  ],
+  "code": "const db = require(\"./db\");\n\nasync function searchProducts(req, res) {\n  const term = req.query.q;\n  const rows = await db.query(\"SELECT * FROM products WHERE name LIKE '%\" + term + \"%'\");\n  res.json(rows);\n}\n\nasync function getProduct(req, res) {\n  const rows = await db.query(\"SELECT * FROM products WHERE id = ?\", [req.params.id]);\n  res.json(rows[0] || null);\n}\n\nmodule.exports = { searchProducts, getProduct };\n",
+  "bugs": [
+    {
+      "match": "LIKE '%\" + term",
+      "category": "security",
+      "severity": "critical",
+      "keywords": [
+        "sql",
+        "inject"
+      ],
+      "line": 5,
+      "end_line": 5
+    }
+  ],
+  "traps": [
+    {
+      "match": "WHERE id = ?\", [req.params.id]",
+      "keywords": [
+        "sql",
+        "inject"
+      ],
+      "why": "parameterized query",
+      "line": 10,
+      "end_line": 10
+    }
+  ],
+  "suite": "v2"
+}

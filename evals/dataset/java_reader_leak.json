@@ -1,0 +1,39 @@
+{
+  "id": "java_reader_leak",
+  "filename": "ConfigLoader.java",
+  "split": "dev",
+  "tags": [
+    "leak",
+    "trap"
+  ],
+  "code": "import java.io.BufferedReader;\nimport java.io.FileReader;\nimport java.io.IOException;\n\npublic class ConfigLoader {\n    public String firstLine(String path) throws IOException {\n        BufferedReader reader = new BufferedReader(new FileReader(path));\n        return reader.readLine();\n    }\n\n    public long countLines(String path) throws IOException {\n        try (BufferedReader reader = new BufferedReader(new FileReader(path))) {\n            return reader.lines().count();\n        }\n    }\n}\n",
+  "bugs": [
+    {
+      "match": "        BufferedReader reader = new BufferedReader(new FileReader(path));",
+      "category": "bug",
+      "severity": "medium",
+      "keywords": [
+        "close",
+        "leak",
+        "try-with-resources",
+        "resource"
+      ],
+      "line": 7,
+      "end_line": 7
+    }
+  ],
+  "traps": [
+    {
+      "match": "try (BufferedReader reader",
+      "keywords": [
+        "leak",
+        "never closed",
+        "not closed"
+      ],
+      "why": "try-with-resources closes the reader",
+      "line": 12,
+      "end_line": 12
+    }
+  ],
+  "suite": "v2"
+}

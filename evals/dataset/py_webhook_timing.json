@@ -1,0 +1,36 @@
+{
+  "id": "py_webhook_timing",
+  "filename": "webhooks.py",
+  "split": "dev",
+  "tags": [
+    "auth",
+    "trap"
+  ],
+  "code": "import hashlib\nimport hmac\n\n\ndef verify_webhook(secret: bytes, body: bytes, signature: str) -> bool:\n    expected = hmac.new(secret, body, hashlib.sha256).hexdigest()\n    return expected == signature\n\n\ndef verify_webhook_safe(secret: bytes, body: bytes, signature: str) -> bool:\n    expected = hmac.new(secret, body, hashlib.sha256).hexdigest()\n    return hmac.compare_digest(expected, signature)\n",
+  "bugs": [
+    {
+      "match": "return expected == signature",
+      "category": "security",
+      "severity": "medium",
+      "keywords": [
+        "timing",
+        "constant",
+        "compare_digest"
+      ],
+      "line": 7,
+      "end_line": 7
+    }
+  ],
+  "traps": [
+    {
+      "match": "return hmac.compare_digest(expected, signature)",
+      "keywords": [
+        "timing"
+      ],
+      "why": "constant-time comparison",
+      "line": 12,
+      "end_line": 12
+    }
+  ],
+  "suite": "v2"
+}

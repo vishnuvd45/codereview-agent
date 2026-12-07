@@ -1,0 +1,36 @@
+{
+  "id": "go_sql_sprintf",
+  "filename": "store.go",
+  "split": "dev",
+  "tags": [
+    "sql",
+    "trap"
+  ],
+  "code": "package store\n\nimport (\n\t\"database/sql\"\n\t\"fmt\"\n)\n\nfunc FindUser(db *sql.DB, name string) (*sql.Rows, error) {\n\tquery := fmt.Sprintf(\"SELECT id, name FROM users WHERE name = '%s'\", name)\n\treturn db.Query(query)\n}\n\nfunc FindUserByID(db *sql.DB, id int64) (*sql.Rows, error) {\n\treturn db.Query(\"SELECT id, name FROM users WHERE id = $1\", id)\n}\n",
+  "bugs": [
+    {
+      "match": "query := fmt.Sprintf(",
+      "category": "security",
+      "severity": "critical",
+      "keywords": [
+        "sql",
+        "inject"
+      ],
+      "line": 9,
+      "end_line": 9
+    }
+  ],
+  "traps": [
+    {
+      "match": "WHERE id = $1\", id)",
+      "keywords": [
+        "sql",
+        "inject"
+      ],
+      "why": "parameterized query",
+      "line": 14,
+      "end_line": 14
+    }
+  ],
+  "suite": "v2"
+}

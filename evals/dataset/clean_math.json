@@ -2,5 +2,10 @@
   "id": "clean_math",
   "filename": "math_utils.py",
   "code": "def clamp(value, low, high):\n    \"\"\"Limit value to the range [low, high].\"\"\"\n    if low > high:\n        raise ValueError(\"low must be <= high\")\n    return max(low, min(value, high))\n\n\ndef mean(values):\n    \"\"\"Average of values; 0.0 for an empty list.\"\"\"\n    if not values:\n        return 0.0\n    return sum(values) / len(values)\n",
-  "bugs": []
+  "bugs": [],
+  "split": "dev",
+  "suite": "v1",
+  "tags": [
+    "clean"
+  ]
 }

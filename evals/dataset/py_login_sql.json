@@ -1,0 +1,37 @@
+{
+  "id": "py_login_sql",
+  "filename": "login.py",
+  "split": "dev",
+  "tags": [
+    "sql",
+    "auth"
+  ],
+  "code": "import sqlite3\n\n\ndef login(conn: sqlite3.Connection, username: str, password: str) -> bool:\n    row = conn.execute(\n        \"SELECT password_hash FROM users WHERE username = '\" + username + \"'\"\n    ).fetchone()\n    if row is None:\n        return False\n    return row[0] == password\n",
+  "bugs": [
+    {
+      "match": "WHERE username = '\" + username",
+      "category": "security",
+      "severity": "critical",
+      "keywords": [
+        "sql",
+        "inject"
+      ],
+      "line": 6,
+      "end_line": 6
+    },
+    {
+      "match": "return row[0] == password",
+      "category": "security",
+      "severity": "high",
+      "keywords": [
+        "hash",
+        "plain",
+        "timing",
+        "constant"
+      ],
+      "line": 10,
+      "end_line": 10
+    }
+  ],
+  "suite": "v2"
+}

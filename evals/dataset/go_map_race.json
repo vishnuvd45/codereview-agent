@@ -1,0 +1,26 @@
+{
+  "id": "go_map_race",
+  "filename": "hits.go",
+  "split": "heldout",
+  "tags": [
+    "concurrency"
+  ],
+  "code": "package counter\n\nimport \"sync\"\n\ntype Hits struct {\n\tmu\t sync.Mutex\n\tcounts map[string]int\n}\n\nfunc NewHits() *Hits {\n\treturn &Hits{counts: make(map[string]int)}\n}\n\nfunc (h *Hits) Add(path string) {\n\th.mu.Lock()\n\th.counts[path]++\n\th.mu.Unlock()\n}\n\nfunc (h *Hits) Get(path string) int {\n\treturn h.counts[path]\n}\n",
+  "bugs": [
+    {
+      "match": "func (h *Hits) Get(path string) int {",
+      "until": "return h.counts[path]",
+      "category": "bug",
+      "severity": "high",
+      "keywords": [
+        "lock",
+        "race",
+        "mutex",
+        "concurren"
+      ],
+      "line": 20,
+      "end_line": 21
+    }
+  ],
+  "suite": "v2"
+}

@@ -1,0 +1,38 @@
+{
+  "id": "py_unbounded_retry",
+  "filename": "fetcher.py",
+  "split": "dev",
+  "tags": [
+    "reliability",
+    "performance"
+  ],
+  "code": "import time\n\nimport requests\n\n\ndef fetch_with_retry(url: str) -> dict:\n    while True:\n        try:\n            return requests.get(url).json()\n        except requests.RequestException:\n            time.sleep(1)\n",
+  "bugs": [
+    {
+      "match": "while True:",
+      "category": "bug",
+      "severity": "medium",
+      "keywords": [
+        "infinite",
+        "unbounded",
+        "forever",
+        "retry",
+        "limit",
+        "max"
+      ],
+      "line": 7,
+      "end_line": 7
+    },
+    {
+      "match": "return requests.get(url).json()",
+      "category": "bug",
+      "severity": "medium",
+      "keywords": [
+        "timeout"
+      ],
+      "line": 9,
+      "end_line": 9
+    }
+  ],
+  "suite": "v2"
+}

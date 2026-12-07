@@ -21,5 +21,10 @@
       "line": 10,
       "end_line": 10
     }
+  ],
+  "split": "dev",
+  "suite": "v1",
+  "tags": [
+    "logic"
   ]
 }

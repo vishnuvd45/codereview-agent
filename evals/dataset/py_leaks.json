@@ -1,0 +1,38 @@
+{
+  "id": "py_leaks",
+  "filename": "net_utils.py",
+  "split": "heldout",
+  "tags": [
+    "leak"
+  ],
+  "code": "import socket\n\n\ndef fetch_banner(host: str, port: int) -> bytes:\n    s = socket.create_connection((host, port), timeout=5)\n    data = s.recv(1024)\n    return data\n\n\ndef count_lines(path: str) -> int:\n    f = open(path)\n    return sum(1 for _ in f)\n",
+  "bugs": [
+    {
+      "match": "s = socket.create_connection(",
+      "category": "bug",
+      "severity": "medium",
+      "keywords": [
+        "close",
+        "leak",
+        "context manager",
+        "with "
+      ],
+      "line": 5,
+      "end_line": 5
+    },
+    {
+      "match": "f = open(path)",
+      "category": "bug",
+      "severity": "low",
+      "keywords": [
+        "close",
+        "leak",
+        "context manager",
+        "with "
+      ],
+      "line": 11,
+      "end_line": 11
+    }
+  ],
+  "suite": "v2"
+}

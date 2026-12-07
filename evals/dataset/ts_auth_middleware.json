@@ -1,0 +1,40 @@
+{
+  "id": "ts_auth_middleware",
+  "filename": "requireAuth.ts",
+  "split": "dev",
+  "tags": [
+    "auth"
+  ],
+  "code": "import { Request, Response, NextFunction } from \"express\";\nimport jwt from \"jsonwebtoken\";\n\nexport function requireAuth(req: Request, res: Response, next: NextFunction) {\n  const header = req.headers.authorization ?? \"\";\n  const token = header.replace(\"Bearer \", \"\");\n  try {\n    const payload = jwt.verify(token, process.env.JWT_SECRET as string, { algorithms: [\"HS256\", \"none\"] });\n    (req as any).user = payload;\n  } catch (err) {\n    console.warn(\"invalid token\", err);\n  }\n  next();\n}\n",
+  "bugs": [
+    {
+      "match": "algorithms: [\"HS256\", \"none\"]",
+      "category": "security",
+      "severity": "critical",
+      "keywords": [
+        "none",
+        "algorithm",
+        "unsigned"
+      ],
+      "line": 8,
+      "end_line": 8
+    },
+    {
+      "match": "} catch (err) {",
+      "until": "  next();",
+      "category": "security",
+      "severity": "critical",
+      "keywords": [
+        "next",
+        "401",
+        "unauthor",
+        "bypass",
+        "continue",
+        "reject"
+      ],
+      "line": 10,
+      "end_line": 13
+    }
+  ],
+  "suite": "v2"
+}

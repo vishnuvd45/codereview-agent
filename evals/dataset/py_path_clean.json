@@ -1,0 +1,24 @@
+{
+  "id": "py_path_clean",
+  "filename": "reports.py",
+  "split": "heldout",
+  "tags": [
+    "clean",
+    "trap"
+  ],
+  "code": "from pathlib import Path\n\nBASE = Path(\"/srv/reports\").resolve()\n\n\ndef open_report(name: str) -> bytes:\n    path = (BASE / name).resolve()\n    if not path.is_relative_to(BASE):\n        raise PermissionError(\"outside the reports folder\")\n    return path.read_bytes()\n",
+  "bugs": [],
+  "traps": [
+    {
+      "match": "path = (BASE / name).resolve()",
+      "keywords": [
+        "travers",
+        "path injection"
+      ],
+      "why": "resolved and checked against the base folder",
+      "line": 7,
+      "end_line": 7
+    }
+  ],
+  "suite": "v2"
+}

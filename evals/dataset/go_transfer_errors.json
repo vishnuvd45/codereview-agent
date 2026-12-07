@@ -1,0 +1,41 @@
+{
+  "id": "go_transfer_errors",
+  "filename": "transfer.go",
+  "split": "dev",
+  "tags": [
+    "financial"
+  ],
+  "code": "package payments\n\nimport \"errors\"\n\nvar ErrInsufficient = errors.New(\"insufficient funds\")\n\ntype Ledger interface {\n\tDebit(account string, cents int64) error\n\tCredit(account string, cents int64) error\n}\n\nfunc Transfer(l Ledger, from, to string, cents int64) error {\n\tif err := l.Debit(from, cents); err != nil {\n\t\treturn err\n\t}\n\tl.Credit(to, cents)\n\treturn nil\n}\n",
+  "bugs": [
+    {
+      "match": "l.Credit(to, cents)",
+      "category": "bug",
+      "severity": "high",
+      "keywords": [
+        "error",
+        "ignored",
+        "unchecked",
+        "rollback",
+        "lost",
+        "compensat"
+      ],
+      "line": 16,
+      "end_line": 16
+    },
+    {
+      "match": "func Transfer(",
+      "until": "return nil",
+      "category": "bug",
+      "severity": "medium",
+      "keywords": [
+        "negative",
+        "positive",
+        "validat",
+        "zero"
+      ],
+      "line": 12,
+      "end_line": 17
+    }
+  ],
+  "suite": "v2"
+}

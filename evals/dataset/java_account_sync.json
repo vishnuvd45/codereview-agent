@@ -1,0 +1,41 @@
+{
+  "id": "java_account_sync",
+  "filename": "Account.java",
+  "split": "heldout",
+  "tags": [
+    "concurrency",
+    "financial"
+  ],
+  "code": "import java.math.BigDecimal;\n\npublic class Account {\n    private BigDecimal balance = BigDecimal.ZERO;\n\n    public void deposit(BigDecimal amount) {\n        balance = balance.add(amount);\n    }\n\n    public synchronized boolean withdraw(BigDecimal amount) {\n        if (balance.compareTo(amount) < 0) {\n            return false;\n        }\n        balance = balance.subtract(amount);\n        return true;\n    }\n\n    public static void transfer(Account from, Account to, BigDecimal amount) {\n        if (from.withdraw(amount)) {\n            to.deposit(amount);\n        }\n    }\n}\n",
+  "bugs": [
+    {
+      "match": "public void deposit(BigDecimal amount) {",
+      "until": "balance = balance.add(amount);",
+      "category": "bug",
+      "severity": "high",
+      "keywords": [
+        "synchron",
+        "race",
+        "thread",
+        "atomic",
+        "lock"
+      ],
+      "line": 6,
+      "end_line": 7
+    },
+    {
+      "match": "public synchronized boolean withdraw(",
+      "until": "to.deposit(amount);",
+      "category": "bug",
+      "severity": "medium",
+      "keywords": [
+        "negative",
+        "positive",
+        "validat"
+      ],
+      "line": 10,
+      "end_line": 20
+    }
+  ],
+  "suite": "v2"
+}

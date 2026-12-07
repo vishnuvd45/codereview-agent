@@ -1,0 +1,26 @@
+{
+  "id": "js_bcrypt_clean",
+  "filename": "passwords.js",
+  "split": "dev",
+  "tags": [
+    "auth",
+    "clean",
+    "trap"
+  ],
+  "code": "const bcrypt = require(\"bcrypt\");\n\nasync function checkPassword(user, password) {\n  if (!user || typeof password !== \"string\") {\n    return false;\n  }\n  return bcrypt.compare(password, user.passwordHash);\n}\n\nmodule.exports = { checkPassword };\n",
+  "bugs": [],
+  "traps": [
+    {
+      "match": "return bcrypt.compare(password, user.passwordHash);",
+      "keywords": [
+        "timing",
+        "plaintext",
+        "plain text"
+      ],
+      "why": "bcrypt.compare is the right call",
+      "line": 7,
+      "end_line": 7
+    }
+  ],
+  "suite": "v2"
+}

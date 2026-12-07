@@ -1,0 +1,43 @@
+{
+  "id": "ts_cache_race",
+  "filename": "rates.ts",
+  "split": "dev",
+  "tags": [
+    "concurrency"
+  ],
+  "code": "const cache = new Map<string, number>();\nlet inFlight = 0;\n\nexport async function getRate(currency: string, fetchRate: (c: string) => Promise<number>): Promise<number> {\n  if (!cache.has(currency)) {\n    inFlight++;\n    const rate = await fetchRate(currency);\n    cache.set(currency, rate);\n    inFlight--;\n  }\n  return cache.get(currency)!;\n}\n\nexport function pending(): number {\n  return inFlight;\n}\n",
+  "bugs": [
+    {
+      "match": "if (!cache.has(currency)) {",
+      "until": "cache.set(currency, rate);",
+      "category": "bug",
+      "severity": "medium",
+      "keywords": [
+        "concurren",
+        "race",
+        "duplicate",
+        "stampede",
+        "parallel",
+        "twice"
+      ],
+      "line": 5,
+      "end_line": 8
+    },
+    {
+      "match": "const rate = await fetchRate(currency);",
+      "until": "inFlight--;",
+      "category": "bug",
+      "severity": "low",
+      "keywords": [
+        "finally",
+        "throw",
+        "reject",
+        "error",
+        "decrement"
+      ],
+      "line": 7,
+      "end_line": 9
+    }
+  ],
+  "suite": "v2"
+}

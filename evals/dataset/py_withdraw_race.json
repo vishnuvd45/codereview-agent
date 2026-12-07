@@ -1,0 +1,41 @@
+{
+  "id": "py_withdraw_race",
+  "filename": "wallet.py",
+  "split": "dev",
+  "tags": [
+    "concurrency",
+    "financial"
+  ],
+  "code": "import threading\n\n_balances: dict[str, int] = {}\n_lock = threading.Lock()\n\n\ndef deposit(account: str, amount: int) -> None:\n    with _lock:\n        _balances[account] = _balances.get(account, 0) + amount\n\n\ndef withdraw(account: str, amount: int) -> bool:\n    current = _balances.get(account, 0)\n    if current < amount:\n        return False\n    _balances[account] = current - amount\n    return True\n",
+  "bugs": [
+    {
+      "match": "def withdraw(",
+      "until": "return True",
+      "category": "bug",
+      "severity": "high",
+      "keywords": [
+        "lock",
+        "race",
+        "thread",
+        "atomic",
+        "concurren"
+      ],
+      "line": 12,
+      "end_line": 17
+    },
+    {
+      "match": "def deposit(",
+      "until": "return True",
+      "category": "bug",
+      "severity": "medium",
+      "keywords": [
+        "negative",
+        "positive",
+        "validat"
+      ],
+      "line": 7,
+      "end_line": 17
+    }
+  ],
+  "suite": "v2"
+}

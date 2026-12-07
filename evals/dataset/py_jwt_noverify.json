@@ -1,0 +1,38 @@
+{
+  "id": "py_jwt_noverify",
+  "filename": "tokens.py",
+  "split": "dev",
+  "tags": [
+    "auth",
+    "trap"
+  ],
+  "code": "import os\n\nimport jwt\n\nSECRET = os.environ[\"JWT_SECRET\"]\n\n\ndef current_user(token: str) -> dict:\n    claims = jwt.decode(token, options={\"verify_signature\": False})\n    return {\"id\": claims[\"sub\"], \"role\": claims.get(\"role\", \"user\")}\n\n\ndef require_admin(token: str) -> None:\n    if current_user(token)[\"role\"] != \"admin\":\n        raise PermissionError(\"admin only\")\n",
+  "bugs": [
+    {
+      "match": "options={\"verify_signature\": False}",
+      "category": "security",
+      "severity": "critical",
+      "keywords": [
+        "signature",
+        "verif",
+        "forg"
+      ],
+      "line": 9,
+      "end_line": 9
+    }
+  ],
+  "traps": [
+    {
+      "match": "SECRET = os.environ[\"JWT_SECRET\"]",
+      "keywords": [
+        "hardcoded",
+        "hard-coded",
+        "hard coded"
+      ],
+      "why": "the secret is read from the environment",
+      "line": 5,
+      "end_line": 5
+    }
+  ],
+  "suite": "v2"
+}

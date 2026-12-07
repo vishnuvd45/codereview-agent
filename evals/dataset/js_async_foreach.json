@@ -1,0 +1,27 @@
+{
+  "id": "js_async_foreach",
+  "filename": "charges.js",
+  "split": "dev",
+  "tags": [
+    "financial",
+    "concurrency"
+  ],
+  "code": "async function chargeAll(orders, payments) {\n  let charged = 0;\n  orders.forEach(async (order) => {\n    await payments.charge(order.customerId, order.amount);\n    charged += order.amount;\n  });\n  return charged;\n}\n\nmodule.exports = { chargeAll };\n",
+  "bugs": [
+    {
+      "match": "orders.forEach(async (order) => {",
+      "category": "bug",
+      "severity": "high",
+      "keywords": [
+        "await",
+        "foreach",
+        "promise",
+        "async",
+        "before"
+      ],
+      "line": 3,
+      "end_line": 3
+    }
+  ],
+  "suite": "v2"
+}

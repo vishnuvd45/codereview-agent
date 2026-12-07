@@ -1,0 +1,39 @@
+{
+  "id": "java_perf",
+  "filename": "ReportBuilder.java",
+  "split": "heldout",
+  "tags": [
+    "performance"
+  ],
+  "code": "import java.util.List;\n\npublic class ReportBuilder {\n    public String build(List<String> names) {\n        String out = \"\";\n        for (String n : names) {\n            out = out + n + \";\";\n        }\n        return out;\n    }\n\n    public boolean containsAll(List<String> haystack, List<String> needles) {\n        for (String n : needles) {\n            if (!haystack.contains(n)) {\n                return false;\n            }\n        }\n        return true;\n    }\n}\n",
+  "bugs": [
+    {
+      "match": "out = out + n + \";\";",
+      "category": "performance",
+      "severity": "low",
+      "keywords": [
+        "stringbuilder",
+        "concat",
+        "quadratic",
+        "string"
+      ],
+      "line": 7,
+      "end_line": 7
+    },
+    {
+      "match": "if (!haystack.contains(n)) {",
+      "category": "performance",
+      "severity": "low",
+      "keywords": [
+        "set",
+        "hash",
+        "o(n",
+        "quadratic",
+        "contains"
+      ],
+      "line": 14,
+      "end_line": 14
+    }
+  ],
+  "suite": "v2"
+}

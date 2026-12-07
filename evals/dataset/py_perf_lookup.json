@@ -1,0 +1,40 @@
+{
+  "id": "py_perf_lookup",
+  "filename": "vip.py",
+  "split": "dev",
+  "tags": [
+    "performance"
+  ],
+  "code": "def vip_orders(orders: list[dict], vip_ids: list[int]) -> list[dict]:\n    result = []\n    for order in orders:\n        if order[\"customer_id\"] in vip_ids:\n            result.append(order)\n    return result\n\n\ndef build_csv(rows: list[list[str]]) -> str:\n    out = \"\"\n    for row in rows:\n        out += \",\".join(row) + \"\\n\"\n    return out\n",
+  "bugs": [
+    {
+      "match": "if order[\"customer_id\"] in vip_ids:",
+      "category": "performance",
+      "severity": "low",
+      "keywords": [
+        "set",
+        "list",
+        "o(n",
+        "quadratic",
+        "membership",
+        "lookup"
+      ],
+      "line": 4,
+      "end_line": 4
+    },
+    {
+      "match": "out += \",\".join(row)",
+      "category": "performance",
+      "severity": "low",
+      "keywords": [
+        "concat",
+        "join",
+        "quadratic",
+        "string"
+      ],
+      "line": 12,
+      "end_line": 12
+    }
+  ],
+  "suite": "v2"
+}

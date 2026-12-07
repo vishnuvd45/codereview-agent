@@ -1,0 +1,36 @@
+{
+  "id": "ts_sql_template",
+  "filename": "users.ts",
+  "split": "dev",
+  "tags": [
+    "sql",
+    "trap"
+  ],
+  "code": "import { Pool } from \"pg\";\n\nconst pool = new Pool();\n\nexport async function findUserByEmail(email: string) {\n  const result = await pool.query(`SELECT id, email FROM users WHERE email = '${email}'`);\n  return result.rows[0];\n}\n\nexport async function findUserById(id: number) {\n  const result = await pool.query(\"SELECT id, email FROM users WHERE id = $1\", [id]);\n  return result.rows[0];\n}\n",
+  "bugs": [
+    {
+      "match": "WHERE email = '${email}'",
+      "category": "security",
+      "severity": "critical",
+      "keywords": [
+        "sql",
+        "inject"
+      ],
+      "line": 6,
+      "end_line": 6
+    }
+  ],
+  "traps": [
+    {
+      "match": "WHERE id = $1\", [id]",
+      "keywords": [
+        "sql",
+        "inject"
+      ],
+      "why": "parameterized query",
+      "line": 11,
+      "end_line": 11
+    }
+  ],
+  "suite": "v2"
+}

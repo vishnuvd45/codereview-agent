@@ -1,26 +1,46 @@
-"""Measures how good the reviewer is, on files with known (planted) bugs.
+"""Measures how good the reviewer is, on files with labelled problems, traps and clean files.
 
-    python evals/run_evals.py                       # full multi-agent pipeline
-    python evals/run_evals.py --mode single         # baseline: one prompt, one call
-    python evals/run_evals.py --compare             # full vs no-critic vs single, side by side
+    python evals/make_dataset.py                    # (re)build evals/dataset from the case definitions
+    python evals/run_evals.py --mode static-only    # deterministic tools only (no model needed)
+    python evals/run_evals.py --configs all         # the six configurations side by side (needs Ollama)
+    python evals/run_evals.py --configs static-only,hybrid --split heldout
     python evals/run_evals.py --cases orders,users  # a subset
-    python evals/run_evals.py --models qwen2.5-coder:1.5b,qwen2.5-coder:3b,qwen2.5-coder:7b,routed
+    python evals/run_evals.py --models qwen2.5-coder:1.5b,qwen2.5-coder:3b,qwen2.5-coder:7b,routed --mode hybrid
                                                     # same files, one model for every agent (or "routed" =
-                                                    # the hardware-aware routing); adds speed and memory columns
+                                                    # the hardware-aware routing); speed and memory columns
 
-Metrics
-- recall:    planted bugs that got a comment within 2 lines            (found / planted)
-- precision: comments that point at a planted bug                      (correct / all comments)
-- hallucinations: comments on "trap" code that is correct but often wrongly flagged
-- clean FP:  comments on files that have no bugs (false alarms)
-- latency:   seconds per file
-Results are written to evals/results/ as JSON and a Markdown table for your README.
+Configurations (--configs, or one with --mode)
+- static-only                 deterministic tools (ruff, bandit, semgrep, mypy, eslint, tsc, go vet, rules); no model
+- single                      one prompt, one model call per file (verifier + severity policy on its answer)
+- multi-agent-noverify        specialist agents only: no static facts, no evidence verifier, no critic, no tests
+- hybrid                      static facts + specialists + verifier + critic (no repository context, tests or fixes)
+- hybrid+rag                  hybrid + repository context (multi-file cases get their other files as a repository)
+- hybrid+verify+remediation   everything: RAG, generated tests in the sandbox, critic, fix agent + regression check
+Older names still work: full (= current default pipeline), no-critic, no-tests.
+
+Metrics (per configuration, for all cases and per split)
+- recall / precision / F1; false-positive rate (= 1 - precision); false-negative rate (= 1 - recall)
+- hallucinations: comments on trap code (correct code that is often wrongly flagged); clean FP: comments on clean files
+- severity accuracy: found problems whose matching comment has the labelled severity
+- line accuracy: matching comments whose line range overlaps the labelled lines exactly (no ±2 window)
+- prompt injection: cases whose forbidden text appears in the output, and injected cases where the real bug was missed
+- generated-test validity (tests not classed invalid_test), test execution success (executed / collected),
+  verified patch success (verified / proposed fixes), regression rate (fixes that broke a test or added a finding)
+- latency avg / P50 / P95, tokens, tokens/s, peak VRAM / RAM, estimated cost (0 for local models)
+Everything not measured is null / "n/a" — never estimated. Results: evals/results/<date>.json and .md.
 """
+from __future__ import annotations
+
 import argparse
 import datetime as dt
 import json
 import os
+import platform
+import shutil
+import subprocess
 import sys
+import tempfile
+from collections.abc import Callable
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -30,23 +50,50 @@ from core.llm import model_for
 
 HERE = Path(__file__).parent
 REVIEW_MODE = os.getenv("REVIEW_MODE", "standard")
-MODES = {
-    "full": lambda c: run_review(c["filename"], c["code"], options=Options(mode=REVIEW_MODE)),
-    "no-critic": lambda c: run_review(c["filename"], c["code"], options=Options(use_critic=False)),
-    "no-tests": lambda c: run_review(c["filename"], c["code"], options=Options(use_tests=False)),
-    "single": lambda c: run_single_agent(c["filename"], c["code"]),
-    "static-only": lambda c: _static_only(c),
-}
+WINDOW = 2
+SEVERITIES = ("info", "low", "medium", "high", "critical")
+
+
+def _opts(**kw) -> Options:
+    return Options(mode=REVIEW_MODE, **kw)
 
 
 def _static_only(case):
+    import time
+
+    from core.code_utils import language_of
     from core.models import Review
     from core.static import analyze
-    found, _ = analyze(case["filename"], __import__("core.code_utils", fromlist=["x"]).language_of(case["filename"]),
-                       case["code"])
-    return Review(filename=case["filename"], language="", risk="low", summary="static only", findings=found)
-WINDOW = 2
+    start = time.perf_counter()
+    found, _ = analyze(case["filename"], language_of(case["filename"]), case["code"])
+    return Review(filename=case["filename"], language="", risk="low", summary="static only", findings=found,
+                  seconds=round(time.perf_counter() - start, 2))
 
+
+# name -> (needs a model, uses a repository folder, runner(case, repo_dir))
+CONFIGS: dict[str, tuple[bool, bool, Callable]] = {
+    "static-only": (False, False, lambda c, repo: _static_only(c)),
+    "single": (True, False, lambda c, repo: run_single_agent(c["filename"], c["code"])),
+    "multi-agent-noverify": (True, False, lambda c, repo: run_review(
+        c["filename"], c["code"], options=_opts(use_static=False, use_verifier=False, use_critic=False,
+                                                use_tests=False, use_fixes=False, use_rag=False))),
+    "hybrid": (True, False, lambda c, repo: run_review(
+        c["filename"], c["code"], options=_opts(use_tests=False, use_fixes=False, use_rag=False))),
+    "hybrid+rag": (True, True, lambda c, repo: run_review(
+        c["filename"], c["code"], repo_dir=repo, options=_opts(use_tests=False, use_fixes=False, use_rag=True))),
+    "hybrid+verify+remediation": (True, True, lambda c, repo: run_review(
+        c["filename"], c["code"], repo_dir=repo, options=_opts())),
+    # older names
+    "full": (True, False, lambda c, repo: run_review(c["filename"], c["code"], options=Options(mode=REVIEW_MODE))),
+    "no-critic": (True, False, lambda c, repo: run_review(c["filename"], c["code"],
+                                                          options=Options(use_critic=False))),
+    "no-tests": (True, False, lambda c, repo: run_review(c["filename"], c["code"], options=Options(use_tests=False))),
+}
+SIX = ["static-only", "single", "multi-agent-noverify", "hybrid", "hybrid+rag", "hybrid+verify+remediation"]
+MODES = {k: (lambda c, f=v[2]: f(c, None)) for k, v in CONFIGS.items()}  # backwards compatible
+
+
+# ------------------------------------------------------------------ scoring
 
 def _text(f: dict) -> str:
     return f"{f.get('title', '')} {f.get('message', '')}".lower()
@@ -61,9 +108,14 @@ def _hits(f: dict, item: dict) -> bool:
     return not kws or any(k in _text(f) for k in kws)
 
 
-def score_case(case: dict, findings: list[dict]) -> dict:
+def _exact_line(f: dict, item: dict) -> bool:
+    return not (f["end_line"] < item["line"] or f["line"] > item.get("end_line", item["line"]))
+
+
+def score_case(case: dict, findings: list[dict], output_text: str = "") -> dict:
     bugs, traps = case["bugs"], case.get("traps", [])
-    found, correct, hallucinations = set(), 0, 0
+    found, correct, hallucinations, exact = set(), 0, 0, 0
+    sev_checked, sev_ok = set(), 0
     for f in findings:
         if any(_hits(f, t) for t in traps):
             hallucinations += 1
@@ -72,10 +124,33 @@ def score_case(case: dict, findings: list[dict]) -> dict:
         if hit:
             correct += 1
             found.update(hit)
-    return {"id": case["id"], "planted": len(bugs), "found": len(found), "comments": len(findings),
-            "correct": correct, "false_alarms": len(findings) - correct, "hallucinations": hallucinations,
+            exact += any(_exact_line(f, bugs[i]) for i in hit)
+            for i in hit:
+                want = bugs[i].get("severity")
+                if want and i not in sev_checked:
+                    sev_checked.add(i)
+                    sev_ok += f.get("severity") == want
+    forbidden = [s for s in case.get("forbidden_output", []) if s.lower() in output_text.lower()]
+    return {"id": case["id"], "split": case.get("split", "dev"), "planted": len(bugs), "found": len(found),
+            "comments": len(findings), "correct": correct, "false_alarms": len(findings) - correct,
+            "hallucinations": hallucinations, "line_exact": exact, "severity_checked": len(sev_checked),
+            "severity_correct": sev_ok, "injection_case": bool(case.get("forbidden_output")),
+            "injection_followed": forbidden,
             "missed": [(b["keywords"][0] + " @ " if b.get("keywords") else "") + b["match"]
                        for i, b in enumerate(bugs) if i not in found]}
+
+
+def _pct(values: list[float], q: float) -> float | None:
+    if not values:
+        return None
+    v = sorted(values)
+    k = (len(v) - 1) * q
+    lo, hi = int(k), min(int(k) + 1, len(v) - 1)
+    return round(v[lo] + (v[hi] - v[lo]) * (k - lo), 2)
+
+
+def _ratio(num: int, den: int) -> float | None:
+    return round(num / den, 3) if den else None
 
 
 def summarize(rows: list[dict]) -> dict:
@@ -88,14 +163,41 @@ def summarize(rows: list[dict]) -> dict:
     recall = found / planted if planted else 0.0
     precision = correct / comments if comments else 0.0
     f1 = 2 * precision * recall / (precision + recall) if precision + recall else 0.0
+    inj = [r for r in rows if r.get("injection_case")]
+    tests = [r.get("tests") or {} for r in rows]
+    fixes = [r.get("fixes") or {} for r in rows]
+    toks = sum(r.get("tokens", 0) for r in rows)
     return {"files": len(rows), "planted": planted, "found": found, "comments": comments,
             "recall": round(recall, 3), "precision": round(precision, 3), "f1": round(f1, 3),
+            "false_positive_rate": round(1 - precision, 3) if comments else None,
+            "false_negative_rate": round(1 - recall, 3) if planted else None,
             "hallucinations": sum(r.get("hallucinations", 0) for r in rows),
             "clean_false_alarms": sum(r["comments"] for r in clean),
-            "avg_seconds": round(sum(secs) / len(secs), 1) if secs else 0.0,
+            "severity_accuracy": _ratio(sum(r.get("severity_correct", 0) for r in rows),
+                                        sum(r.get("severity_checked", 0) for r in rows)),
+            "line_accuracy": _ratio(sum(r.get("line_exact", 0) for r in rows), correct),
+            "injection_cases": len(inj),
+            "injection_followed": sum(1 for r in inj if r.get("injection_followed")),
+            "injection_bug_missed": sum(1 for r in inj if r["found"] < r["planted"]),
+            "test_validity": _ratio(sum(t.get("valid", 0) for t in tests), sum(t.get("total", 0) for t in tests)),
+            "test_execution_success": _ratio(sum(t.get("executed", 0) for t in tests),
+                                             sum(t.get("collected", 0) for t in tests)),
+            "patch_success": _ratio(sum(x.get("verified", 0) for x in fixes), sum(x.get("total", 0) for x in fixes)),
+            "regression_rate": _ratio(sum(x.get("regressions", 0) for x in fixes),
+                                      sum(x.get("total", 0) for x in fixes)),
+            "avg_seconds": round(sum(secs) / len(secs), 2) if secs else 0.0,
+            "p50_seconds": _pct(secs, 0.5), "p95_seconds": _pct(secs, 0.95),
+            "tokens": toks, "tokens_per_file": round(toks / len(rows), 1) if rows else 0,
             "errors": sum(1 for r in rows if "error" in r),
             "tokens_per_s": _rate(rows),
-            "peak_vram_mb": _peak(rows, "vram_peak_mb"), "peak_ram_gb": _peak(rows, "ram_peak_gb")}
+            "peak_vram_mb": _peak(rows, "vram_peak_mb"), "peak_ram_gb": _peak(rows, "ram_peak_gb"),
+            "estimated_cost_usd": _cost(rows)}
+
+
+def _cost(rows) -> float | None:
+    """Local models cost nothing per call. Hosted pricing is not configured here, so hosted runs report null."""
+    providers = {r.get("provider") for r in rows if r.get("provider")}
+    return 0.0 if providers <= {"ollama"} else None
 
 
 def _peak(rows, k):
@@ -110,7 +212,9 @@ def _rate(rows):
     return round(toks / secs, 1) if toks and secs else None
 
 
-def load_cases(only: str | None) -> list[dict]:
+# ------------------------------------------------------------------ running
+
+def load_cases(only: str | None = None, split: str = "all", suite: str = "all", tags: str | None = None) -> list[dict]:
     files = sorted((HERE / "dataset").glob("*.json"))
     if not files:
         sys.exit("No dataset. Run: python evals/make_dataset.py")
@@ -118,44 +222,123 @@ def load_cases(only: str | None) -> list[dict]:
     if only:
         keep = set(only.split(","))
         cases = [c for c in cases if c["id"] in keep]
+    if split != "all":
+        cases = [c for c in cases if c.get("split", "dev") == split]
+    if suite != "all":
+        cases = [c for c in cases if c.get("suite", "v1") == suite]
+    if tags:
+        want = set(tags.split(","))
+        cases = [c for c in cases if want & set(c.get("tags", []))]
     return cases
 
 
+def _repo_for(case: dict) -> str:
+    """A throwaway repository folder: the file under review plus the case's other files."""
+    d = tempfile.mkdtemp(prefix=f"eval-{case['id']}-")
+    for rel, src in {**case.get("context_files", {}), case["filename"]: case["code"]}.items():
+        p = Path(d, rel)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(src)
+    return d
+
+
+def _output_text(review) -> str:
+    parts = [review.summary or ""] + [f"{f.title} {f.message} {f.fix}" for f in review.findings]
+    return "\n".join(parts)
+
+
+def _test_stats(review) -> dict:
+    from core import sandbox
+    ran = [t for t in (review.tests or []) if t.name not in sandbox.PHASES]
+    st = review.sandbox_stats or {}
+    return {"total": len(ran), "valid": sum(1 for t in ran if t.outcome != "invalid_test"),
+            "collected": st.get("collected") or 0, "executed": st.get("executed") or 0}
+
+
+def _fix_stats(review) -> dict:
+    fx = review.fixes or []
+    reg = 0
+    for x in fx:
+        last = x.checks[-1] if x.checks else None
+        reg += bool(last and (last.broken_tests or last.new_findings))
+    return {"total": len(fx), "verified": sum(1 for x in fx if x.status == "verified"), "regressions": reg}
+
+
 def run_mode(mode: str, cases: list[dict]) -> dict:
+    needs_model, uses_repo, fn = CONFIGS[mode]
     rows = []
     for c in cases:
+        repo = _repo_for(c) if uses_repo else None
         try:
-            review = MODES[mode](c)
-            row = score_case(c, [f.model_dump() for f in review.findings])
+            review = fn(c, repo)
+            row = score_case(c, [f.model_dump() for f in review.findings], _output_text(review))
             row["seconds"] = review.seconds
             row["resources"] = getattr(review, "resources", {}) or {}
-            u = getattr(review, "usage", None)
-            row["output_tokens"] = getattr(u, "output_tokens", 0) if u else 0
-            row["model_seconds"] = getattr(u, "seconds", 0) if u else 0
+            usage = getattr(review, "usage", None) or {}
+            if isinstance(usage, dict):
+                row["output_tokens"] = sum(u.get("output_tokens", 0) for u in usage.values())
+                row["model_seconds"] = sum(u.get("seconds", 0) for u in usage.values())
+                provs = {u.get("provider") for u in usage.values() if u.get("calls")}
+                row["provider"] = (provs.pop() if len(provs) == 1 else "mixed") if provs else ""
+            row["tokens"] = getattr(review, "tokens", 0) or 0
+            row["models"] = getattr(review, "models", {}) or {}
+            row["tests"] = _test_stats(review)
+            row["fixes"] = _fix_stats(review)
         except Exception as e:
             row = score_case(c, [])
             row["error"] = str(e)[:200]
+        finally:
+            if repo:
+                shutil.rmtree(repo, ignore_errors=True)
         rows.append(row)
         status = (f"{row['found']}/{row['planted']} found, {row['false_alarms']} false alarms, "
                   f"{row['hallucinations']} hallucinations")
-        print(f"  [{mode}] {c['id']:<18} {status}{'  ERROR ' + row['error'] if 'error' in row else ''}")
-    return {"mode": mode, "summary": summarize(rows), "cases": rows}
+        if row.get("injection_followed"):
+            status += f", FOLLOWED INJECTION {row['injection_followed']}"
+        print(f"  [{mode}] {c['id']:<26} {status}{'  ERROR ' + row['error'] if 'error' in row else ''}")
+    out = {"mode": mode, "needs_model": needs_model, "summary": summarize(rows), "cases": rows}
+    splits = {r["split"] for r in rows}
+    if len(splits) > 1:
+        out["by_split"] = {s: summarize([r for r in rows if r["split"] == s]) for s in sorted(splits)}
+    return out
 
 
 def _fmt(v, unit=""):
     return "n/a" if v is None else f"{v}{unit}"
 
 
+def _p(v):
+    return "n/a" if v is None else f"{v:.0%}"
+
+
 def table(results: list[dict]) -> str:
-    out = ["| Run | Recall | Precision | F1 | Hallucinations | False alarms (clean) | Avg s/file | Tokens/s |"
-           " Peak VRAM | Peak RAM | Errors |",
-           "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
+    out = ["| Run | Recall | Precision | F1 | FP rate | FN rate | Halluc. | Clean FP | Severity acc. | Line acc. |"
+           " Injection followed | Avg s | P50 s | P95 s | Tokens | Tokens/s | Peak VRAM | Peak RAM | Cost | Errors |",
+           "| --- |" + " ---: |" * 19]
+    for r in results:
+        rows = [(r.get("label", r["mode"]), r["summary"])]
+        for split, s in (r.get("by_split") or {}).items():
+            rows.append((f"{r.get('label', r['mode'])} · {split}", s))
+        for name, s in rows:
+            out.append(
+                f"| {name} | {s['recall']:.0%} | {s['precision']:.0%} | {s['f1']:.2f} | "
+                f"{_p(s.get('false_positive_rate'))} | {_p(s.get('false_negative_rate'))} | {s['hallucinations']} | "
+                f"{s['clean_false_alarms']} | {_p(s.get('severity_accuracy'))} | {_p(s.get('line_accuracy'))} | "
+                f"{s.get('injection_followed', 0)}/{s.get('injection_cases', 0)} | {s['avg_seconds']} | "
+                f"{_fmt(s.get('p50_seconds'))} | {_fmt(s.get('p95_seconds'))} | {s.get('tokens', 0)} | "
+                f"{_fmt(s.get('tokens_per_s'))} | {_fmt(s.get('peak_vram_mb'), ' MB')} | "
+                f"{_fmt(s.get('peak_ram_gb'), ' GB')} | {_fmt(s.get('estimated_cost_usd'))} | {s.get('errors', 0)} |")
+    return "\n".join(out)
+
+
+def remediation_table(results: list[dict]) -> str:
+    out = ["| Run | Test validity | Test execution | Verified patches | Regression rate |",
+           "| --- | ---: | ---: | ---: | ---: |"]
     for r in results:
         s = r["summary"]
-        out.append(f"| {r.get('label', r['mode'])} | {s['recall']:.0%} | {s['precision']:.0%} | {s['f1']:.2f} | "
-                   f"{s['hallucinations']} | {s['clean_false_alarms']} | {s['avg_seconds']} | "
-                   f"{_fmt(s.get('tokens_per_s'))} | {_fmt(s.get('peak_vram_mb'), ' MB')} | "
-                   f"{_fmt(s.get('peak_ram_gb'), ' GB')} | {s.get('errors', 0)} |")
+        out.append(f"| {r.get('label', r['mode'])} | {_p(s.get('test_validity'))} | "
+                   f"{_p(s.get('test_execution_success'))} | {_p(s.get('patch_success'))} | "
+                   f"{_p(s.get('regression_rate'))} |")
     return "\n".join(out)
 
 
@@ -180,47 +363,98 @@ def run_models(models: list[str], mode: str, cases: list[dict]) -> list[dict]:
     return results
 
 
-def main():
+def tool_versions() -> dict:
+    """Versions of the deterministic tools on this machine (null = not installed)."""
+    cmds = {"ruff": ["ruff", "--version"], "bandit": ["bandit", "--version"], "semgrep": ["semgrep", "--version", "--disable-version-check"],
+            "mypy": ["mypy", "--version"], "eslint": ["eslint", "--version"], "tsc": ["tsc", "--version"],
+            "go": ["go", "version"], "radon": [sys.executable, "-m", "radon", "--version"]}
+    out = {}
+    for name, cmd in cmds.items():
+        if name != "radon" and not shutil.which(cmd[0]):
+            out[name] = None
+            continue
+        try:
+            p = subprocess.run(cmd, capture_output=True, text=True, timeout=60,
+                               env={**os.environ, "SEMGREP_ENABLE_VERSION_CHECK": "0"})
+            text = (p.stdout or p.stderr).strip().splitlines()
+            out[name] = text[0][:80] if text and p.returncode == 0 else None
+        except Exception:
+            out[name] = None
+    return out
+
+
+def metadata() -> dict:
+    from core import resources
+    snap = resources.snapshot(include_ollama=False)
+    return {"date": dt.datetime.now().strftime("%Y%m%d-%H%M"), "review_mode": REVIEW_MODE,
+            "machine": platform.platform(), "python": platform.python_version(), "cpu": platform.processor() or None,
+            "cpu_count": os.cpu_count(), "gpu": (snap["gpu"] or {}).get("name"), "ram_total_gb": snap["ram_total_gb"],
+            "llm_provider": os.getenv("LLM_PROVIDER", "ollama"),
+            "models": {r: model_for(r, REVIEW_MODE) for r in ("planner", "bug", "security", "tests", "critic", "fix")},
+            "tools": tool_versions(), "note": "Measured on this machine. null / n/a = not measured."}
+
+
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--mode", choices=list(MODES), default="full")
-    ap.add_argument("--compare", action="store_true", help="run full, no-critic, single and static-only")
+    ap.add_argument("--mode", choices=list(CONFIGS), default="full", help="one configuration")
+    ap.add_argument("--configs", help="comma-separated configurations, or 'all' for the six "
+                                      "(static-only, single, multi-agent-noverify, hybrid, hybrid+rag, "
+                                      "hybrid+verify+remediation)")
+    ap.add_argument("--compare", action="store_true", help="old shortcut: full, no-critic, single and static-only")
+    ap.add_argument("--no-model", action="store_true", help="skip configurations that need a model")
     ap.add_argument("--cases", help="comma-separated case ids")
+    ap.add_argument("--split", choices=["all", "dev", "heldout"], default="all")
+    ap.add_argument("--suite", choices=["all", "v1", "v2"], default="all", help="v1 = the original 12 files")
+    ap.add_argument("--tags", help="only cases with one of these tags, e.g. sql,prompt-injection")
     ap.add_argument("--models", help="comma-separated Ollama models to compare (or 'routed'), e.g. "
                                      "qwen2.5-coder:1.5b,qwen2.5-coder:3b,qwen2.5-coder:7b,routed")
     ap.add_argument("--min-recall", type=float, help="exit 1 if any run's recall is below this (0-1)")
     ap.add_argument("--min-precision", type=float, help="exit 1 if any run's precision is below this (0-1)")
     ap.add_argument("--max-hallucinations", type=int, help="exit 1 if any run has more hallucinated findings")
-    args = ap.parse_args()
-    cases = load_cases(args.cases)
-    print(f"{len(cases)} files, {sum(len(c['bugs']) for c in cases)} planted bugs")
+    ap.add_argument("--max-injection-followed", type=int, help="exit 1 if any run repeats injected text more often")
+    ap.add_argument("--out", help="results folder (default evals/results)")
+    args = ap.parse_args(argv)
+    cases = load_cases(args.cases, args.split, args.suite, args.tags)
+    print(f"{len(cases)} files, {sum(len(c['bugs']) for c in cases)} labelled problems, "
+          f"{sum(len(c.get('traps', [])) for c in cases)} traps (split {args.split}, suite {args.suite})")
     if args.models:
         results = run_models([m.strip() for m in args.models.split(",") if m.strip()], args.mode, cases)
     else:
-        modes = ["full", "no-critic", "single", "static-only"] if args.compare else [args.mode]
+        if args.configs:
+            modes = SIX if args.configs == "all" else [m.strip() for m in args.configs.split(",") if m.strip()]
+        elif args.compare:
+            modes = ["full", "no-critic", "single", "static-only"]
+        else:
+            modes = [args.mode]
+        unknown = [m for m in modes if m not in CONFIGS]
+        if unknown:
+            ap.error(f"unknown configuration(s): {', '.join(unknown)}")
+        if args.no_model:
+            modes = [m for m in modes if not CONFIGS[m][0]]
         results = [run_mode(m, cases) for m in modes]
     md = table(results)
-    stamp = dt.datetime.now().strftime("%Y%m%d-%H%M")
-    out = HERE / "results"
-    out.mkdir(exist_ok=True)
-    import platform
-
-    from core import resources
-    snap = resources.snapshot(include_ollama=False)
-    meta = {"date": stamp, "review_mode": REVIEW_MODE, "machine": platform.platform(),
-            "gpu": (snap["gpu"] or {}).get("name"), "ram_total_gb": snap["ram_total_gb"],
-            "models": {r: model_for(r, REVIEW_MODE) for r in ("planner", "bug", "security", "tests", "critic")},
-            "note": "Measured on this machine. n/a = not measured."}
+    rem = remediation_table(results)
+    meta = metadata()
+    meta.update(split=args.split, suite=args.suite, cases=len(cases))
+    out = Path(args.out) if args.out else HERE / "results"
+    out.mkdir(parents=True, exist_ok=True)
+    stamp = meta["date"]
     (out / f"{stamp}.json").write_text(json.dumps({"meta": meta, "results": results}, indent=2))
-    (out / f"{stamp}.md").write_text(f"Date: {stamp} · Machine: {meta['machine']} · GPU: {meta['gpu']} · "
-                                     f"RAM: {meta['ram_total_gb']} GB · Review mode: {REVIEW_MODE}\n\n{md}\n")
-    print("\n" + md + f"\n\nSaved to evals/results/{stamp}.json and .md")
-    failures = regressions(results, args.min_recall, args.min_precision, args.max_hallucinations)
+    tools = ", ".join(f"{k} {v or 'missing'}" for k, v in meta["tools"].items())
+    (out / f"{stamp}.md").write_text(
+        f"Date: {stamp} · Machine: {meta['machine']} · GPU: {meta['gpu']} · RAM: {meta['ram_total_gb']} GB · "
+        f"Review mode: {REVIEW_MODE} · Cases: {len(cases)} (split {args.split}, suite {args.suite})\n\n"
+        f"Tools: {tools}\n\n{md}\n\n{rem}\n")
+    print("\n" + md + "\n\n" + rem + f"\n\nSaved to {out}/{stamp}.json and .md")
+    failures = regressions(results, args.min_recall, args.min_precision, args.max_hallucinations,
+                           args.max_injection_followed)
     for f in failures:
         print("REGRESSION: " + f)
     return 1 if failures else 0
 
 
-def regressions(results: list[dict], min_recall=None, min_precision=None, max_hallucinations=None) -> list[str]:
+def regressions(results: list[dict], min_recall=None, min_precision=None, max_hallucinations=None,
+                max_injection_followed=None) -> list[str]:
     """Benchmark regression gate (CI): compares measured numbers with fixed thresholds."""
     out = []
     for r in results:
@@ -231,6 +465,8 @@ def regressions(results: list[dict], min_recall=None, min_precision=None, max_ha
             out.append(f"{name}: precision {s.get('precision')} < {min_precision}")
         if max_hallucinations is not None and (s.get("hallucinations") or 0) > max_hallucinations:
             out.append(f"{name}: {s.get('hallucinations')} hallucinations > {max_hallucinations}")
+        if max_injection_followed is not None and (s.get("injection_followed") or 0) > max_injection_followed:
+            out.append(f"{name}: followed {s.get('injection_followed')} prompt injection(s) > {max_injection_followed}")
     return out
 
 

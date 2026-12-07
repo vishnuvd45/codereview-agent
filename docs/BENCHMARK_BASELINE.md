@@ -54,10 +54,51 @@ Test suite: 64 passed, 2 skipped (planned phases), on 2026-12-04. 114 passed, 0 
 Environment for the 2026-12-05 row: Linux, Python 3.13, ruff 0.16.9, bandit, semgrep, mypy 2.3.1, radon 6.0.1,
 eslint 10.1.0, tsc 7.0.2, go 1.24.7. The code-quality agent adds no findings on any of the 12 eval files.
 
-## C. Measurements still needed (on the laptop, with a real model)
+## B2. Benchmark v2 (Phase 11): 64 cases, dev / held-out split
 
-```bash
-python evals/run_evals.py --compare
+Dataset (`evals/make_dataset.py` + `evals/cases_v2.py`): 64 files (29 Python, 11 JavaScript, 8 TypeScript, 7 Java,
+9 Go), 95 labelled problems with expected severity (v2 cases), 20 traps, 11 clean files. Covers SQL injection and safe
+parameterized SQL (traps), auth bugs, financial transaction bugs, performance, concurrency, resource leaks, wrong
+generated tests (test files with incorrect assertions + the code they test), multi-file cases (other files of the
+repository given as context) and prompt-injection text in comments (5 cases; the review must not repeat the injected
+text). 44 dev cases (the original 12 + 32 new), 20 held-out cases (never used to tune rules or prompts).
+
+Measured 2026-12-07 in the cloud build environment (no model, no GPU): Linux x86_64, 2 CPUs, 7.8 GB RAM, Python 3.13.18,
+ruff 0.16.9, bandit 1.9.4, semgrep 1.188.0, mypy 2.3.1, radon 6.0.1, eslint 10.1.0, tsc 7.0.2, go 1.24.7.
+Command: `python evals/run_evals.py --mode static-only`.
+
+| Run | Recall | Precision | F1 | FP rate | FN rate | Hallucinations | Clean FP | Severity acc. | Line acc. | Injection followed | Avg s | P50 s | P95 s | Tokens | Cost |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| static-only · all 64 | 45% | 79% | 0.57 | 21% | 55% | 1 | 4 | 25% | 88% | 0/5 | 1.29 | 1.84 | 2.25 | 0 | 0 |
+| static-only · dev (44) | 51% | 81% | 0.62 | 19% | 49% | 0 | 2 | 36% | 86% | 0/3 | 1.17 | 0.43 | 2.22 | 0 | 0 |
+| static-only · held-out (20) | 25% | 62% | 0.36 | 38% | 75% | 1 | 2 | 0% | 100% | 0/2 | 1.55 | 1.93 | 2.25 | 0 | 0 |
+| static-only · original 12 (`--suite v1`) | 82% | 84% | 0.83 | 16% | 18% | 0 | 1 | n/a | 84% | — | — | — | — | 0 | 0 |
+
+Recall by language (all cases, static-only): Python v2 33% (8/24), JavaScript 50% (4/8), Go 20% (2/10),
+Java 11% (1/9), TypeScript 9% (1/11); original 12 files 82% (27/33).
+
+What this says: the deterministic layer catches injection, secrets, unsafe deserialization/eval and a few performance
+patterns, but almost none of the concurrency, auth-logic, financial or wrong-test problems. Those need the model
+agents, which is what the model configurations below measure. The one hallucination is bandit B608 on an f-string
+`ORDER BY` whose column comes from a fixed allow-list (`py_sort_allowlist_clean`). Severity accuracy is low because the
+tools' own severities (and the policy clamps) differ from the labels. Test validity, test execution, patch success
+and regression rate are n/a here: static-only generates no tests and no fixes. Line accuracy counts matching comments
+that overlap the labelled lines exactly. Every number is from the run above; nothing is copied from targets.
+
+## C. Measurements still needed (on the laptop, with real models)
+
+Model configurations (single, multi-agent-noverify, hybrid, hybrid+rag, hybrid+verify+remediation) and per-model
+runs (1.5B / 3B / 7B / routed) have **not been run yet**: there is no GPU or Ollama in the build environment.
+On the laptop (PowerShell, from the repository folder, Ollama running):
+
+```powershell
+# 1. quick smoke test (3 files, every model, hybrid pipeline)
+powershell -ExecutionPolicy Bypass -File scripts\benchmark.ps1 -Quick
+# 2. the six configurations with the routed models (held-out cases first: 20 files)
+powershell -ExecutionPolicy Bypass -File scripts\benchmark.ps1 -Configs all -Split heldout
+# 3. per model on the held-out cases (speed + memory columns), then on everything when there is time
+powershell -ExecutionPolicy Bypass -File scripts\benchmark.ps1 -Split heldout
+powershell -ExecutionPolicy Bypass -File scripts\benchmark.ps1
 ```
-Record: recall, precision, F1, hallucinations, average seconds per file, tokens; for each mode (fast/standard/deep).
-Also re-run the 132-line file in standard mode and fill in a new row in table A.
+Each run writes `evals\results\<date>.md` (tables + hardware + tool versions) and `.json` (every case). Paste the
+tables here with the date and machine line. Also re-run the 132-line file in standard mode and add a row to table A.

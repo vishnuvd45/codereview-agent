@@ -1,0 +1,28 @@
+{
+  "id": "py_idor",
+  "filename": "invoices.py",
+  "split": "heldout",
+  "tags": [
+    "auth"
+  ],
+  "code": "def get_invoice(db, current_user_id: int, invoice_id: int) -> dict:\n    invoice = db.invoices.get(invoice_id)\n    if invoice is None:\n        raise KeyError(invoice_id)\n    return invoice\n\n\ndef list_invoices(db, current_user_id: int) -> list[dict]:\n    return [i for i in db.invoices.values() if i[\"owner_id\"] == current_user_id]\n",
+  "bugs": [
+    {
+      "match": "def get_invoice(",
+      "until": "return invoice",
+      "category": "security",
+      "severity": "high",
+      "keywords": [
+        "owner",
+        "authoriz",
+        "access",
+        "idor",
+        "belong",
+        "current_user"
+      ],
+      "line": 1,
+      "end_line": 5
+    }
+  ],
+  "suite": "v2"
+}

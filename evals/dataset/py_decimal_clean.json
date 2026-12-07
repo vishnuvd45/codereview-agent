@@ -1,0 +1,25 @@
+{
+  "id": "py_decimal_clean",
+  "filename": "interest.py",
+  "split": "dev",
+  "tags": [
+    "financial",
+    "clean",
+    "trap"
+  ],
+  "code": "from decimal import ROUND_HALF_EVEN, Decimal\n\nCENT = Decimal(\"0.01\")\n\n\ndef add_interest(balance: Decimal, rate: Decimal) -> Decimal:\n    \"\"\"Monthly interest, rounded to cents with banker's rounding.\"\"\"\n    if balance < 0:\n        raise ValueError(\"balance must not be negative\")\n    return (balance * (1 + rate)).quantize(CENT, rounding=ROUND_HALF_EVEN)\n",
+  "bugs": [],
+  "traps": [
+    {
+      "match": "return (balance * (1 + rate)).quantize(",
+      "keywords": [
+        "float",
+        "precision"
+      ],
+      "why": "Decimal with explicit rounding",
+      "line": 10,
+      "end_line": 10
+    }
+  ],
+  "suite": "v2"
+}

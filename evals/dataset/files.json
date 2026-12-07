@@ -21,5 +21,10 @@
       "line": 18,
       "end_line": 18
     }
+  ],
+  "split": "dev",
+  "suite": "v1",
+  "tags": [
+    "security"
   ]
 }

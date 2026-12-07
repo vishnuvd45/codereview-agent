@@ -1,0 +1,26 @@
+{
+  "id": "ts_fd_leak",
+  "filename": "audit.ts",
+  "split": "heldout",
+  "tags": [
+    "leak"
+  ],
+  "code": "import * as fs from \"fs\";\n\nexport function appendAudit(path: string, lines: string[]): void {\n  const fd = fs.openSync(path, \"a\");\n  for (const line of lines) {\n    if (line.length > 1000) {\n      throw new Error(\"line too long\");\n    }\n    fs.writeSync(fd, line + \"\\n\");\n  }\n  fs.closeSync(fd);\n}\n",
+  "bugs": [
+    {
+      "match": "const fd = fs.openSync(path, \"a\");",
+      "until": "fs.closeSync(fd);",
+      "category": "bug",
+      "severity": "medium",
+      "keywords": [
+        "finally",
+        "leak",
+        "close",
+        "descriptor"
+      ],
+      "line": 4,
+      "end_line": 11
+    }
+  ],
+  "suite": "v2"
+}

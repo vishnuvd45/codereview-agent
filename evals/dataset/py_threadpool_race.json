@@ -1,0 +1,41 @@
+{
+  "id": "py_threadpool_race",
+  "filename": "tally.py",
+  "split": "dev",
+  "tags": [
+    "concurrency"
+  ],
+  "code": "from concurrent.futures import ThreadPoolExecutor\n\ntotals = {\"count\": 0}\n\n\ndef _work(item: int) -> None:\n    totals[\"count\"] += item\n\n\ndef run(items: list[int]) -> int:\n    with ThreadPoolExecutor(max_workers=8) as pool:\n        pool.map(_work, items)\n    return totals[\"count\"]\n",
+  "bugs": [
+    {
+      "match": "totals[\"count\"] += item",
+      "category": "bug",
+      "severity": "high",
+      "keywords": [
+        "race",
+        "lock",
+        "thread",
+        "atomic",
+        "concurren"
+      ],
+      "line": 7,
+      "end_line": 7
+    },
+    {
+      "match": "def run(",
+      "until": "return totals[\"count\"]",
+      "category": "bug",
+      "severity": "medium",
+      "keywords": [
+        "global",
+        "reset",
+        "shared",
+        "accumulat",
+        "previous"
+      ],
+      "line": 10,
+      "end_line": 13
+    }
+  ],
+  "suite": "v2"
+}

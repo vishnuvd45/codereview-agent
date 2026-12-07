@@ -252,3 +252,8 @@ bounds are clamped silently (e.g. `FIX_MAX_FINDINGS` ≤ 10, `SANDBOX_TIMEOUT` 5
 | `test_shell_scripts_parse` | `bash` on Windows is the WSL launcher with no distribution | skipped on Windows |
 
 Cloud suite after the fixes: 203 passed, 3 skipped. Waiting for the laptop re-run.
+
+Laptop re-run after those fixes: **183 passed, 3 failed, 20 skipped**. All three were test problems on Windows, not app
+bugs: a 10 s wait for a cold first review (mypy/bandit start-up is slower on Windows; waits raised to 60 s), the backup
+test itself leaving a SQLite connection open (now closed), and `shutil.which` returning `.EXE` in capitals (compared
+case-insensitively). Cloud: 203 passed, 3 skipped.

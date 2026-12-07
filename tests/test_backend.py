@@ -30,7 +30,7 @@ def env(monkeypatch):
     get_settings.cache_clear()
 
 
-def wait_done(run_id, timeout=20, c=client, headers=None):
+def wait_done(run_id, timeout=60, c=client, headers=None):
     end = time.time() + timeout
     while time.time() < end:
         r = c.get(f"/api/reviews/{run_id}", headers=headers or {}).json()

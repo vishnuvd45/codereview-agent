@@ -5,6 +5,7 @@ import re
 import shutil
 import sqlite3
 import subprocess
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -103,13 +104,14 @@ def test_backup_sqlite_and_prune(tmp_path):
     backup = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(backup)
     db = tmp_path / "reviews.db"
-    with sqlite3.connect(db) as c:
+    with closing(sqlite3.connect(db)) as c:
         c.execute("CREATE TABLE reviews (id TEXT)")
         c.executemany("INSERT INTO reviews VALUES (?)", [("a",), ("b",)])
+        c.commit()
     out = tmp_path / "b"
     for stamp in ("20260101-000000", "20260102-000000", "20260103-000000"):
         backup.backup_sqlite(db, out, stamp)
-    with sqlite3.connect(out / "reviews-20260103-000000.db") as c:
+    with closing(sqlite3.connect(out / "reviews-20260103-000000.db")) as c:   # closed, or Windows locks the file
         assert c.execute("SELECT count(*) FROM reviews").fetchone()[0] == 2
     gone = backup.prune(out, 2, "reviews-*.db")
     assert [p.name for p in gone] == ["reviews-20260101-000000.db"]

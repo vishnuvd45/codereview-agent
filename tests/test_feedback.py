@@ -13,7 +13,7 @@ from evals import feedback_export, run_evals
 client = TestClient(main.app)
 
 
-def wait_done(run_id, timeout=15):
+def wait_done(run_id, timeout=60):
     end = time.time() + timeout
     while time.time() < end:
         r = client.get(f"/api/reviews/{run_id}").json()

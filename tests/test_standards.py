@@ -180,5 +180,5 @@ def test_tools_in_an_unactivated_venv_are_found(tmp_path, monkeypatch):
     exe.chmod(0o755)
     monkeypatch.setattr(sys, "executable", str(scripts / "python"))
     monkeypatch.setenv("PATH", str(tmp_path / "empty"))
-    assert tool_path(name) == str(exe)
+    assert os.path.normcase(tool_path(name)) == os.path.normcase(str(exe))   # Windows may report .EXE
     assert tool_path("definitely-not-a-tool-xyz") is None

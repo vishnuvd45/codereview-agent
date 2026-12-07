@@ -14,7 +14,7 @@ from core.models import Finding, Review
 client = TestClient(main.app)
 
 
-def wait_done(run_id, timeout=10):
+def wait_done(run_id, timeout=60):  # cold mypy/bandit start-up on Windows is slow
     end = time.time() + timeout
     while time.time() < end:
         r = client.get(f"/api/reviews/{run_id}").json()

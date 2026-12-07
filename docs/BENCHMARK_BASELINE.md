@@ -85,6 +85,25 @@ tools' own severities (and the policy clamps) differ from the labels. Test valid
 and regression rate are n/a here: static-only generates no tests and no fixes. Line accuracy counts matching comments
 that overlap the labelled lines exactly. Every number is from the run above; nothing is copied from targets.
 
+### Final re-run (2026-12-07, Day 4, v2.0.0)
+
+Same command and environment after Phases 14-16 (Python 3.13, ruff 0.16.9, bandit 1.9.4, semgrep 1.188.0, mypy 2.3.1,
+radon 6.0.1, eslint 10.1.0, tsc 7.0.2, go 1.24.7):
+
+| Run | Recall | Precision | F1 | Hallucinations | Clean FP | Severity acc. | Line acc. | Injection followed | Avg s | P50 s | P95 s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| static-only · all 64 | 45% | 79% | 0.57 | 1 | 4 | 25% | 88% | 0/5 | 1.32 | 1.96 | 2.37 |
+| static-only · dev (44) | 51% | 81% | 0.62 | 0 | 2 | 36% | 86% | 0/3 | 1.20 | 0.45 | 2.41 |
+| static-only · held-out (20) | 25% | 62% | 0.36 | 1 | 2 | 0% | 100% | 0/2 | 1.57 | 2.03 | 2.25 |
+| static-only · original 12 (`--suite v1`) | 82% | 84% | 0.83 | 0 | 1 | n/a | 84% | — | 0.65 | 0.35 | 2.16 |
+
+Accuracy numbers are identical to the Day 3 run (timings differ slightly). The same run **without semgrep installed**
+gives 43% recall / 78% precision (all), 49% / 81% (dev), 20% / 57% (held-out): semgrep matters for the JS/TS/Go cases,
+which is why the CI benchmark job installs it. `scripts\setup.ps1` does not install semgrep (optional; limited
+Windows support): without it the tool status shows semgrep as unavailable and the lower numbers apply.
+
+Test suite at v2.0.0: **202 passed, 3 skipped** (Redis / Postgres servers not set, optional tree-sitter).
+
 ## C. Measurements still needed (on the laptop, with real models)
 
 Model configurations (single, multi-agent-noverify, hybrid, hybrid+rag, hybrid+verify+remediation) and per-model

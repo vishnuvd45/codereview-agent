@@ -18,11 +18,11 @@ GitHub Actions · [github.com/vishnuvd45/codereview-agent](https://github.com/vi
   attempts) and require human approval — the system never merges or writes to a repository.
 - Shipped it as a product: FastAPI backend with a bounded job queue, SQLAlchemy/Alembic (SQLite/Postgres), GitHub App
   PR reviews with deduplicated inline comments and a verified-only quality gate, SARIF/PDF reports, Prometheus +
-  OpenTelemetry, and a CI pipeline (lint, bandit, pip-audit, [T] tests, Docker build, benchmark thresholds).
+  OpenTelemetry, and a CI pipeline (lint, bandit, pip-audit, 202 automated tests, Docker build, benchmark thresholds).
 
 Short version (one line): *Hybrid multi-agent code reviewer (LangGraph, Ollama, Docker) that verifies AI findings with
 static analysis, sandboxed tests and a deterministic verifier; runs on a 4 GB GPU via tiered 1.5B/3B/7B routing.*
 
 Fill-in sources: [X]/[Y]/[Z] → `run_evals.py --configs all --split heldout`; [N]/[M] → the 132-line bank file in
-standard mode (table A of the benchmark baseline); [V] → `review.resources.vram_peak_mb` / Agent Monitoring;
-[T] → the final `pytest -q` count in `docs/PHASE_LOG.md`.
+standard mode (table A of the benchmark baseline); [V] → `review.resources.vram_peak_mb` / Agent Monitoring.
+The test count (202) is the v2.0.0 `pytest -q` result recorded in `docs/PHASE_LOG.md`.

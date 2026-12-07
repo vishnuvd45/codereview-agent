@@ -191,3 +191,45 @@ added, Mermaid diagrams, screenshot list, 3-5 minute demo script, resume descrip
 Phases 15/16 (standards audit: type hints, ruff, dependency pinning — regenerate `requirements.lock` if requirements
 change —, bounded retries, unsafe defaults; final full regression; update every doc with measured results and the
 remaining limitations).
+
+## 2026-12-07 · Day 4 (final) · Phases 14, 15, 16 + final verification · done
+
+Starting state: 183 passed, 3 skipped; nothing left unfinished from Day 3. Each phase was committed and pushed
+separately; CI was green on the Phase 14 commit (GitHub Actions run 47859896103).
+
+| Phase | Commit | Delivered |
+| --- | --- | --- |
+| 14 | d985f89 | README rewritten (problem, hybrid solution and why, Mermaid system / workflow / routing-tier diagrams, hardware-aware design table, features, Windows-first install, API table, screenshots, example review, benchmark methodology, measured results only with model rows marked pending, security, limitations, roadmap, contributing, license). `scripts/demo_stub.py` (real server + pipeline, scripted `stub-*` model, 0 tokens) and `scripts/ui_smoke.py` (Playwright: every tab, 5 report downloads, console errors, 390 px). 10 real screenshots in `docs/screenshots/`. `docs/DEMO_SCRIPT.md` (15 steps of section 28, `ollama ps` + resources chip), `docs/RESUME.md` (placeholders for laptop numbers), `docs/INTERVIEW_PREP.md`. |
+| 15 | 1a35561 | Audit in `docs/ENGINEERING_STANDARDS.md`: 64 public functions annotated (AST-enforced); `_bounded()` clamps for 13 loop/budget settings that accepted any value; input validation (id pattern on every path id, filter length limits, `/api/estimate` size limit + mode `Literal`, `repo_path` length, rerun mode); ruff pinned to 0.16.9 across requirements, lock and CI (they disagreed); worker log redacts `REDIS_URL`; `tests/test_standards.py`. |
+| 16 | 28e13ef | `docs/DELIVERABLES.md`: section 31 deliverables (18 delivered, 6 delivered with an environment gap, 0 missing) and the 24 hardware requirements (24 implemented, 0 laptop-validated yet), each mapped to files. |
+| final | (this commit, tag v2.0.0) | Version 2.0.0. Found by the CLI smoke test: an unreachable Ollama printed a full stack trace per agent; now one warning line (`LLMError`), review still finishes with static findings (test added). Docs updated with final results. |
+
+Files added: `scripts/demo_stub.py`, `scripts/ui_smoke.py`, `docs/screenshots/*.png` (10), `docs/DEMO_SCRIPT.md`,
+`docs/RESUME.md`, `docs/INTERVIEW_PREP.md`, `docs/ENGINEERING_STANDARDS.md`, `docs/DELIVERABLES.md`,
+`tests/test_standards.py`. Changed: `README.md`, `app/api/{reviews,system,github}.py`, `app/main.py`, `app/auth.py`,
+`app/config.py`, `app/github_bot.py`, `app/runs.py`, `app/worker.py`, `core/graph.py`, `core/prompts.py`,
+`core/report.py`, `core/observability.py`, `core/repo_index.py`, `requirements.txt`, `requirements.lock`, docs.
+
+Final verification (cloud, no model, 2026-12-07):
+- `pytest -q`: **202 passed, 3 skipped** (Redis server, Postgres server, optional tree-sitter). `ruff check .` clean;
+  `bandit -ll -ii` on app/core/cli: no issues.
+- Static-only benchmark (semgrep 1.188.0): all 64 **45% recall / 79% precision / F1 0.57**, 1 hallucination, 0/5
+  injections followed; dev 51% / 81%; held-out 25% / 62%; original 12 **82% / 84%, 0 hallucinations** — identical to
+  Day 3. Without semgrep: 43% / 78% (first run of the day, before semgrep was installed in this fresh environment).
+- Headless Chromium against the real server + pipeline with the stub model: 7 tabs rendered, 5 report formats
+  downloaded, **0 console errors** (2 blocked Google Fonts requests, network policy), no horizontal scroll at 390 px.
+- CLI: `--static-only --fail-on high` on the Python sample → exit 1 (2 verified high+ findings: bandit B608 SQL
+  injection, hard-coded secret); `--fail-on none` → 0; missing file → 2; SARIF 2.1.0 written (6 results);
+  `--mode fast` with no Ollama → static findings reported, agent error listed, exit 1 from the gate, no traceback.
+- mypy (informational, not a gate): 45 type-narrowing errors, none a runtime bug; documented as an accepted gap.
+
+Not measured / blockers (unchanged root causes): no GPU / Ollama (no model numbers of any kind), no usable Docker
+registry (no sandbox container or compose service started here), no Windows (PowerShell never executed), no real
+GitHub App installation. Remaining limitations are listed in README "Known limitations" and `docs/DELIVERABLES.md`.
+
+Laptop notes: no new requirements; `requirements.lock` now pins ruff 0.16.9 (was 0.17.6). Settings outside the new
+bounds are clamped silently (e.g. `FIX_MAX_FINDINGS` ≤ 10, `SANDBOX_TIMEOUT` 5–600 s). API ids must match
+`^[A-Za-z0-9_.-]{1,64}$` (all ids the app generates do).
+
+**Next (on the laptop):** `scripts\benchmark.ps1` → fill the pending rows in `docs/BENCHMARK_BASELINE.md`, README and
+`docs/RESUME.md`; mark rows in `docs/VALIDATION_STATUS.md`; record the demo video with `docs/DEMO_SCRIPT.md`.

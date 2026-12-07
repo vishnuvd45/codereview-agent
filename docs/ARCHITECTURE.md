@@ -1,6 +1,6 @@
 # Architecture
 
-Status: Phases 1-9 complete (2026-12-06). This document describes the system as it is in the repository, not as planned.
+Status: Phases 1-16 complete (v2.0.0, 2026-12-07); sections 5d/6 cover Phases 10-13, [ENGINEERING_STANDARDS.md](ENGINEERING_STANDARDS.md) and [DELIVERABLES.md](DELIVERABLES.md) cover 15-16. This document describes the system as it is in the repository, not as planned.
 Planned work is in [DEVELOPMENT_ROADMAP.md](DEVELOPMENT_ROADMAP.md).
 
 ## 1. Stack inventory

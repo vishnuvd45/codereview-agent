@@ -28,7 +28,8 @@ Docs: [Architecture](docs/ARCHITECTURE.md) · [Hardware profile](docs/HARDWARE_P
 [Validation status](docs/VALIDATION_STATUS.md) · [Benchmark baseline](docs/BENCHMARK_BASELINE.md) ·
 [Security](docs/SECURITY.md) · [CI and GitHub](docs/CI_AND_GITHUB.md) · [Deployment](docs/DEPLOYMENT.md) ·
 [Observability](docs/OBSERVABILITY.md) · [Feedback](docs/FEEDBACK.md) · [Demo script](docs/DEMO_SCRIPT.md) ·
-[Interview prep](docs/INTERVIEW_PREP.md) · [Phase log](docs/PHASE_LOG.md)
+[Interview prep](docs/INTERVIEW_PREP.md) · [Engineering standards](docs/ENGINEERING_STANDARDS.md) ·
+[Deliverables check](docs/DELIVERABLES.md) · [Phase log](docs/PHASE_LOG.md)
 
 ## Problem
 
@@ -317,6 +318,9 @@ semgrep 1.188.0). Source: [docs/BENCHMARK_BASELINE.md](docs/BENCHMARK_BASELINE.m
 | --- | --- |
 | single · multi-agent-noverify · hybrid · hybrid+rag · hybrid+verify+remediation | **pending — needs a laptop run with Ollama** |
 | per model 1.5B / 3B / 7B / routed (accuracy, latency, peak RAM/VRAM) | **pending — needs a laptop run with Ollama** |
+
+Without semgrep installed the same run gives 43% recall / 78% precision (semgrep adds the JS/TS/Go rules).
+Test suite at v2.0.0: 202 passed, 3 skipped (`pytest -q`, stand-in models).
 
 What the static numbers say: the deterministic layer is precise on injection, secrets, unsafe eval/deserialisation and
 some performance patterns, but catches almost none of the concurrency, auth-logic, financial or wrong-test problems

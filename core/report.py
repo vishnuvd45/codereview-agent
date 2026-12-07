@@ -13,7 +13,7 @@ import time
 
 from core.models import Review
 
-VERSION = "1.1.0"
+VERSION = "2.0.0"
 TOOL_URI = "https://github.com/vishnuvd45/codereview-agent"
 SEVERITIES = ("critical", "high", "medium", "low", "info")
 VERIFIED = ("confirmed", "supported")

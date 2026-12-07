@@ -141,3 +141,25 @@ def test_secrets_are_redacted_from_logs(caplog, monkeypatch):
         assert "sk-ant-test-1234567890abcdef" not in health
     finally:
         get_settings.cache_clear()
+
+
+def test_unreachable_model_is_reported_without_a_traceback(caplog):
+    """A model server that is down is an expected condition: the review finishes with static findings, the error is in
+    review.errors, and the log has one warning line instead of a stack trace."""
+    from core import graph
+    from core.llm import LLMError, Usage
+
+    class Down:
+        def __init__(self, role):
+            self.role, self.model, self.usage = role, "down", Usage()
+
+        def generate(self, prompt, schema):
+            raise LLMError("Cannot reach Ollama at http://127.0.0.1:9. Is it running?")
+
+    code = 'import pickle\n\n\ndef load(b):\n    return pickle.loads(b)\n'
+    with caplog.at_level(logging.WARNING):
+        review = graph.run_review("x.py", code, client=Down, options=graph.Options(mode="fast"))
+    assert any("Cannot reach Ollama" in e for e in review.errors)
+    assert any(f.rule_id.startswith("bandit") for f in review.findings)
+    failed = [r for r in caplog.records if "failed" in r.getMessage() and r.name == "core.graph"]
+    assert failed and all(r.exc_info is None for r in failed)

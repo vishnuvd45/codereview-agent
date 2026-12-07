@@ -41,7 +41,7 @@ from core import (
 from core import observability as obs
 from core.agents import clean_findings
 from core.code_utils import language_of, line_count
-from core.llm import LLMClient, get_client, model_for
+from core.llm import LLMClient, LLMError, get_client, model_for
 from core.models import (
     ContextChunk,
     CriticResult,
@@ -151,7 +151,10 @@ def _run_body(rt, node: str, fn: Callable[[], dict], t: float, sp) -> dict:
     except Exception as e:  # one failing agent must not stop the review
         ms = round((time.perf_counter() - t) * 1000)
         msg = str(e)[:300]
-        log.exception("node %s failed", node)
+        if isinstance(e, LLMError):   # expected operating condition (model server down, model missing): no traceback
+            log.warning("node %s failed: %s", node, msg)
+        else:
+            log.exception("node %s failed", node)
         sp.set_attribute("status", "error")
         sp.record_exception(e)
         obs.observe_agent(node, "error", ms / 1000)

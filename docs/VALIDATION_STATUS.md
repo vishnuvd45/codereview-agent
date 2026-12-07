@@ -10,7 +10,7 @@ Last updated: 2026-12-07 (v2.0.0, end of the 4-day build).
 
 | | Mock-tested / measured without a model (CI, cloud) | Locally validated on the laptop |
 | --- | --- | --- |
-| Test suite | **203 passed, 3 skipped** (`pytest -q`; skips need a Redis/Postgres server or optional tree-sitter) | first Windows run 178 passed / 8 failed / 19 skipped → causes fixed (PHASE_LOG); re-run pending |
+| Test suite | **203 passed, 3 skipped** (`pytest -q`; skips need a Redis/Postgres server or optional tree-sitter) | **validated 2026-12-07: 186 passed, 0 failed, 20 skipped** (Windows, Python 3.12; skips = runtimes not installed / Docker not started). First run had 8 failures, all fixed (PHASE_LOG) |
 | Deterministic benchmark | **measured**: static-only 45% recall / 79% precision on 64 cases; 82% / 84% on the original 12 | pending |
 | Model quality, latency, tokens, VRAM (all model configurations, 1.5B/3B/7B/routed) | stand-in models only | **pending — nothing measured yet** |
 | Docker sandbox / Compose services | command and config checked; image built on GitHub Actions | pending |

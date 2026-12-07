@@ -257,3 +257,7 @@ Laptop re-run after those fixes: **183 passed, 3 failed, 20 skipped**. All three
 bugs: a 10 s wait for a cold first review (mypy/bandit start-up is slower on Windows; waits raised to 60 s), the backup
 test itself leaving a SQLite connection open (now closed), and `shutil.which` returning `.EXE` in capitals (compared
 case-insensitively). Cloud: 203 passed, 3 skipped.
+
+Laptop re-run (`.venv\Scripts\python.exe -m pytest -q`, Windows, Python 3.12): **186 passed, 0 failed, 20 skipped**
+in 148 s. First locally validated result. Skips: language runtimes not installed (Ruby, PHP, Go, C/C++ and similar),
+Docker Desktop not started, Redis/Postgres servers, optional tree-sitter.

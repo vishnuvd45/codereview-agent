@@ -1,7 +1,7 @@
 [tool.ruff]
 line-length = 120
 target-version = "py311"
-extend-exclude = ["evals/dataset", "evals/bank_service.py", "tests/bank_service_tests.py", "sandbox"]
+extend-exclude = ["evals/dataset", "evals/bank_service.py", "tests/bank_service_tests.py", "sandbox", "samples"]
 
 [tool.ruff.lint]
 # pyflakes + syntax/runtime errors + import order + bugbear essentials; style rules are left to review
@@ -12,4 +12,4 @@ ignore = ["E741"]
 "tests/*" = ["S", "B"]
 
 [tool.bandit]
-exclude_dirs = ["tests", "evals/dataset", "sandbox", ".venv"]
+exclude_dirs = ["tests", "evals/dataset", "sandbox", ".venv", "samples"]

@@ -63,6 +63,8 @@ Last updated: 2026-12-07.
 | `/healthz`, `/readyz` aliases | yes | pending |
 | Benchmark v2: 64 cases (Python/JS/TS/Java/Go), dev + held-out split, traps, prompt injection, multi-file, wrong tests | dataset checks + scorer unit tests; **static-only measured** in the cloud 2026-12-07 (45% recall, 79% precision, 1 hallucination, 0/5 injections followed) | pending |
 | Six configurations (static-only, single, multi-agent-noverify, hybrid, hybrid+rag, hybrid+verify+remediation) | harness + ablation options tested with stub models; only static-only has real numbers | **pending — no model numbers yet** |
+| Feedback: correct / false positive / not useful / severity change / missed problem; stored with the review (Alembic 0003), metrics, audit | yes — API tests + headless Chromium against the real server with stub models (buttons, severity menu, missed-problem form, export download, no horizontal scroll at 390 px, all controls labelled) | pending |
+| Feedback export to candidate eval cases (`python -m evals.feedback_export`, `GET /api/feedback/export`), scored with `run_evals.py --dataset` | yes | pending |
 
 ## How to validate on the laptop
 

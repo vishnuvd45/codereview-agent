@@ -69,7 +69,7 @@ def test_fresh_database_is_migrated_to_head(tmp_path):
     tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     assert {"reviews", "findings", "agent_executions", "test_results", "patches", "approvals", "feedback",
             "audit_log", "webhook_deliveries", "alembic_version"} <= tables
-    assert con.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0002"
+    assert con.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0003"
 
 
 def test_legacy_sqlite_history_survives_the_upgrade(tmp_path, env):

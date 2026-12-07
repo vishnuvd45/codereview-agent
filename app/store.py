@@ -297,21 +297,30 @@ def approvals(run_id: str) -> list[dict]:
 
 
 def add_feedback(run_id: str, finding_id: str, verdict: str, severity: str = "", note: str = "",
-                 actor: str = "") -> dict:
+                 actor: str = "", line: int | None = None, end_line: int | None = None, title: str = "",
+                 category: str = "", finding: dict | None = None) -> dict:
+    """Store one human verdict with the review. Feedback is data for evaluation only: nothing here changes
+    prompts, rules, routing or models."""
     with _write(), db.session() as s:
         row = FeedbackRow(review_id=run_id, finding_id=finding_id, verdict=verdict, severity=severity, note=note,
-                          actor=actor, created=time.time())
+                          actor=actor, created=time.time(), line=line, end_line=end_line, title=title or None,
+                          category=category or None, finding=json.dumps(finding) if finding else None)
         s.add(row)
-    return {"review_id": run_id, "finding_id": finding_id, "verdict": verdict, "severity": severity, "note": note}
+        s.flush()
+        fid = row.id
+    return {"id": fid, "review_id": run_id, "finding_id": finding_id, "verdict": verdict, "severity": severity,
+            "note": note, "line": line, "end_line": end_line, "title": title, "category": category}
 
 
-def feedback(run_id: str | None = None) -> list[dict]:
-    stmt = select(FeedbackRow).order_by(FeedbackRow.id.desc()).limit(500)
+def feedback(run_id: str | None = None, limit: int = 500) -> list[dict]:
+    stmt = select(FeedbackRow).order_by(FeedbackRow.id.desc()).limit(max(1, min(limit, 5000)))
     if run_id:
         stmt = stmt.where(FeedbackRow.review_id == run_id)
     with db.session() as s:
-        return [{"review_id": r.review_id, "finding_id": r.finding_id, "verdict": r.verdict, "severity": r.severity,
-                 "note": r.note, "actor": r.actor, "created": r.created} for r in s.scalars(stmt)]
+        return [{"id": r.id, "review_id": r.review_id, "finding_id": r.finding_id, "verdict": r.verdict,
+                 "severity": r.severity, "note": r.note, "actor": r.actor, "created": r.created, "line": r.line,
+                 "end_line": r.end_line, "title": r.title or "", "category": r.category or "",
+                 "finding": json.loads(r.finding) if r.finding else None} for r in s.scalars(stmt)]
 
 
 def audit(actor: str, action: str, target: str = "", detail: dict | None = None) -> None:

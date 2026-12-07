@@ -146,12 +146,18 @@ class FeedbackRow(Base):
     __tablename__ = "feedback"
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     review_id: Mapped[str] = mapped_column(String(40), _fk(), index=True)
-    finding_id: Mapped[str] = mapped_column(String(40))
-    verdict: Mapped[str] = mapped_column(String(20))   # accept | reject | false_positive | severity_change
+    finding_id: Mapped[str] = mapped_column(String(40))   # "" for a missed vulnerability
+    # accept | reject | false_positive | severity_change | missed_vulnerability
+    verdict: Mapped[str] = mapped_column(String(32))
     severity: Mapped[str] = mapped_column(String(16), default="")
     note: Mapped[str] = mapped_column(Text, default="")
     actor: Mapped[str] = mapped_column(String(80), default="")
     created: Mapped[float] = mapped_column(Float, default=time.time)
+    line: Mapped[int | None] = mapped_column(Integer, nullable=True)       # missed vulnerability location
+    end_line: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    title: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    category: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    finding: Mapped[str | None] = mapped_column(Text, nullable=True)      # JSON snapshot of the finding
 
 
 class AuditRow(Base):

@@ -126,6 +126,21 @@
         <p class="note" style="margin:0 0 8px;padding:0 16px">Each patch was applied to an isolated copy and checked with the tests and static analysis. Approving only records your decision: no repository is changed.</p>
         <ul class="list" id="fixes"></ul>
       </section>
+      <section class="card" id="fbCard" aria-labelledby="fbH" hidden>
+        <div class="cardh"><h2 id="fbH">Feedback</h2><span class="note mono" id="fbMeta"></span></div>
+        <p class="note" style="margin:0 0 8px;padding:0 16px">Mark findings in the code view as correct, false positive or not useful, or change their severity. Report what the review missed below. Feedback is stored with the review and used only to build benchmark cases after a person checks them; it never changes prompts, rules or models.</p>
+        <ul class="list" id="fbList"></ul>
+        <form id="fbForm" class="fbf">
+          <div class="fbrow"><label for="fbLine">From line</label><input class="field sm" id="fbLine" type="number" min="1" required>
+          <label for="fbEnd">to</label><input class="field sm" id="fbEnd" type="number" min="1"></div>
+          <label for="fbTitle">What was missed</label><input class="field sm" id="fbTitle" type="text" minlength="3" maxlength="200" required placeholder="e.g. SQL injection in search()">
+          <div class="fbrow"><label for="fbSev">Severity</label><select class="field select sm" id="fbSev"><option>critical</option><option>high</option><option selected>medium</option><option>low</option><option>info</option></select>
+          <label for="fbCat">Kind</label><select class="field select sm" id="fbCat"><option value="security">security</option><option value="bug">bug</option><option value="performance">performance</option><option value="concurrency">concurrency</option><option value="leak">resource leak</option><option value="test">wrong test</option><option value="style">style</option></select></div>
+          <label for="fbText">Note (optional)</label><input class="field sm" id="fbText" type="text" maxlength="1000">
+          <div class="fbrow"><button class="btn" type="submit">Report missed problem</button><button class="btn ghost" id="fbExport" type="button">Export as eval cases</button></div>
+          <p class="note" id="fbNote2" role="status"></p>
+        </form>
+      </section>
       <section class="card" aria-label="Sandbox tests">
         <div class="cardh"><h2>Sandbox tests</h2><span class="note mono" id="testsMeta"></span></div>
         <ul class="list" id="tests"></ul>
@@ -199,5 +214,6 @@
 <script src="/static/samples.js"></script>
 <script src="/static/app.js"></script>
 <script src="/static/dashboard.js"></script>
+<script src="/static/feedback.js"></script>
 </body>
 </html>

@@ -7,3 +7,4 @@ __pycache__/
 *.pem
 data/
 evals/results/
+evals/candidates/

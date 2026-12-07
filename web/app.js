@@ -282,7 +282,7 @@ function renderResults() {
         .concat(f.cwe ? [`<span class="badge" title="weakness id">${esc(f.cwe)}</span>`] : [])
         .concat(f.owasp ? [`<span class="badge" title="OWASP Top 10">${esc(f.owasp.split(" ")[0])}</span>`] : [])
         .concat(f.rule_id ? [`<span class="badge" title="rule">${esc(f.rule_id)}</span>`] : []).join("");
-      html += `<div class="cm"><div class="cmh"><span class="sev ${esc(f.severity)}">${esc(f.severity)}</span><span class="cmt">${esc(f.title)}</span><span class="cmw">${esc(f.agent)} · ${where}${f.id ? " · " + esc(f.id) : ""}</span>${f._fixed ? '<span class="tag">Fixed</span>' : ""}</div><div class="cmh" style="padding-top:6px">${badges}</div><div class="cmb"><p>${esc(f.message)}</p>${f.evidence ? `<div class="ev"><b>Evidence</b><span>${esc(f.evidence)}</span></div>` : ""}${fx}</div></div>`;
+      html += `<div class="cm"><div class="cmh"><span class="sev ${esc(f.severity)}">${esc(f.severity)}</span><span class="cmt">${esc(f.title)}</span><span class="cmw">${esc(f.agent)} · ${where}${f.id ? " · " + esc(f.id) : ""}</span>${f._fixed ? '<span class="tag">Fixed</span>' : ""}</div><div class="cmh" style="padding-top:6px">${badges}</div><div class="cmb"><p>${esc(f.message)}</p>${f.evidence ? `<div class="ev"><b>Evidence</b><span>${esc(f.evidence)}</span></div>` : ""}${fx}${state.id && f.id ? feedbackBar(f) : ""}</div></div>`;
     });
   });
   $("#cv").innerHTML = html;
@@ -313,6 +313,19 @@ function renderResults() {
   document.dispatchEvent(new CustomEvent("cra:review"));
 }
 ["#fSev", "#fConf"].forEach((id) => $(id).addEventListener("change", renderResults));
+
+function feedbackBar(f) {
+  const opts = ["critical", "high", "medium", "low", "info"].filter((x) => x !== f.severity)
+    .map((x) => `<option value="${x}">${x}</option>`).join("");
+  return `<div class="fbk" data-fid="${esc(f.id)}" role="group" aria-label="Feedback on ${esc(f.title)}">` +
+    `<span class="note">Your verdict:</span>` +
+    `<button class="btn sm ghost" type="button" data-fb="accept">Correct</button>` +
+    `<button class="btn sm ghost" type="button" data-fb="false_positive">False positive</button>` +
+    `<button class="btn sm ghost" type="button" data-fb="reject">Not useful</button>` +
+    `<label class="sr" for="fbsev-${esc(f.id)}">Change severity</label>` +
+    `<select class="field select sm" id="fbsev-${esc(f.id)}" data-fbsev><option value="">Change severity…</option>${opts}</select>` +
+    `<span class="fbs note" role="status"></span></div>`;
+}
 
 function renderFixes() {
   const fx = (state.review && state.review.fixes) || [];

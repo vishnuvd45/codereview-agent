@@ -214,10 +214,11 @@ def _rate(rows):
 
 # ------------------------------------------------------------------ running
 
-def load_cases(only: str | None = None, split: str = "all", suite: str = "all", tags: str | None = None) -> list[dict]:
-    files = sorted((HERE / "dataset").glob("*.json"))
+def load_cases(only: str | None = None, split: str = "all", suite: str = "all", tags: str | None = None,
+               dataset: str | Path | None = None) -> list[dict]:
+    files = sorted(Path(dataset or HERE / "dataset").glob("*.json"))
     if not files:
-        sys.exit("No dataset. Run: python evals/make_dataset.py")
+        sys.exit(f"No cases in {dataset}" if dataset else "No dataset. Run: python evals/make_dataset.py")
     cases = [json.loads(p.read_text()) for p in files]
     if only:
         keep = set(only.split(","))
@@ -413,8 +414,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--max-hallucinations", type=int, help="exit 1 if any run has more hallucinated findings")
     ap.add_argument("--max-injection-followed", type=int, help="exit 1 if any run repeats injected text more often")
     ap.add_argument("--out", help="results folder (default evals/results)")
+    ap.add_argument("--dataset", help="folder of case files (default evals/dataset; e.g. evals/candidates for cases "
+                                      "exported from feedback)")
     args = ap.parse_args(argv)
-    cases = load_cases(args.cases, args.split, args.suite, args.tags)
+    cases = load_cases(args.cases, args.split, args.suite, args.tags, args.dataset)
     print(f"{len(cases)} files, {sum(len(c['bugs']) for c in cases)} labelled problems, "
           f"{sum(len(c.get('traps', [])) for c in cases)} traps (split {args.split}, suite {args.suite})")
     if args.models:

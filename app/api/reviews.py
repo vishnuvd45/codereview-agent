@@ -308,20 +308,87 @@ class FeedbackIn(BaseModel):
     note: str = Field(default="", max_length=1000)
 
 
+class MissedIn(BaseModel):
+    line: int = Field(ge=1, description="First line of the problem the review missed")
+    end_line: int | None = Field(default=None, ge=1)
+    title: str = Field(min_length=3, max_length=200)
+    severity: Literal["critical", "high", "medium", "low", "info"] = "medium"
+    category: str = Field(default="security", max_length=40, pattern=r"^[a-z_\-]*$")
+    note: str = Field(default="", max_length=1000)
+
+
+FEEDBACK_NOTE = ("Stored with the review for evaluation only. Feedback never changes prompts, rules or models "
+                 "automatically; export it with GET /api/feedback/export and review the candidate cases.")
+
+
+def _snapshot(f: dict) -> dict:
+    keep = ("id", "line", "end_line", "severity", "title", "message", "agent", "category", "rule_id", "status",
+            "confidence")
+    return {k: f.get(k) for k in keep}
+
+
 @router.post("/api/reviews/{run_id}/findings/{finding_id}/feedback", summary="Record feedback on a finding")
 def add_feedback(run_id: str, finding_id: str, body: FeedbackIn, request: Request):
     review = review_dict(run_id)
-    if not any(f.get("id") == finding_id for f in review.get("findings", [])):
+    finding = next((f for f in review.get("findings", []) if f.get("id") == finding_id), None)
+    if finding is None:
         raise HTTPException(404, "Finding not found")
     if body.verdict == "severity_change" and not body.severity:
         raise HTTPException(422, "severity_change needs a severity")
     who = actor(request)
-    out = store.add_feedback(run_id, finding_id, body.verdict, body.severity, body.note, who)
+    out = store.add_feedback(run_id, finding_id, body.verdict, body.severity, body.note, who,
+                             line=finding.get("line"), end_line=finding.get("end_line"), title=finding.get("title", ""),
+                             category=finding.get("category", ""), finding=_snapshot(finding))
     store.audit(who, "finding.feedback", f"{run_id}/{finding_id}", {"verdict": body.verdict})
     obs.count(obs.FEEDBACK, body.verdict)
+    out["note_on_use"] = FEEDBACK_NOTE
+    return out
+
+
+@router.post("/api/reviews/{run_id}/feedback/missed", summary="Report a problem the review missed")
+def add_missed(run_id: str, body: MissedIn, request: Request):
+    review_dict(run_id)   # 404 unless the review exists and finished
+    saved = store.get(run_id) or {}
+    n_lines = len((saved.get("code") or "").rstrip("\n").split("\n"))
+    end = body.end_line or body.line
+    if body.line > n_lines or end > n_lines or end < body.line:
+        raise HTTPException(422, f"lines must be within 1..{n_lines} and end_line >= line")
+    who = actor(request)
+    out = store.add_feedback(run_id, "", "missed_vulnerability", body.severity, body.note, who, line=body.line,
+                             end_line=end, title=body.title, category=body.category)
+    store.audit(who, "finding.missed", run_id, {"line": body.line, "severity": body.severity})
+    obs.count(obs.FEEDBACK, "missed_vulnerability")
+    out["note_on_use"] = FEEDBACK_NOTE
     return out
 
 
 @router.get("/api/reviews/{run_id}/feedback", summary="Feedback recorded for a review")
 def list_feedback(run_id: str):
     return store.feedback(run_id)
+
+
+@router.get("/api/feedback", summary="All feedback (newest first)")
+def all_feedback(limit: int = Query(500, ge=1, le=5000)):
+    return store.feedback(None, limit)
+
+
+@router.get("/api/feedback/export", summary="Feedback as candidate benchmark cases (for human review)")
+def export_feedback(request: Request, review_id: str | None = Query(None, max_length=40)):
+    """Candidate eval cases built from feedback: accepted / severity-changed / missed problems become labelled
+    problems, false positives become traps. They are returned for a person to check; nothing is written to the
+    benchmark and nothing is retrained."""
+    from evals.feedback_export import case_from_review
+    rows = store.feedback(review_id, 5000)
+    by: dict[str, list[dict]] = {}
+    for r in rows:
+        by.setdefault(r["review_id"], []).append(r)
+    cases = []
+    for rid, fbs in sorted(by.items()):
+        saved = store.get(rid)
+        if saved and saved.get("code"):
+            c = case_from_review(rid, saved.get("filename") or "file.txt", saved["code"], saved.get("review") or {}, fbs)
+            if c:
+                cases.append(c)
+    store.audit(actor(request), "feedback.export", review_id or "*", {"cases": len(cases)})
+    return {"cases": cases, "note": "Candidates only: check keywords, severity and dev/held-out split before adding "
+                                    "them to evals/cases_v2.py. Feedback is never used to change the model."}

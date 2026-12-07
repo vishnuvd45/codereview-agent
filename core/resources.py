@@ -72,9 +72,12 @@ def too_tight_for(model: str) -> str | None:
     # Memory held by other Ollama models comes back before the large model loads (UNLOAD_ON_SWITCH, one loaded model),
     # so it counts as free here. Laptop run 2026-12-07: the check saw 2.4 GB free while the 3B model still held ~2 GB,
     # and skipped 7B although it would have fitted after the switch.
+    loaded = ollama_loaded() or []
+    if any(m["model"] == model for m in loaded):
+        return None   # already in memory: the next call needs no new RAM (laptop: 7B swapped for 3B mid-review)
     ram_back_gb, vram_back_mb = 0.0, 0.0
     if s.unload_on_switch:
-        for m in ollama_loaded() or []:
+        for m in loaded:
             if m["model"] != model:
                 ram_back_gb += max(0, m["size_mb"] - m["vram_mb"]) / 1024
                 vram_back_mb += m["vram_mb"]

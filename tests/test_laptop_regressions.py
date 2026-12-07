@@ -139,3 +139,50 @@ def test_large_model_check_counts_memory_freed_by_unloading_the_current_model(mo
     assert reason and "counting 1.8 GB from unloading" in reason      # still too tight, and says why
     monkeypatch.setattr(resources, "ollama_loaded", lambda: None)    # Ollama unreachable: no credit, plain check
     assert "only 1.0 GB RAM free (needs" in resources.too_tight_for(big)
+
+
+def test_cut_off_answer_is_retried_with_a_larger_output_limit(monkeypatch):
+    """Laptop: the 7B test writer hit num_predict twice ('Unterminated string starting at line 2 column 12') because
+    the retry repeated the same request."""
+    import httpx
+
+    from core import llm
+    from core.models import TestSuite
+
+    class Resp:
+        status_code, text = 200, ""
+
+        def __init__(self, body):
+            self.body = body
+
+        def json(self):
+            return self.body
+
+        def raise_for_status(self):
+            pass
+
+    limits = []
+    answers = [{"message": {"content": '{\n  "tests": "def test_a():\\n    assert'}, "done_reason": "length"},
+               {"message": {"content": '{"tests": "def test_a():\\n    assert True\\n"}'}, "done_reason": "stop",
+                "eval_count": 30}]
+
+    def post(url, json=None, timeout=None, **kw):
+        if url.endswith("/api/chat"):
+            limits.append(json["options"]["num_predict"])
+            return Resp(answers.pop(0))
+        raise httpx.ConnectError("unload not needed in this test")
+    monkeypatch.setattr(llm.httpx, "post", post)
+    client = llm.OllamaClient(model="m", base_url="http://x", max_output=2500, unload_on_switch=False)
+    assert client.generate("write tests", TestSuite).tests.startswith("def test_a")
+    assert limits == [2500, 4096]                 # doubled (capped), not the same request again
+    assert llm.MAX_OUTPUT["tests"] >= 2500
+
+
+def test_a_model_that_is_already_loaded_is_never_skipped_for_memory(monkeypatch):
+    """Laptop: '7B skipped (only 2.5 GB RAM free)' while 7B itself was loaded and holding that memory."""
+    from core import resources
+    monkeypatch.setattr(resources, "snapshot", lambda include_ollama=True: {"ram_free_gb": 0.5, "gpu": None})
+    monkeypatch.setattr(resources, "ollama_loaded",
+                        lambda: [{"model": "qwen2.5-coder:7b", "size_mb": 6000, "vram_mb": 3500}])
+    monkeypatch.setattr("core.routing.tier_of", lambda m: "large")
+    assert resources.too_tight_for("qwen2.5-coder:7b") is None

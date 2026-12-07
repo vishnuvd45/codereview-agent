@@ -74,7 +74,10 @@ def _extract_json(text: str) -> dict:
 
 
 MAX_OUTPUT = {"planner": 500, "single": 1200, "bug": 1000, "security": 1000, "performance": 800, "specialist": 1000,
-              "tests": 1500, "critic": 1800, "judge": 600, "fix": 1500}
+              "tests": 2500, "critic": 1800, "judge": 600, "fix": 1500}
+# When Ollama stops an answer at num_predict (done_reason "length") the JSON is cut off; the retry doubles the limit
+# instead of repeating the same request (laptop: the 7B test writer failed twice with "Unterminated string").
+MAX_OUTPUT_RETRY_CAP = 4096
 
 
 class ModelGate:
@@ -202,6 +205,15 @@ class OllamaClient:
                     raise ResourceError(f"{self.model} ran out of memory: {r.text[:200]}")
                 r.raise_for_status()
                 data = r.json()
+                if data.get("done_reason") == "length":
+                    limit = payload["options"]["num_predict"]
+                    if limit < MAX_OUTPUT_RETRY_CAP:
+                        payload["options"]["num_predict"] = min(limit * 2, MAX_OUTPUT_RETRY_CAP)
+                        payload["options"]["num_ctx"] = min(max(payload["options"]["num_ctx"],
+                                                                ctx + payload["options"]["num_predict"] - limit),
+                                                            self.num_ctx)
+                    raise ValueError(f"answer cut off at {limit} output tokens; retrying with "
+                                     f"{payload['options']['num_predict']}")
                 result = schema.model_validate(_extract_json(data["message"]["content"]))
                 wall = time.perf_counter() - start
                 model_s = (data.get("total_duration") or 0) / 1e9
@@ -222,7 +234,7 @@ class OllamaClient:
             except httpx.ReadTimeout as e:
                 last = e
                 log.warning("%s timed out (attempt %d)", self.model, attempt + 1)
-            except (httpx.HTTPError, KeyError, json.JSONDecodeError, ValidationError) as e:
+            except (httpx.HTTPError, KeyError, ValueError, ValidationError) as e:   # JSONDecodeError is a ValueError
                 last = e
                 log.warning("%s attempt %d failed: %s", self.model, attempt + 1, str(e)[:200])
         raise LLMError(f"{self.model} gave no valid answer after {self.retries + 1} tries: {str(last)[:200]}")

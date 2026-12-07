@@ -293,3 +293,11 @@ Laptop CLI run (standard mode, 98 s, peak VRAM 3,527 MB, peak RAM 13.45 GB): the
 unloaded before the large model loads (`UNLOAD_ON_SWITCH`, one loaded model). `resources.too_tight_for` now counts the
 RAM/VRAM held by other loaded models as coming back (from Ollama `/api/ps`); test added. (That run reviewed a different,
 smaller file than the sample, so its findings are not comparable; `samples/user_service.py` was added to the repo.)
+
+Laptop CLI run on `samples/user_service.py` (standard): **the 7B security agent ran for the first time and returned
+5 findings** (3B returned 0 on the same file earlier); static 8 findings. Two more bugs found and fixed:
+- The 7B test writer failed twice with "Unterminated string ... line 2 column 12": its JSON answer was cut off at
+  `num_predict` = 1500 and the retry repeated the identical request. Test-writer limit raised to 2500; when Ollama
+  reports `done_reason: length` the retry doubles the limit (cap 4096) and grows the context to fit.
+- The next call then skipped 7B "(only 2.5 GB RAM free)" although 7B was already loaded and holding that memory, and
+  swapped to 3B (19 tests written by 3B). `too_tight_for` now returns OK for a model that is already loaded.

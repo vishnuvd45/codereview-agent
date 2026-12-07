@@ -6,8 +6,8 @@ Write-Host "== GPU ==" -ForegroundColor Cyan
 nvidia-smi --query-gpu=name,driver_version,memory.used,memory.total,utilization.gpu --format=csv
 
 Write-Host "`n== RAM ==" -ForegroundColor Cyan
-$os = Get-CimInstance Win32_OperatingSystem
-"{0:N1} GB free of {1:N1} GB" -f ($os.FreePhysicalMemory / 1MB), ($os.TotalVisibleMemorySize / 1MB)
+# "available" (free + reclaimable cache) is what the app checks before loading the 7B model
+& .\.venv\Scripts\python.exe scripts\check_ram.py
 
 Write-Host "`n== Ollama ==" -ForegroundColor Cyan
 ollama list
@@ -20,4 +20,4 @@ if ($LASTEXITCODE -eq 0) { Write-Host $dockerInfo -ForegroundColor Green }
 else { Write-Host "Docker Desktop is not running: start it from the Start menu, wait for 'Engine running', then run this check again (until then generated tests are skipped)." -ForegroundColor Yellow }
 
 Write-Host "`n== App health and routing ==" -ForegroundColor Cyan
-& .\.venv\Scripts\python.exe -c "import json; from app.main import health; h = health(); print(json.dumps({k: h[k] for k in ('ready','tiers','llm_max_concurrency','sandbox','ollama')}, indent=2)); print('standard mode, risky code:'); print(json.dumps(h['routing']['standard'], indent=2))"
+& .\.venv\Scripts\python.exe scripts\check_health.py

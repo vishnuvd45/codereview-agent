@@ -139,3 +139,14 @@ def test_shell_scripts_parse():
         pytest.skip("bash not available (Linux/macOS scripts)")
     for f in ("compose.sh", "setup.sh", "run.sh"):
         assert subprocess.run(["bash", "-n", str(ROOT / "scripts" / f)]).returncode == 0, f
+
+
+def test_check_ps1_helpers_run():
+    """check.ps1 calls these; a stale import (app.main.health moved in Phase 6) broke it on the laptop."""
+    import sys
+    ps1 = (ROOT / "scripts/check.ps1").read_text()
+    for helper in ("check_ram.py", "check_health.py"):
+        assert f"scripts\\{helper}" in ps1
+        r = subprocess.run([sys.executable, str(ROOT / "scripts" / helper)], capture_output=True, text=True, timeout=120)
+        assert r.returncode == 0, (helper, r.stderr[-500:])
+    assert "-c \"import" not in ps1          # no inline Python left that tests cannot see

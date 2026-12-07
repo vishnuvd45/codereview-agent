@@ -202,7 +202,7 @@ separately; CI was green on the Phase 14 commit (GitHub Actions run 47859896103)
 | 14 | d985f89 | README rewritten (problem, hybrid solution and why, Mermaid system / workflow / routing-tier diagrams, hardware-aware design table, features, Windows-first install, API table, screenshots, example review, benchmark methodology, measured results only with model rows marked pending, security, limitations, roadmap, contributing, license). `scripts/demo_stub.py` (real server + pipeline, scripted `stub-*` model, 0 tokens) and `scripts/ui_smoke.py` (Playwright: every tab, 5 report downloads, console errors, 390 px). 10 real screenshots in `docs/screenshots/`. `docs/DEMO_SCRIPT.md` (15 steps of section 28, `ollama ps` + resources chip), `docs/RESUME.md` (placeholders for laptop numbers), `docs/INTERVIEW_PREP.md`. |
 | 15 | 1a35561 | Audit in `docs/ENGINEERING_STANDARDS.md`: 64 public functions annotated (AST-enforced); `_bounded()` clamps for 13 loop/budget settings that accepted any value; input validation (id pattern on every path id, filter length limits, `/api/estimate` size limit + mode `Literal`, `repo_path` length, rerun mode); ruff pinned to 0.16.9 across requirements, lock and CI (they disagreed); worker log redacts `REDIS_URL`; `tests/test_standards.py`. |
 | 16 | 28e13ef | `docs/DELIVERABLES.md`: section 31 deliverables (18 delivered, 6 delivered with an environment gap, 0 missing) and the 24 hardware requirements (24 implemented, 0 laptop-validated yet), each mapped to files. |
-| final | (this commit, tag v2.0.0) | Version 2.0.0. Found by the CLI smoke test: an unreachable Ollama printed a full stack trace per agent; now one warning line (`LLMError`), review still finishes with static findings (test added). Docs updated with final results. |
+| final | 07893c6 (tag v2.0.0 created locally; push refused, see blockers) | Version 2.0.0. Found by the CLI smoke test: an unreachable Ollama printed a full stack trace per agent; now one warning line (`LLMError`), review still finishes with static findings (test added). Docs updated with final results. |
 
 Files added: `scripts/demo_stub.py`, `scripts/ui_smoke.py`, `docs/screenshots/*.png` (10), `docs/DEMO_SCRIPT.md`,
 `docs/RESUME.md`, `docs/INTERVIEW_PREP.md`, `docs/ENGINEERING_STANDARDS.md`, `docs/DELIVERABLES.md`,
@@ -226,6 +226,9 @@ Final verification (cloud, no model, 2026-12-07):
 Not measured / blockers (unchanged root causes): no GPU / Ollama (no model numbers of any kind), no usable Docker
 registry (no sandbox container or compose service started here), no Windows (PowerShell never executed), no real
 GitHub App installation. Remaining limitations are listed in README "Known limitations" and `docs/DELIVERABLES.md`.
+- **Tag not pushed:** `git push origin v2.0.0` was refused with HTTP 403 by this session's network policy (branch pushes
+  work; tag refs do not). Not worked around. Create it from the laptop:
+  `git tag -a v2.0.0 07893c6 -m "CodeReview Agent v2.0.0" ; git push origin v2.0.0`.
 
 Laptop notes: no new requirements; `requirements.lock` now pins ruff 0.16.9 (was 0.17.6). Settings outside the new
 bounds are clamped silently (e.g. `FIX_MAX_FINDINGS` ≤ 10, `SANDBOX_TIMEOUT` 5–600 s). API ids must match

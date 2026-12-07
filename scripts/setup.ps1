@@ -27,9 +27,14 @@ foreach ($m in @("qwen2.5-coder:1.5b", "qwen2.5-coder:3b", "qwen2.5-coder:7b", "
 
 Write-Host "== Docker (test sandbox) ==" -ForegroundColor Cyan
 if (Get-Command docker -ErrorAction SilentlyContinue) {
-    docker info --format "{{.ServerVersion}}" 2>$null
-    if ($LASTEXITCODE -eq 0) { docker pull python:3.11-slim; Write-Host "Docker ready" -ForegroundColor Green }
-    else { Write-Host "Docker Desktop is installed but not running. Start it before reviews to run tests." -ForegroundColor Yellow }
+    # Windows PowerShell 5.1 turns a native command's stderr into a terminating error when
+    # $ErrorActionPreference is "Stop" and stderr is redirected, so relax it for this check only.
+    $ErrorActionPreference = "Continue"
+    $null = docker info --format "{{.ServerVersion}}" 2>&1
+    $dockerOk = ($LASTEXITCODE -eq 0)
+    $ErrorActionPreference = "Stop"
+    if ($dockerOk) { docker pull python:3.11-slim; Write-Host "Docker ready" -ForegroundColor Green }
+    else { Write-Host "Docker Desktop is installed but not running. Start it, then run scripts\check.ps1 (tests are skipped until then)." -ForegroundColor Yellow }
 } else { Write-Host "Docker not found: reviews work, generated tests are skipped." -ForegroundColor Yellow }
 
 Write-Host "== Self-test (no models needed) ==" -ForegroundColor Cyan

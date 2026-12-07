@@ -108,6 +108,8 @@ class ModelGate:
             self.active += 1
             if self.loaded and self.loaded != model:
                 self.switches += 1
+                from core import observability as obs
+                obs.count(obs.MODEL_SWITCHES)
 
     def release(self, model: str) -> None:
         with self._cv:
@@ -189,6 +191,8 @@ class OllamaClient:
     def _call(self, payload: dict, schema: type[T], ctx: int) -> T:
         last: Exception | None = None
         for attempt in range(self.retries + 1):
+            if attempt:
+                _count_retry("ollama", self.model)
             start = time.perf_counter()
             try:
                 r = httpx.post(f"{self.base_url}/api/chat", json=payload, timeout=self.timeout)
@@ -263,6 +267,11 @@ def redact(text: str) -> str:
     return re.sub(r"(?i)(api[_-]?key|x-api-key|x-goog-api-key|authorization|bearer)([\"':= ]+)[\w\-.]{12,}", r"\1\2***", text)
 
 
+def _count_retry(provider: str, model: str) -> None:
+    from core import observability as obs
+    obs.count(obs.LLM_RETRIES, provider, model)
+
+
 def _sleep(seconds: float) -> None:  # replaced in tests
     time.sleep(seconds)
 
@@ -281,6 +290,8 @@ def _hosted_call(label: str, url: str, headers: dict, payload: dict, timeout: fl
     """POST with bounded retries. parse(json) -> (answer dict, prompt tokens, output tokens)."""
     last = ""
     for attempt in range(retries + 1):
+        if attempt:
+            _count_retry(label, model)
         start = time.perf_counter()
         try:
             r = httpx.post(url, headers=headers, json=payload, timeout=timeout)
@@ -459,6 +470,23 @@ class RoutedClient:
         return self._clients[model]
 
     def generate(self, prompt: str, schema: type[T]) -> T:
+        from core import observability as obs
+        with obs.span("llm.generate", role=self.role, provider=self.provider, model=self.chain[0],
+                      schema=schema.__name__) as sp:
+            try:
+                result = self._generate_with_fallback(prompt, schema)
+            except LLMError as e:
+                obs.count(obs.LLM_FAILURES, self.role, self.provider)
+                sp.record_exception(e)
+                raise
+            last = self.stats.last()
+            sp.set_attribute("model_used", self.model)
+            sp.set_attribute("cached", bool(last.get("cached")))
+            sp.set_attribute("prompt_tokens", last.get("prompt_tokens") or 0)
+            sp.set_attribute("output_tokens", last.get("output_tokens") or 0)
+            return result
+
+    def _generate_with_fallback(self, prompt: str, schema: type[T]) -> T:
         if self.fallback is None:
             return self._generate(prompt, schema)
         try:
@@ -478,10 +506,12 @@ class RoutedClient:
 
     def _generate(self, prompt: str, schema: type[T]) -> T:
         from core import cache, resources
+        from core import observability as obs
         s = get_settings()
         key = cache.key(self.chain[0], schema.__name__, prompt)
         if s.llm_cache:
             hit = cache.get_llm(key)
+            obs.count(obs.CACHE, "llm", "hit" if hit is not None else "miss")
             if hit is not None:
                 try:
                     result = schema.model_validate(hit["result"])

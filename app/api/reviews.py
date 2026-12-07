@@ -14,6 +14,7 @@ from app.auth import actor
 from app.config import get_settings
 from app.jobs import QueueFull, RedisQueue
 from app.runs import FINISHED, manager
+from core import observability as obs
 from core import supervisor
 
 router = APIRouter(tags=["reviews"])
@@ -317,6 +318,7 @@ def add_feedback(run_id: str, finding_id: str, body: FeedbackIn, request: Reques
     who = actor(request)
     out = store.add_feedback(run_id, finding_id, body.verdict, body.severity, body.note, who)
     store.audit(who, "finding.feedback", f"{run_id}/{finding_id}", {"verdict": body.verdict})
+    obs.count(obs.FEEDBACK, body.verdict)
     return out
 
 

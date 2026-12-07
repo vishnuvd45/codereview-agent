@@ -3,11 +3,12 @@
 OpenAPI docs: /docs (Swagger UI) and /openapi.json.
 """
 import logging
+import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, Request
+from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from app import store
@@ -16,8 +17,12 @@ from app.api import reviews as reviews_api
 from app.api import system as system_api
 from app.auth import auth_and_rate_limit
 from app.config import get_settings
+from app.runs import manager
+from core import observability as obs
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+obs.setup_logging()     # LOG_FORMAT=json (default) | text; credentials and code are never logged
+obs.setup_tracing()     # no-op unless OTEL_ENABLED=true and opentelemetry-sdk is installed
+obs.set_queue_source(lambda: manager.queue.stats())
 log = logging.getLogger("codereview-agent")
 
 WEB = Path(__file__).resolve().parent.parent / "web"
@@ -48,6 +53,23 @@ app = FastAPI(
     lifespan=lifespan,
 )
 app.middleware("http")(auth_and_rate_limit)
+
+
+@app.middleware("http")
+async def correlation_id(request: Request, call_next):
+    """Every request gets a correlation id (the caller's X-Request-ID if it is safe, else a new one). It is in every
+    log line of the request and returned in the X-Request-ID response header."""
+    with obs.correlation(request.headers.get("x-request-id") or request.headers.get("x-correlation-id") or ""):
+        response = await call_next(request)
+        response.headers["X-Request-ID"] = obs.correlation_id()
+        return response
+
+
+@app.get("/metrics", include_in_schema=True, tags=["system"], summary="Prometheus metrics (text format)")
+def prometheus_metrics():
+    if os.getenv("METRICS_ENABLED", "true").strip().lower() not in ("1", "true", "yes"):
+        return Response("metrics disabled (METRICS_ENABLED=false)\n", status_code=404, media_type="text/plain")
+    return Response(obs.metrics_text(), media_type="text/plain; version=0.0.4; charset=utf-8")
 app.mount("/static", StaticFiles(directory=WEB), name="static")
 app.include_router(system_api.router)
 app.include_router(reviews_api.router)

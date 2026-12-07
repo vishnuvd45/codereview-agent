@@ -4,7 +4,7 @@ What has been checked, and how. "Mock-tested" means automated tests with fake mo
 "Locally validated" means run on the target laptop with real models. Nothing below is marked validated until it has
 been run there and the output saved.
 
-Last updated: 2026-12-06.
+Last updated: 2026-12-07.
 
 | Feature | Mock-tested (CI, cloud) | Locally validated (laptop) |
 | --- | --- | --- |
@@ -57,6 +57,10 @@ Last updated: 2026-12-06.
 | Docker image build | **built and smoke-tested on GitHub Actions** (liveness + readiness probes answer); not buildable in the cloud sandbox (registry blocked) | pending (`docker build .` on the laptop) |
 | Dashboard tabs (Overview, Code Review filters + upload, Security, Tests, Fixes, Agents, History compare/export/re-run/delete) | yes — headless Chromium against the real server and pipeline with the stub model: every tab rendered, approve with note, compare, CSV export, live re-run, upload, keyboard tabs, all controls labelled, no horizontal scroll at 390 px; only console error = Google Fonts blocked by the cloud network | pending (look at it with real reviews) |
 | Reports: JSON, Markdown, HTML, SARIF 2.1.0, PDF; counts equal the listed findings | yes — from a full stub-model review and static reviews; SARIF validated against the **official OASIS 2.1.0 schema**; PDF text checked with pypdf; downloads checked in headless Chromium | pending (open a PDF/HTML report of a real review) |
+| Prometheus `/metrics` (requests, agent latency, end-to-end latency, tokens, model per agent, failures, retries, fallbacks, model switches, cache hits, queue length, sandbox, tests, fixes, feedback, peak RAM/VRAM) | yes — real app + pipeline with stub models (`tests/test_observability.py`) | pending (peak VRAM needs nvidia-smi on the laptop) |
+| OpenTelemetry tracing (review → agent → llm spans, no-op by default) | yes — real opentelemetry-sdk with an in-memory exporter | pending (no collector run with OTLP) |
+| JSON logs, correlation ids, redaction of credentials and code | yes (unit + request header tests) | pending |
+| `/healthz`, `/readyz` aliases | yes | pending |
 
 ## How to validate on the laptop
 

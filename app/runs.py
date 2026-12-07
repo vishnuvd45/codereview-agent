@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from app import store
 from app.config import get_settings
 from app.jobs import InProcessQueue, RedisQueue
+from core import observability as obs
 from core.graph import Cancelled, Options, run_review
 from core.llm import LLMError
 
@@ -75,7 +76,10 @@ class RunManager:
             with self.lock:
                 self.runs.pop(run.id, None)
             store.set_status(run.id, "error", error=str(e))
+            obs.count(obs.REVIEW_REJECTED, "queue_full" if "full" in str(e).lower() else "error")
             raise
+        obs.count(obs.REVIEW_REQUESTS, source, mode)
+        log.info("review queued", extra={"review_id": run.id, "source": source, "mode": mode, "position": pos})
         self._emit(run, {"type": "log", "tag": "queue", "level": "info",
                          "msg": f"queued (position {pos}, {self.queue.workers} review(s) at a time)"})
         return run
@@ -160,6 +164,14 @@ class RunManager:
         self._work(run)
 
     def _work(self, run: Run) -> None:
+        # the review id is the correlation id of everything this job logs and traces (worker threads included)
+        with obs.correlation(run.id):
+            self._work_inner(run)
+        obs.observe_finished(run.status, round(run.started - run.submitted, 2) if run.started else None)
+        log.info("review finished", extra={"review_id": run.id, "status": run.status,
+                                           "seconds": round(run.finished - run.started, 2) if run.started else None})
+
+    def _work_inner(self, run: Run) -> None:
         def emit(ev: dict) -> None:
             self._emit(run, ev)
         run.started = time.time()

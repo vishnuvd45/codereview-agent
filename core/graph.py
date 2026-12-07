@@ -36,6 +36,7 @@ from core import (
     testcheck,
     verify,
 )
+from core import observability as obs
 from core.agents import clean_findings
 from core.code_utils import language_of, line_count
 from core.llm import LLMClient, get_client, model_for
@@ -116,10 +117,21 @@ def _run(config, node: str, fn: Callable[[], dict]) -> dict:
         raise Cancelled()
     rt.emit({"type": "node", "node": node, "status": "start"})
     t = time.perf_counter()
+    with obs.span(f"agent.{node}", agent=node) as sp:
+        out = _run_body(rt, node, fn, t, sp)
+    return out
+
+
+def _run_body(rt, node: str, fn: Callable[[], dict], t: float, sp) -> dict:
     try:
         out = fn()
         ms = round((time.perf_counter() - t) * 1000)
         status = out.pop("_status", "done")
+        sp.set_attribute("status", status)
+        sp.set_attribute("duration_ms", ms)
+        if out.get("_profile") and out["_profile"].get("model_name"):
+            sp.set_attribute("model", out["_profile"]["model_name"])
+        obs.observe_agent(node, status, ms / 1000)
         prof = out.pop("_profile", None)
         rt.emit({"type": "node", "node": node, "status": status, "ms": ms, "count": out.pop("_count", None),
                  "note": out.pop("_note", None), "profile": prof})
@@ -136,6 +148,9 @@ def _run(config, node: str, fn: Callable[[], dict]) -> dict:
         ms = round((time.perf_counter() - t) * 1000)
         msg = str(e)[:300]
         log.exception("node %s failed", node)
+        sp.set_attribute("status", "error")
+        sp.record_exception(e)
+        obs.observe_agent(node, "error", ms / 1000)
         rt.emit({"type": "node", "node": node, "status": "error", "ms": ms, "note": msg})
         rt.emit({"type": "log", "tag": node, "msg": msg, "level": "error"})
         return {"errors": [f"{node}: {msg}"], "timings": {node: ms}}
@@ -484,6 +499,22 @@ _GRAPH = None
 def run_review(filename: str, code: str, repo_dir: str | None = None, emit: Emit | None = None,
                cancelled: Callable[[], bool] | None = None, client: Callable[[str], LLMClient] | None = None,
                options: Options | None = None) -> Review:
+    """The single pipeline entry point. Traced as one `review` span with one child span per agent; metrics are
+    recorded when it returns (core/observability.py)."""
+    opts = options or Options()
+    with obs.span("review", mode=opts.mode, language=language_of(filename), lines=line_count(code)) as sp:
+        review = _run_review(filename, code, repo_dir, emit, cancelled, client, opts)
+        sp.set_attribute("findings", len(review.findings))
+        sp.set_attribute("tokens", review.tokens)
+        sp.set_attribute("cached", review.cached)
+        sp.set_attribute("model_switches", review.model_switches)
+    obs.observe_review(review)
+    return review
+
+
+def _run_review(filename: str, code: str, repo_dir: str | None, emit: Emit | None,
+                cancelled: Callable[[], bool] | None, client: Callable[[str], LLMClient] | None,
+                options: Options) -> Review:
     global _GRAPH
     if _GRAPH is None:
         _GRAPH = build_graph()
@@ -517,6 +548,7 @@ def run_review(filename: str, code: str, repo_dir: str | None = None, emit: Emit
         ckey = cache.review_key(filename, code, opts.mode, routes, repo_dir)
         if get_settings().review_cache:
             hit = cache.get_review(ckey)
+            obs.count(obs.CACHE, "review", "hit" if hit else "miss")
             if hit:
                 review = Review.model_validate(hit)
                 review.cached = True
@@ -584,7 +616,8 @@ def _usage_of(c) -> dict:
     u = getattr(c, "usage", None)
     return {"model": getattr(c, "model", ""), "calls": getattr(u, "calls", 0) or 0,
             "prompt_tokens": getattr(u, "prompt_tokens", 0) or 0, "output_tokens": getattr(u, "output_tokens", 0) or 0,
-            "seconds": round(getattr(u, "seconds", 0.0) or 0.0, 2), "fallbacks": list(getattr(c, "fallbacks", []) or [])}
+            "seconds": round(getattr(u, "seconds", 0.0) or 0.0, 2), "fallbacks": list(getattr(c, "fallbacks", []) or []),
+            "provider": getattr(c, "provider", "") or ""}
 
 
 def run_single_agent(filename: str, code: str, client: Callable[[str], LLMClient] | None = None) -> Review:

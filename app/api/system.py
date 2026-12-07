@@ -1,4 +1,6 @@
 """Service endpoints: health (configuration), liveness, readiness, live resources, metrics, queue, audit log."""
+import os
+
 from fastapi import APIRouter, Query, Request
 from fastapi.responses import JSONResponse
 
@@ -6,6 +8,7 @@ from app import db, store
 from app.auth import actor
 from app.config import get_settings
 from app.runs import manager
+from core import observability as obs
 from core import resources, routing, sandbox, static
 from core.llm import check_ollama, model_for, providers_status
 
@@ -36,6 +39,8 @@ def health():
     info["fallback_provider"] = s.llm_fallback_provider or None
     info["providers"] = providers_status()  # configured / hosted / allowed: booleans only, never a key
     info["hosted_code_allowed"] = s.allow_hosted_code
+    info["observability"] = {"metrics": "/metrics", "tracing": obs.tracing_state(),
+                             "log_format": os.getenv("LOG_FORMAT", "json")}
     if s.llm_provider == "ollama":
         info["ollama"] = check_ollama()
         info["ready"] = info["ollama"]["reachable"] and not info["ollama"]["missing_models"]
@@ -47,11 +52,13 @@ def health():
     return info
 
 
+@router.get("/healthz", include_in_schema=False)
 @router.get("/api/healthz", summary="Liveness probe")
 def liveness():
     return {"status": "ok"}
 
 
+@router.get("/readyz", include_in_schema=False)
 @router.get("/api/ready", summary="Readiness probe (database and job queue)")
 def readiness():
     """200 when the database answers at the latest migration and the job queue can accept work.

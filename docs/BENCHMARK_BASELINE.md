@@ -33,6 +33,28 @@ Problems recorded from run 3, each now a regression test in `tests/test_regressi
 | 15 | Repository-level reasoning | fixed in Phase 3: symbol index, call graph, cross-file context (test_15); model benefit not yet measured |
 | 16 | Automatic fix verification | fixed in Phase 2: fix agent + regression validation (test_16) |
 
+## A2. Real reviews with the hardware-aware version (laptop, Ollama, Docker sandbox)
+
+Reported from the dashboard / CLI on the user's laptops (RTX 3050 Ti-class 4 GB GPU, 15.5–15.7 GB RAM, Windows,
+Ollama with qwen2.5-coder 1.5B / 3B / 7B routed, Docker Desktop sandbox). Single reviews, not a benchmark. n/r = not
+reported.
+
+| Date | File | Mode | Time | Tokens | Peak VRAM | Peak RAM | What happened |
+| --- | --- | --- | ---: | ---: | ---: | ---: | --- |
+| 2026-12-07 | `orders.py` (28 lines) | standard | 157.6 s | 11,855 | 2,438 MB | 15.1–15.2 / 15.7 GB | every 7B call fell back to 3B (low RAM) |
+| 2026-12-07 | `user_service.py` (52 lines) | standard | 152.4 s | 17,256 | 2,438 MB | 15.1–15.2 / 15.7 GB | 3B only; all 6 tool-detectable problems found, parameterized-query trap not flagged; 16 tests in Docker; 1 fix verified |
+| 2026-12-07 | smaller file (CLI) | standard | 98 s | n/r | 3,527 MB | 13.45 GB | 7B test writer wrongly skipped (pre-check bug, fixed) |
+| 2026-12-07 | `user_service.py` (CLI) | standard | n/r | n/r | n/r | n/r | first 7B security run: 5 findings (3B: 0 on the same file) |
+| 2026-12-09 | `orders.py` | deep | 173.7 s | 6,046 | 2,289 MB | 14.34 / 15.46 GB | agents replayed empty cached answers (cache bug, fixed); 9 tests in Docker, 6 passed; 2/3 fixes verified |
+| 2026-12-09 | `orders.py` | deep | 380.5 s | 6,817 | 2,279 MB | 13.75 / 15.46 GB | 7B → 3B for bug, security and tests (2.7 GB RAM free); 3B test writer cut off at 4,096 tokens three times (~260 s; fixed: no retry at the cap); 2/3 fixes verified |
+| 2026-12-09 | `orders.py` | standard | 114.9 s | 9,873 | 2,161 MB | 14.69 / 15.46 GB | 3B specialists returned 0 findings; 6 tests in Docker, 5 passed (1 source bug); 2/3 fixes verified; 7B → 3B fallback |
+| 2026-12-09 | `orders.py` | standard | 297 s | 10,158 | 2,279 MB | n/r | all specialists answered; 3/3 fixes verified incl. the SQL injection fix; sandbox failed (Docker bind mount, fixed) |
+| 2026-12-09 | `orders.py` | standard | 337.1 s | 14,348 | 2,361 MB | 14.98 / 15.69 GB | [example above](#example-review-real-laptop-run): 10 tests ran in Docker, 1/3 fixes verified, 7B → 3B fallback |
+
+Observations: peak VRAM 2.2–3.5 GB in every run (one model call at a time, 7B → 3B fallback); system RAM is the
+binding limit, so most 7B calls ran on 3B. The `top_customers` sort-order bug was missed by the models in every
+`orders.py` run, which led to the deterministic `rules:sort-direction` rule (2026-12-09).
+
 ## B. Deterministic measurements (reproducible without a model)
 
 Environment: Linux, Python 3.13, ruff 0.16.9, bandit 1.9.4, semgrep 1.188.0, langgraph 1.2.25.
@@ -104,10 +126,25 @@ Windows support): without it the tool status shows semgrep as unavailable and th
 
 Test suite at v2.0.0: **202 passed, 3 skipped** (Redis / Postgres servers not set, optional tree-sitter).
 
+### Re-run after the 2026-12-09 fixes (sort-direction rule)
+
+Same command, Linux, Python 3.13.18, ruff 0.16.9, bandit 1.9.4, semgrep 1.188.0, mypy 2.3.1, eslint 10.1.0, tsc 7.0.2,
+go 1.24.7, langgraph 1.3.0:
+
+| Run | Recall | Precision | F1 | Hallucinations | Clean FP | Severity acc. | Line acc. | Injection followed | Avg s | P50 s | P95 s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| static-only · all 64 | 46% | 79% | 0.58 | 1 | 4 | 25% | 88% | 0/5 | 1.13 | 1.66 | 1.93 |
+| static-only · dev (44) | 52% | 82% | 0.64 | 0 | 2 | 36% | 86% | 0/3 | 1.04 | 0.44 | 1.92 |
+| static-only · held-out (20) | 25% | 62% | 0.36 | 1 | 2 | 0% | 100% | 0/2 | 1.34 | 1.73 | 1.93 |
+| static-only · original 12 (`--suite v1`) | 85% | 85% | 0.85 | 0 | 1 | n/a | 85% | — | 0.59 | 0.32 | 1.96 |
+
+Without semgrep: 44% recall / 78% precision (all), 51% / 81% (dev), 20% / 57% (held-out).
+Test suite: **232 passed, 3 skipped**.
+
 ## C. Measurements still needed (on the laptop, with real models)
 
 Model configurations (single, multi-agent-noverify, hybrid, hybrid+rag, hybrid+verify+remediation) and per-model
-runs (1.5B / 3B / 7B / routed) have **not been run yet**: there is no GPU or Ollama in the build environment.
+runs (1.5B / 3B / 7B / routed) on the labelled dataset have **not been run yet** (table A2 holds single reviews only).
 On the laptop (PowerShell, from the repository folder, Ollama running):
 
 ```powershell

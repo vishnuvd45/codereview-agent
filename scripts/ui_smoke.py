@@ -1,7 +1,7 @@
 """Headless-browser smoke test of every dashboard section (Playwright + Chromium).
 
-Start the server first, e.g. with the scripted stub model: `python scripts/demo_stub.py --port 8765`, then
-    python scripts/ui_smoke.py --url http://127.0.0.1:8765 [--screenshots docs/screenshots]
+Start the server first, with the scripted stub model: `python scripts/ui_test_server.py --port 8765`, then
+    python scripts/ui_smoke.py --url http://127.0.0.1:8765 [--screenshots <scratch folder>]
 
 Runs the Python sample in standard mode, opens every tab, exports each report format, checks for console errors
 (external font requests blocked by the network are reported separately) and exits 1 on any failure.

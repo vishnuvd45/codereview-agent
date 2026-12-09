@@ -4,19 +4,21 @@ What has been checked, and how. "Mock-tested" means automated tests with fake mo
 "Locally validated" means run on the target laptop with real models. Nothing below is marked validated until it has
 been run there and the output saved.
 
-Last updated: 2026-12-07 (v2.0.0, end of the 4-day build).
+Last updated: 2026-12-09 (v2.1.0).
 
 ## At a glance
 
 | | Mock-tested / measured without a model (CI, cloud) | Locally validated on the laptop |
 | --- | --- | --- |
-| Test suite | **203 passed, 3 skipped** (`pytest -q`; skips need a Redis/Postgres server or optional tree-sitter) | **validated 2026-12-07: 186 passed, 0 failed, 20 skipped** (Windows, Python 3.12; skips = runtimes not installed / Docker not started). First run had 8 failures, all fixed (PHASE_LOG) |
-| Deterministic benchmark | **measured**: static-only 45% recall / 79% precision on 64 cases; 82% / 84% on the original 12 | pending |
-| Model quality, latency, tokens, VRAM (all model configurations, 1.5B/3B/7B/routed) | stand-in models only | **pending — nothing measured yet** |
-| Docker sandbox / Compose services | command and config checked; image built on GitHub Actions | pending |
-| PowerShell scripts | written, never executed | pending |
+| Test suite | **232 passed, 3 skipped** (2026-12-09) (`pytest -q`; skips need a Redis/Postgres server or optional tree-sitter) | **validated 2026-12-07: 186 passed, 0 failed, 20 skipped** (Windows, Python 3.12; skips = runtimes not installed / Docker not started). First run had 8 failures, all fixed (PHASE_LOG) |
+| Deterministic benchmark | **measured**: static-only 46% recall / 79% precision on 64 cases; 85% / 85% on the original 12 | n/a (same code, no model) |
+| Full pipeline with real models (routing, fallback, one call at a time, resource monitor, Docker sandbox, fixes) | stand-in models | **validated: 9 real reviews 2026-12-07 to 2026-12-09** (README "Real reviews on the laptop"; peak VRAM 2.2–3.5 GB of 4 GB; 7B → 3B fallback on low RAM observed and logged) |
+| Model accuracy on the labelled dataset (configurations, 1.5B/3B/7B/routed) | stand-in models only | **pending — benchmark not run** |
+| Docker sandbox | command and config checked; image built on GitHub Actions | **validated**: generated tests ran in Docker on the laptop (6, 9, 10 and 16 tests in different runs) |
+| Compose services | config checked | pending |
+| PowerShell scripts | written | **validated**: setup.ps1, check.ps1, run.ps1 used on the laptop (several fixed after the first run) |
 | GitHub App on a real repository | fake PyGithub objects | pending |
-| Dashboard | headless Chromium, every tab, 0 console errors (stub model) | pending (real reviews) |
+| Dashboard | headless Chromium, every tab, 0 console errors (stub model, 2026-12-09) | **validated**: real reviews run and read in the dashboard |
 
 Nothing in the README or the resume entry claims a laptop result that is not in this file.
 
@@ -90,9 +92,11 @@ Nothing in the README or the resume entry claims a laptop result that is not in 
 | Public-function type hints (AST-enforced), bounded loop/budget settings, input validation on every endpoint (Phase 15) | yes (`tests/test_standards.py`) | n/a (no hardware dependency) |
 | Ruff pinned to 0.16.9 in requirements, lock and CI | yes (test checks lock vs requirements vs CI) | pending (`scripts\setup.ps1` installs the lock) |
 | Model server down → review finishes with static findings, one warning line, no traceback | yes — real CLI run with no Ollama (2026-12-07) + unit test | pending |
-| Stub-model demo server + Playwright UI smoke test (`scripts/demo_stub.py`, `scripts/ui_smoke.py`) | yes — 7 tabs, 5 report downloads, 0 console errors, no horizontal scroll at 390 px; screenshots in `docs/screenshots/` | n/a (stub by design) |
+| Stub-model UI test server + Playwright UI smoke test (`scripts/ui_test_server.py`, `scripts/ui_smoke.py`) | yes — 7 tabs, 5 report downloads, 0 console errors (2026-12-09); no screenshots kept from it | n/a (stub by design) |
 | CLI: `--static-only --fail-on`, SARIF report, exit codes 0/1/2 | yes — real run on the Python sample (gate exit 1 on 2 verified high+ findings; `--fail-on none` exit 0; missing file exit 2; SARIF 2.1.0 with 6 results) | pending |
 | Static-only benchmark final re-run (v2.0.0) | **measured**: unchanged from Day 3 (45% / 79%; held-out 25% / 62%; v1 82% / 84%) | pending |
+
+| 2026-12-09 fixes: sort-direction rule, test contract check, risk escalation from static facts, unproven-finding settlement, no retry at the output cap, actual model on agent cards | yes (`tests/test_review_quality.py`, 11 tests incl. one end-to-end through the graph and sandbox) | pending (re-run `orders.py` on the laptop) |
 
 ## How to validate on the laptop
 

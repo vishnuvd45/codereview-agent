@@ -1,7 +1,7 @@
 # Demo script (3–5 minutes)
 
 Follows the 15 demonstration steps of the master prompt (section 28). Record on the target laptop with real models;
-nothing in the video should come from the stub (`scripts/demo_stub.py` is only for rehearsing the clicks).
+nothing in the video should come from the stub (`scripts/ui_test_server.py` is only for automated UI tests).
 
 ## Before recording (5 minutes of setup, not filmed)
 

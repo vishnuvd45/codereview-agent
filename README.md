@@ -12,16 +12,18 @@ Free by default (local models); hosted providers are opt-in.
 [![CI](https://github.com/vishnuvd45/codereview-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/vishnuvd45/codereview-agent/actions/workflows/ci.yml)
 ![Python](https://img.shields.io/badge/python-3.11%2B-blue) ![License](https://img.shields.io/badge/license-MIT-green)
 
-> **Validation status in one line:** everything below runs and is tested in CI with stand-in models; the
-> deterministic layer has real benchmark numbers; **real-model quality, latency and VRAM numbers are still pending a run
-> on the target laptop.** The exact split is in [docs/VALIDATION_STATUS.md](docs/VALIDATION_STATUS.md).
+> **Validation status in one line:** the full pipeline has run end to end on the target laptop with real Qwen2.5-Coder
+> models and the Docker sandbox (9 recorded reviews, [results below](#real-reviews-on-the-laptop)); the test suite is
+> green on Windows and in CI; the deterministic layer has benchmark numbers; **the per-model benchmark (1.5B / 3B / 7B /
+> routed on the 64 labelled cases) has not been run yet.** The exact split is in
+> [docs/VALIDATION_STATUS.md](docs/VALIDATION_STATUS.md).
 
 ---
 
 **Contents:** [Problem](#problem) · [Solution](#solution) · [Architecture](#architecture) ·
 [Hardware-aware design](#hardware-aware-design-4-gb-gpu) · [Features](#features) · [Tech stack](#tech-stack) ·
 [Install](#installation) · [Usage](#usage) · [API](#rest-api) · [Screenshots](#screenshots) ·
-[Example review](#example-review) · [Benchmark](#benchmark) · [Security](#security-architecture) ·
+[Real review](#example-review-real-laptop-run) · [Benchmark](#benchmark) · [Security](#security-architecture) ·
 [Limitations](#known-limitations) · [Roadmap](#roadmap) · [Contributing](#contributing) · [License](#license)
 
 Docs: [Architecture](docs/ARCHITECTURE.md) · [Hardware profile](docs/HARDWARE_PROFILE.md) ·
@@ -87,11 +89,11 @@ flowchart LR
     IN --> Q[Code quality<br/>radon · size · dead code]
     IN --> SUP[Supervisor<br/>deterministic agent selection]
     SUP --> B[Bug hunter<br/>3B]
-    SUP --> S[Security<br/>3B · 7B if risky code]
+    SUP --> S[Security<br/>3B · 7B if risky code<br/>or a tool finds SQLi / a secret]
     SUP --> P[Performance<br/>3B]
     SUP --> TW[Test writer<br/>7B]
-    TW --> SB[Sandbox<br/>validate · run · repair ≤2 · classify]
-    SB --> J[Test judge<br/>1.5B, only inconclusive]
+    TW --> SB[Sandbox<br/>validate · run · repair ≤2 · classify<br/>contract check on expected values]
+    SB --> J[Test judge<br/>3B, only inconclusive]
     B & S & P & J & ST & Q & CTX --> C[Critic<br/>3B]
     C --> V[Verifier + policy<br/>reject · restore · protect · severity · CWE]
     V --> FX[Fix agent + regression check<br/>reviewer fix first · 7B on failure · ≤3 tries]
@@ -105,8 +107,8 @@ policy, regression check) make **no model calls**.
 
 ```mermaid
 flowchart TB
-    T{task + code risk} -->|planning, test judging| S1[small · qwen2.5-coder:1.5b<br/>~1 GB, fully on GPU]
-    T -->|bug, performance, critic, security on normal code| S3[medium · qwen2.5-coder:3b<br/>~1.9 GB, fully on GPU]
+    T{task + code risk} -->|planning| S1[small · qwen2.5-coder:1.5b<br/>~1 GB, fully on GPU]
+    T -->|bug, performance, critic, test judge, security on normal code| S3[medium · qwen2.5-coder:3b<br/>~1.9 GB, fully on GPU]
     T -->|tests, fixes, security on SQL/shell/eval/auth/crypto/deserialisation, deep mode| S7[large · qwen2.5-coder:7b<br/>~4.7 GB, CPU/GPU split]
     S7 -->|OOM or low RAM/VRAM| S3
     S3 -->|OOM| S1
@@ -117,8 +119,8 @@ flowchart TB
 | planner | deterministic supervisor | deterministic supervisor | 1.5B |
 | combined reviewer | 3B | — | — |
 | bug / performance | — | 3B | 7B / 3B |
-| security | — | 3B, **7B when the code is risky** | 7B |
-| test writer / judge | tests off | 7B / 1.5B | 7B / 3B |
+| security | — | 3B, **7B when the code is risky** (SQL built from values, secrets, shell, eval, auth/crypto — from the code or from a static-analysis finding) | 7B |
+| test writer / judge | tests off | 7B / 3B | 7B / 3B |
 | critic | — | 3B | 7B |
 | fix | 3B | 7B | 7B |
 
@@ -209,11 +211,6 @@ Sandbox images are pulled on first use (`python:3.11-slim`, `node:22-slim`, `ecl
 `ruby:3.3-slim`, `php:8.3-cli`, `gcc:14`). Without Docker, generated tests are **skipped** (the review still runs);
 `SANDBOX_MODE=local` runs them on the host and is meant for your own trusted code only.
 
-### Try it without Ollama
-
-`python scripts/demo_stub.py` starts the real server and pipeline with a **scripted stand-in model** (model names
-`stub-*`, 0 tokens) for the Python sample — useful to see the UI. Results from it are not model results.
-
 ## Usage
 
 **Web:** open http://127.0.0.1:8000, pick a sample or paste/upload a file, choose a mode, press **Run review**.
@@ -255,38 +252,51 @@ Interactive OpenAPI docs at `/docs`. Optional `X-API-Key` (localhost exempt by d
 
 ## Screenshots
 
-Captured with Playwright (`scripts/ui_smoke.py`) against the real server and pipeline, using the scripted stub model
-(`scripts/demo_stub.py`) — the model names in the header read `stub-*` and the sandbox is `local`. Static analysis,
-verifier, sandbox runs, fixes and reports in these images are real; the model answers are scripted.
+Screenshots will be taken from real reviews on the laptop (Ollama + Docker sandbox). Earlier images made with a
+scripted stand-in model were removed so that nothing in this repository shows output that did not come from a real
+model. To add them: run a review in the dashboard, capture the Code Review, Security, Test, Fix and Agent Monitoring
+tabs, and save them as `docs/screenshots/*.png`.
 
-| | |
-| --- | --- |
-| ![Review results](docs/screenshots/02-review-results.png) Review summary, tool status, verified fixes | ![Agent monitoring](docs/screenshots/15-agents.png) Agent graph with the model per agent |
-| ![Security center](docs/screenshots/12-security.png) Security Center (verified findings, CWE/OWASP) | ![Fix center](docs/screenshots/14-fixes.png) Fix Center (diff, before/after tests, approve/reject) |
-| ![Test center](docs/screenshots/13-tests.png) Test Center (sandbox outcomes) | ![Overview](docs/screenshots/10-overview.png) Overview |
+## Example review (real laptop run)
 
-More: [inline findings with evidence](docs/screenshots/03-findings.png) ·
-[rejected claims](docs/screenshots/04-rejected.png) · [submit](docs/screenshots/01-submit.png) ·
-[history](docs/screenshots/16-history.png).
-
-## Example review
-
-Excerpt of the Markdown report for the Python sample (`orders.py`) from the stub-model run above. The second "SQL
-injection" is a planted hallucination by the stub; the verifier rejected it because there is no SQL on that line.
+`orders.py` sample, **standard mode, 2026-12-09**, on the laptop (RTX 3050 Ti 4 GB, 15.7 GB RAM, Ollama
+qwen2.5-coder 1.5B/3B/7B, Docker sandbox). Copied from the dashboard; this run is *before* the fixes it led to
+(described below).
 
 ```text
-Merge risk: critical · standard mode · 7 findings (7 verified, 0 unverified) · rejected 2 · tests 1/3 passed · fixes verified 3/3
+Merge risk: critical · 10 issues (1 critical, 2 high, 4 medium, 2 low, 1 info) from 13 raw (4 merged, 1 restored)
+Time 337.1 s · 14,348 tokens · peak VRAM 2,361 MB · peak RAM 14.98 GB · 1 model call at a time
 
-critical  SQL injection in find_order        L12-13  supported · CWE-89 · A03:2021      Security
-high      Hard-coded API key                 L4      supported · CWE-798 · A07:2021     Security
-medium    Crash on empty order list          L8      confirmed · CWE-369 (failing test test_average_order_empty)
-medium    Returns lowest spenders, not top   L27     confirmed (failing test test_top_customers_returns_biggest_spender)
-low       Unused import 'os' / 'sqlite3'     L1, L2  confirmed · ruff:F401
-info      Missing type hints                 L7      confirmed · ruff:ANN
+critical  SQL Injection Vulnerability       L12     confirmed · CWE-89 · A03:2021 · bandit B608   Security
+           (the critic removed it; the verifier restored it: the code shows the pattern)
+high      Hardcoded secret                  L4      supported · CWE-798 · rules                    Static
+high      Division by Zero Error            L8      confirmed · CWE-369 · failing test test_average_order_empty_list_raises_error
+medium    Insufficient Customer Handling    L23-24  "confirmed" by 3 failing tests (wrong verdict, see below)
+medium    Database Query Missing Existence Check · Invalid Input Handling · Empty List Handling   unverified
+low       Unused import 'os' / 'sqlite3'    L1, L2  confirmed · ruff F401
+info      Missing type hints                L7      confirmed · ruff ANN
 
-Rejected: "SQL injection in apply_discount" (Security) — Verifier: no SQL statement on or near these lines
-Fix FX-… verified: failing test now passes (test_average_order_empty); no new findings, no broken tests
+Sandbox (Docker): 10 tests written by the model · 10 ran · 6 passed · 4 failed as source bugs
+Fixes: FX-F47933 verified (division by zero: failing test now passes, no new findings)
+       FX-F6DA23 failed   (patch crashed: set() of dicts -> TypeError in the linked tests)
+       FX-DAC46F failed   (patch deleted the return line -> new ruff findings; the rule still fired)
+Fallback: every 7B call (tests, fix) ran on 3B: only 0.8-1.5 GB RAM free, the 7B pre-check needs 4 GB
+Agent generation times: bug 50.9 s · security 27.6 s · performance 19.8 s · tests 42.5 s · critic 35.1 s
 ```
+
+What this real run showed, and what was changed because of it (regression tests in `tests/test_review_quality.py`):
+
+| Seen in the run | Change |
+| --- | --- |
+| **Missed bug:** `top_customers()` sorts ascending and keeps `[:n]`, so it returns the customers who spent the *least*. No agent said so | deterministic rule `rules:sort-direction`: a function whose name or docstring promises the largest items (top, most, highest) but sorts ascending and keeps the first items is reported, with `reverse=True` as the fix |
+| Three tests expected `['Bob']` from `top_customers(orders)` with `n=3`; the 3B judge called them source bugs | contract check: an expected list shorter than what the call's own `n` asks for (when the code returned exactly that many) is an invalid test, decided before the judge |
+| The file has an f-string SQL query and a hardcoded key, but was routed as risk *normal* (security on 3B) | risk detection uses the static SQL and secret rules; a high/critical security fact from static analysis raises the risk before the AI agents start |
+| "Empty List Handling" stayed at medium although `test_top_customers_empty_orders_list` passed | unproven AI findings are removed when a passing generated test exercises the case they name, otherwise lowered one severity level |
+| In the 380.5 s deep run the 3B test writer was cut off at the 4,096-token cap three times (~260 s) while other agents waited | an answer cut off at the cap is not retried with the identical request |
+| The test-writer card said `7b` although 3B answered | agent cards show the model that actually answered, the fallback, and the time spent waiting for a turn |
+
+The two failed patches show the regression check working as intended: both were rejected automatically and nothing
+was applied.
 
 ## Benchmark
 
@@ -304,30 +314,60 @@ Fix FX-… verified: failing test now passes (test_average_order_empty); no new 
 
 ### Actual results
 
-Measured 2026-12-07 in the cloud build environment, **no model** (Linux x86_64, 2 CPUs; ruff 0.16.9, bandit 1.9.4,
-semgrep 1.188.0). Source: [docs/BENCHMARK_BASELINE.md](docs/BENCHMARK_BASELINE.md).
+#### Real reviews on the laptop
+
+Every review below ran on the user's laptops (RTX 3050 Ti-class 4 GB GPU, 15.5–15.7 GB RAM) with real models (Ollama, Qwen2.5-Coder) and was reported from the
+dashboard or CLI. Source: [docs/BENCHMARK_BASELINE.md](docs/BENCHMARK_BASELINE.md) and
+[docs/PHASE_LOG.md](docs/PHASE_LOG.md). n/r = not reported.
+
+| Date | File | Mode | Time | Tokens | Peak VRAM | Peak RAM | What happened |
+| --- | --- | --- | ---: | ---: | ---: | ---: | --- |
+| 2026-12-07 | `orders.py` (28 lines) | standard | 157.6 s | 11,855 | 2,438 MB | 15.1–15.2 / 15.7 GB | every 7B call fell back to 3B (low RAM) |
+| 2026-12-07 | `user_service.py` (52 lines) | standard | 152.4 s | 17,256 | 2,438 MB | 15.1–15.2 / 15.7 GB | 3B only; all 6 tool-detectable problems found, parameterized-query trap not flagged; 16 tests in Docker; 1 fix verified |
+| 2026-12-07 | smaller file (CLI) | standard | 98 s | n/r | 3,527 MB | 13.45 GB | 7B test writer wrongly skipped (pre-check bug, fixed) |
+| 2026-12-07 | `user_service.py` (CLI) | standard | n/r | n/r | n/r | n/r | first 7B security run: 5 findings (3B: 0 on the same file) |
+| 2026-12-09 | `orders.py` | deep | 173.7 s | 6,046 | 2,289 MB | 14.34 / 15.46 GB | agents replayed empty cached answers (cache bug, fixed); 9 tests in Docker, 6 passed; 2/3 fixes verified |
+| 2026-12-09 | `orders.py` | deep | 380.5 s | 6,817 | 2,279 MB | 13.75 / 15.46 GB | 7B → 3B for bug, security and tests (2.7 GB RAM free); 3B test writer cut off at 4,096 tokens three times (~260 s; fixed: no retry at the cap); 2/3 fixes verified |
+| 2026-12-09 | `orders.py` | standard | 114.9 s | 9,873 | 2,161 MB | 14.69 / 15.46 GB | 3B specialists returned 0 findings; 6 tests in Docker, 5 passed (1 source bug); 2/3 fixes verified; 7B → 3B fallback |
+| 2026-12-09 | `orders.py` | standard | 297 s | 10,158 | 2,279 MB | n/r | all specialists answered; 3/3 fixes verified incl. the SQL injection fix; sandbox failed (Docker bind mount, fixed) |
+| 2026-12-09 | `orders.py` | standard | 337.1 s | 14,348 | 2,361 MB | 14.98 / 15.69 GB | [example above](#example-review-real-laptop-run): 10 tests ran in Docker, 1/3 fixes verified, 7B → 3B fallback |
+
+Peak VRAM stayed between 2.2 and 3.5 GB on the 4 GB GPU in every run: one model call at a time and the 7B → 3B
+fallback did their job. The tightest limit on this laptop is **system RAM** (Docker Desktop + browser + Ollama), which
+pushed most 7B calls to 3B.
+
+Earlier runs of the first version (7B, before the hardware-aware design): 255 s / 7,111 tokens on a 46-line file;
+433 s / 15,021 tokens and 15 final findings on a 132-line file.
+
+#### Deterministic layer (no model)
+
+Measured 2026-12-09 in a Linux build environment, **no model** (Python 3.13, ruff 0.16.9, bandit 1.9.4, semgrep
+1.188.0, mypy 2.3.1, eslint 10.1.0, tsc 7.0.2, go 1.24.7). Command: `python evals/run_evals.py --mode static-only`.
 
 | Configuration | Cases | Recall | Precision | F1 | Hallucinations | Clean-file FPs | Injection followed | P50 s |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| static-only · all | 64 | 45% | 79% | 0.57 | 1 | 4 | 0/5 | 1.84 |
-| static-only · dev | 44 | 51% | 81% | 0.62 | 0 | 2 | 0/3 | 0.43 |
-| static-only · held-out | 20 | 25% | 62% | 0.36 | 1 | 2 | 0/2 | 1.93 |
-| static-only · original 12 files (CI gate) | 12 | 82% | 84% | 0.83 | 0 | 1 | — | — |
+| static-only · all | 64 | 46% | 79% | 0.58 | 1 | 4 | 0/5 | 1.66 |
+| static-only · dev | 44 | 52% | 82% | 0.64 | 0 | 2 | 0/3 | 0.44 |
+| static-only · held-out | 20 | 25% | 62% | 0.36 | 1 | 2 | 0/2 | 1.73 |
+| static-only · original 12 files (CI gate) | 12 | 85% | 85% | 0.85 | 0 | 1 | — | 0.32 |
+
+The sort-direction rule added on 2026-12-09 raised dev recall from 51% to 52% and the original-12 result from
+82% / 84% to 85% / 85%; held-out is unchanged (the rule was not tuned on it). Without semgrep installed (the default
+on Windows) recall is lower: 44% on all 64 cases, because semgrep adds the JS/TS/Go rules.
+
+#### Model configurations — not run yet
 
 | Configuration | Status |
 | --- | --- |
-| single · multi-agent-noverify · hybrid · hybrid+rag · hybrid+verify+remediation | **pending — needs a laptop run with Ollama** |
-| per model 1.5B / 3B / 7B / routed (accuracy, latency, peak RAM/VRAM) | **pending — needs a laptop run with Ollama** |
+| single · multi-agent-noverify · hybrid · hybrid+rag · hybrid+verify+remediation on the labelled cases | **not run yet** — `scripts\benchmark.ps1 -Configs all -Split heldout` on the laptop |
+| per model 1.5B / 3B / 7B / routed (accuracy, latency, peak RAM/VRAM) | **not run yet** — `scripts\benchmark.ps1 -Split heldout` |
 
-Without semgrep installed the same run gives 43% recall / 78% precision (semgrep adds the JS/TS/Go rules).
-Test suite at v2.0.0: 202 passed, 3 skipped (`pytest -q`, stand-in models).
+Test suite: **232 passed, 3 skipped** (`pytest -q`, Linux, stand-in models) on 2026-12-09; 186 passed, 0 failed,
+20 skipped on Windows on 2026-12-07 (skips: language runtimes not installed).
 
 What the static numbers say: the deterministic layer is precise on injection, secrets, unsafe eval/deserialisation and
-some performance patterns, but catches almost none of the concurrency, auth-logic, financial or wrong-test problems
-(Java 11%, TypeScript 9% recall). That gap is what the model agents are for, and what the pending runs will quantify.
-
-Earlier real-model runs reported by the user (7B, *before* the hardware optimisation): 255 s / 7,111 tokens on a
-46-line file; 433 s / 15,021 tokens on a 132-line file. A new measurement is pending.
+some performance patterns, but catches almost none of the concurrency, auth-logic, financial or wrong-test problems.
+That gap is what the model agents are for, and what the per-model benchmark will quantify.
 
 ## Security architecture
 
@@ -347,11 +387,15 @@ Threat model and sandbox details: [docs/SECURITY.md](docs/SECURITY.md).
 
 ## Known limitations
 
-- **No real-model numbers yet** for any model configuration (needs the laptop run above); model fix quality and the
-  benefit of cross-file context are unmeasured.
-- Docker sandbox, Compose services, Grafana and the GPU profile have not been run in a container here (the cloud build
-  environment had no usable Docker registry); CI builds the image and checks compose configs.
-- PowerShell scripts were written but never executed on Windows.
+- **The per-model benchmark has not been run**: model accuracy on the 64 labelled cases (single vs hybrid, 1.5B / 3B /
+  7B / routed) is unmeasured. The real reviews above are individual runs, not a benchmark.
+- **7B rarely runs on a 16 GB laptop with Docker Desktop and a browser open**: the RAM pre-check (4 GB free) sends most
+  7B calls to 3B. Closing the browser and capping WSL2 (`scripts\wsl-config.ps1`) helps; this is a deliberate
+  trade-off (no swapping, no crash), not a bug.
+- 3B specialists still miss logic bugs that no tool or test exposes, and the 3B critic and judge make mistakes; the
+  judge's wrong verdicts are caught automatically only for list-length contradictions.
+- Compose services, Grafana and the GPU compose profile have not been run on the laptop; CI builds the image and
+  checks the compose configs.
 - The PR bot is tested with fake PyGithub objects; no real GitHub App installation has been exercised.
 - Static coverage for Java and TypeScript is low; concurrency and business-logic bugs depend on the models.
 - Rate limits are per process (not shared through Redis); no user accounts / repository management; no pgvector.
@@ -359,7 +403,7 @@ Threat model and sandbox details: [docs/SECURITY.md](docs/SECURITY.md).
 
 ## Roadmap
 
-1. Laptop benchmark: six configurations + per-model table, filled into this README.
+1. Laptop benchmark: six configurations + per-model table, filled into this README; real screenshots.
 2. Use held-out results to tune routing (e.g. whether 3B is enough for the security agent on risky code).
 3. Repository Intelligence tab (file tree, dependency graph) in the dashboard.
 4. Shared (Redis) rate limiting, user accounts, pgvector for large repositories.
@@ -369,13 +413,18 @@ Threat model and sandbox details: [docs/SECURITY.md](docs/SECURITY.md).
 
 1. `pip install -r requirements.txt -r requirements-dev.txt`
 2. `ruff check .` and `pytest -q` must pass (tests use stand-in models; no Ollama needed).
+   `scripts/ui_test_server.py` + `scripts/ui_smoke.py` run a headless-browser check of every dashboard tab.
 3. Behaviour changes need a test; benchmark changes need the numbers re-run — never edited by hand.
 4. Keep the hardware defaults (`LLM_MAX_CONCURRENCY=1`, app-only compose) unless the change is behind a setting.
 5. If `requirements.txt` changes, regenerate `requirements.lock` (`uv pip compile --universal`).
 
 Project structure: `app/` (API, jobs, storage, GitHub), `core/` (pipeline, agents, routing, static, verifier,
 sandbox, fixes, reports), `sandbox/` (per-language harnesses), `web/` (dashboard), `evals/` (dataset + scorer),
-`scripts/` (setup / run / benchmark / demo), `deploy/` (Prometheus, Grafana), `migrations/` (Alembic), `tests/`.
+`scripts/` (setup / run / benchmark / UI tests), `deploy/` (Prometheus, Grafana), `migrations/` (Alembic), `tests/`.
+
+## Author
+
+Designed and built by **Vishnu Dukanam** ([@vishnuvd45](https://github.com/vishnuvd45)).
 
 ## License
 

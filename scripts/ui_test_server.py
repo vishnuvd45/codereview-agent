@@ -1,11 +1,11 @@
 """Run the real server and pipeline with a scripted stand-in model (no Ollama, no GPU).
 
-For README screenshots and browser smoke tests ONLY. Static analysis, the verifier, the policy, the test sandbox
+For automated browser tests of the dashboard ONLY (scripts/ui_smoke.py); never for results or screenshots. Static analysis, the verifier, the policy, the test sandbox
 (local mode), fixes, storage, reports and the dashboard are the real code; only the model answers are scripted for
 the Python sample (`orders.py` in web/samples.js). Every model name starts with `stub-` so nothing produced here can be
 mistaken for a real model result, and the stub reports 0 tokens.
 
-    python scripts/demo_stub.py [--port 8765]
+    python scripts/ui_test_server.py [--port 8765]
 """
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-_tmp = tempfile.mkdtemp(prefix="cra-demo-")
+_tmp = tempfile.mkdtemp(prefix="cra-uitest-")
 os.environ.update({
     "LLM_PROVIDER": "ollama", "OLLAMA_BASE_URL": "http://127.0.0.1:9",  # nothing listens: no real model is called
     "MODEL_SMALL": "stub-1.5b", "MODEL_MEDIUM": "stub-3b", "MODEL_LARGE": "stub-7b",
@@ -117,7 +117,7 @@ def main() -> None:
     from core import graph
     graph.get_client = lambda role, *a: StubLLM(role)
     system.check_ollama = lambda: {"reachable": True, "missing_models": [], "embed_model_ready": False,
-                                   "note": "stub model (scripts/demo_stub.py): no Ollama"}
+                                   "note": "stub model (scripts/ui_test_server.py): no Ollama"}
     from app.main import app
     print(f"STUB MODEL demo on http://127.0.0.1:{args.port} (data in {_tmp})", flush=True)
     uvicorn.run(app, host="127.0.0.1", port=args.port, log_level="warning")

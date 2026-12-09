@@ -21,7 +21,7 @@ Legend: ✅ delivered · ◐ delivered with a stated gap · ❌ not delivered.
 | 8 | Regression validation | ✅ | `core/fixes.py` (isolated copy, tests + static before/after) | — |
 | 9 | GitHub integration | ◐ | `app/github_bot.py`, `app/api/github.py`, [CI_AND_GITHUB.md](CI_AND_GITHUB.md) | Tested with fake PyGithub objects; no real GitHub App installation exercised |
 | 10 | REST API documentation | ✅ | `/docs` (OpenAPI), README "REST API", [ARCHITECTURE.md](ARCHITECTURE.md) §5 | — |
-| 11 | Professional dashboard | ✅ | `web/` (7 tabs), `docs/screenshots/` | Repository Intelligence tab not built |
+| 11 | Professional dashboard | ✅ | `web/` (7 tabs) | Repository Intelligence tab not built; real screenshots still to be captured on the laptop |
 | 12 | Evaluation framework | ✅ | `evals/run_evals.py` (6 configurations, per-model, split, thresholds) | — |
 | 13 | Benchmark dataset | ✅ | `evals/dataset/` (64 cases, 5 languages, dev/held-out) | — |
 | 14 | Actual benchmark results | ◐ | [BENCHMARK_BASELINE.md](BENCHMARK_BASELINE.md), README | Only static-only measured; all model configurations need the laptop (no GPU/Ollama in the build environment) |

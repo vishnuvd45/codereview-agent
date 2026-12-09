@@ -333,3 +333,25 @@ more; the test files (and optional repository sources, secrets and dependency fo
 archive on stdin and unpacked into the tmpfs. The sandbox image is pulled once before the run, so a first download no
 longer counts against the test timeout. Pipeline checked by running the container's script locally on the streamed
 archive; not yet run in a real container (no Docker daemon in the cloud environment).
+
+
+## 2026-12-09 · Three more laptop reviews and the orders.py fixes (v2.1.0)
+
+Real reviews reported from the laptops (all `orders.py`, Ollama routed 1.5B/3B/7B, Docker sandbox):
+standard 337.1 s / 14,348 tokens / VRAM 2,361 MB / RAM 14.98 GB; standard 114.9 s / 9,873 tokens / 2,161 MB / 14.69 GB;
+deep 380.5 s / 6,817 tokens / 2,279 MB / 13.75 GB (full table: README and BENCHMARK_BASELINE A2). Every 7B call fell back
+to 3B (0.8–2.7 GB RAM free). No model found the `top_customers` sort-order bug in any run.
+
+| Problem | Fix (tests in `tests/test_review_quality.py`) |
+| --- | --- |
+| Sort-order bug missed by every model | deterministic `rules:sort-direction` (name/docstring promise vs sort direction + first-n slice), fix `reverse=True` |
+| Tests expecting 1 item from a call with n=3 judged source bugs | `testcheck.check_contracts` marks them invalid before the judge |
+| f-string SQL + hardcoded key routed as risk normal (security on 3B) | `routing.risk_of` uses the static SQL/secret rules; `escalated_risk` raises the risk after static analysis (security agent starts after it) |
+| Unproven AI findings stayed medium although passing tests contradicted them | `verify.settle_unproven`: removed when a passing test exercises the named case, otherwise one level lower |
+| 3B test writer cut off at 4,096 tokens three times (~260 s) | no retry once the output cap is reached |
+| Agent card showed the planned model (7B) instead of the one that answered | cards show the model used, the fallback and the waiting time |
+
+Static-only evals: 46% / 79% (all 64), 52% / 82% (dev), 25% / 62% (held-out, unchanged), 85% / 85% (original 12).
+Suite: 232 passed, 3 skipped. UI smoke test (stub model): 7 tabs, 5 report formats, 0 console errors.
+Stub-model screenshots removed from the repository (only real-model output is shown); `scripts/demo_stub.py` renamed
+`scripts/ui_test_server.py` (UI tests only). Still not run: the per-model benchmark on the labelled dataset.

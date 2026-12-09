@@ -127,7 +127,7 @@ class FixSuggestion(BaseModel):
 class FixCheck(BaseModel):
     """Evidence from one regression-validation attempt (patched copy, tests and static analysis before/after)."""
     iteration: int
-    source: str = ""                      # "reviewer" (fix text from the review) | "fix agent"
+    source: str = ""                      # "rule" (standard repair written by code) | "reviewer" | "fix agent"
     patch_applies: bool = True
     syntax_ok: bool = True
     tests_before: dict[str, int] = Field(default_factory=dict)   # passed / failed counts on the original code

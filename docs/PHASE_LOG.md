@@ -352,6 +352,15 @@ to 3B (0.8–2.7 GB RAM free). No model found the `top_customers` sort-order bug
 | Agent card showed the planned model (7B) instead of the one that answered | cards show the model used, the fallback and the waiting time |
 
 Static-only evals: 46% / 79% (all 64), 52% / 82% (dev), 25% / 62% (held-out, unchanged), 85% / 85% (original 12).
-Suite: 232 passed, 3 skipped. UI smoke test (stub model): 7 tabs, 5 report formats, 0 console errors.
+Suite: 236 passed, 3 skipped. UI smoke test (stub model): 7 tabs, 5 report formats, 0 console errors.
 Stub-model screenshots removed from the repository (only real-model output is shown); `scripts/demo_stub.py` renamed
 `scripts/ui_test_server.py` (UI tests only). Still not run: the per-model benchmark on the labelled dataset.
+
+Laptop re-run of `orders.py` after these fixes (standard, 124.1 s, 9,769 tokens, VRAM 2,361 MB, RAM 13.34 GB): risk
+high and security routed to 7B (fell back to 3B: 3.0 GB free), sort-order bug reported by `rules:sort-direction`,
+the count-contradicting test marked invalid, "Empty List Handling" rejected by a passing test, unproven findings
+lowered. Still wrong: the 3B fix model deleted the line after the SQL and division lines (2 of 3 fixes failed), and the
+ready `reverse=True` fix was never tried because the 3-fix limit was used up. **Fix:** `fixes.deterministic_fix`
+writes the standard repair for f-string SQL into a variable + `execute(var)` (placeholders, values as parameters) and
+for `return expr / len(x)` (empty check); it runs before any model call and is validated like any patch. Fixes that
+need no model call are added on top of `FIX_MAX_FINDINGS`. Suite: 236 passed, 3 skipped.

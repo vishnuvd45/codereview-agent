@@ -50,6 +50,7 @@ reported.
 | 2026-12-09 | `orders.py` | standard | 114.9 s | 9,873 | 2,161 MB | 14.69 / 15.46 GB | 3B specialists returned 0 findings; 6 tests in Docker, 5 passed (1 source bug); 2/3 fixes verified; 7B → 3B fallback |
 | 2026-12-09 | `orders.py` | standard | 297 s | 10,158 | 2,279 MB | n/r | all specialists answered; 3/3 fixes verified incl. the SQL injection fix; sandbox failed (Docker bind mount, fixed) |
 | 2026-12-09 | `orders.py` | standard | 337.1 s | 14,348 | 2,361 MB | 14.98 / 15.69 GB | [example above](#example-review-real-laptop-run): 10 tests ran in Docker, 1/3 fixes verified, 7B → 3B fallback |
+| 2026-12-09 | `orders.py` | standard | 124.1 s | 9,769 | 2,361 MB | 13.34 / 15.69 GB | **after the fixes**: risk high, security routed to 7B (fell back to 3B, 3.0 GB free); sort-order bug found by the new rule; wrong test marked invalid; "Empty List Handling" rejected by a passing test; 8 tests in Docker, 6 passed; 1/3 fixes verified (3B patches deleted the next line, which led to fixes written by code) |
 
 Observations: peak VRAM 2.2–3.5 GB in every run (one model call at a time, 7B → 3B fallback); system RAM is the
 binding limit, so most 7B calls ran on 3B. The `top_customers` sort-order bug was missed by the models in every
@@ -139,7 +140,7 @@ go 1.24.7, langgraph 1.3.0:
 | static-only · original 12 (`--suite v1`) | 85% | 85% | 0.85 | 0 | 1 | n/a | 85% | — | 0.59 | 0.32 | 1.96 |
 
 Without semgrep: 44% recall / 78% precision (all), 51% / 81% (dev), 20% / 57% (held-out).
-Test suite: **232 passed, 3 skipped**.
+Test suite: **236 passed, 3 skipped**.
 
 ## C. Measurements still needed (on the laptop, with real models)
 

@@ -232,3 +232,57 @@ def test_answer_cut_off_at_the_cap_is_not_retried(monkeypatch):
     with pytest.raises(llm.LLMError, match="cap"):
         client.generate("write tests", TestSuite)
     assert limits == [2500, 4096]       # doubled once, then stopped: never the same 4096 request again
+
+
+# ---------- fixes written by code (laptop run 2026-12-09, after the first fixes) ----------
+
+def _finding(title, line, end, sev="high", agent="Static: bandit", status="confirmed", fix=""):
+    from core import policy
+    f = Finding(agent=agent, line=line, end_line=end, severity=sev, title=title, message=title, status=status, fix=fix)
+    return policy.apply([f], "orders.py", ORDERS)[0]
+
+
+def test_sql_fstring_gets_a_parameterized_fix_without_a_model():
+    from core import fixes
+    f = _finding("Possible SQL injection vector through string-based query construction", 12, 12)
+    assert fixes.deterministic_fix(f, ORDERS) == ('    query = "SELECT * FROM orders WHERE id = ?"\n'
+                                                  '    return db.execute(query, (order_id,)).fetchone()')
+    pg = ORDERS.replace("import sqlite3", "import psycopg2").replace("id = {order_id}", "id = '{order_id}' AND a = {a.b}")
+    assert "id = %s AND a = %s" in fixes.deterministic_fix(f, pg) and "(order_id, a.b)" in fixes.deterministic_fix(f, pg)
+    expr = ORDERS.replace("{order_id}", "{order_id + 1}")
+    assert fixes.deterministic_fix(f, expr) == ""          # an expression: no single safe rewrite
+
+
+def test_division_by_len_gets_an_empty_check_without_a_model():
+    from core import fixes
+    f = _finding("Division by Zero Error", 8, 8, agent="Bug hunter")
+    assert fixes.deterministic_fix(f, ORDERS) == "    return sum(totals) / len(totals) if totals else 0"
+
+
+def test_rule_fixes_are_verified_and_need_no_fix_model(tmp_path):
+    from core import fixes
+    from core.models import TestResult as TR
+    tests_src = "def test_empty():\n    assert average_order([]) == 0\n"
+    for f in (_finding("Possible SQL injection vector through string-based query construction", 12, 12),
+              _finding("Division by Zero Error", 8, 8, agent="Bug hunter")):
+        def no_model():
+            raise AssertionError("the fix model must not be called")
+        fx = fixes.propose(filename="orders.py", language="python", code=ORDERS, finding=f,
+                           tests=[TR(name="test_empty", ok=False, outcome="source_bug")], test_source=tests_src,
+                           repo_dir=None, before_facts=fixes.facts("orders.py", "python", ORDERS), client=no_model)
+        assert fx.status == "verified" and fx.checks[0].source == "rule", (f.title, fx.checks[0].errors)
+
+
+def test_free_fixes_do_not_use_up_the_fix_limit():
+    from core import fixes
+    sql = _finding("Possible SQL injection vector through string-based query construction", 12, 12, sev="critical")
+    secret = _finding("Hardcoded secret", 4, 4, agent="Static: rules", status="supported")
+    other = _finding("Division by Zero Error", 8, 8, agent="Bug hunter")
+    [sort] = _sort_findings(ORDERS)
+    vague = _finding("Unchecked customer key", 25, 25, agent="Bug hunter", status="supported", sev="medium")
+    every = [sql, secret, other, sort, vague]
+    # default limit 3: the two findings that need the model (secret, vague) plus all three free fixes
+    assert set(map(id, fixes.candidates(every, [], 3, ORDERS))) == set(map(id, every))
+    # limit 1: one paid + one free (the most valuable of each)
+    assert fixes.candidates(every, [], 1, ORDERS) == [secret, sql]
+    assert fixes.candidates([sql, secret], [], 1) == [sql]                               # old call: unchanged

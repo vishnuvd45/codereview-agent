@@ -478,7 +478,7 @@ def fix_node(state: State, config: RunnableConfig) -> dict:
         if "fix" not in state.get("selected", []) or not rt.options.use_fixes:
             return {"_status": "skip", "_note": "not run in this mode"}
         s = get_settings()
-        todo = fixes.candidates(review.findings, review.tests, s.fix_max_findings)
+        todo = fixes.candidates(review.findings, review.tests, s.fix_max_findings, state["code"])
         if not todo:
             return {"_status": "skip", "_note": "no verified finding with a local fix"}
         code, filename, lang = state["code"], state["filename"], state["language"]

@@ -241,8 +241,13 @@ def validate(*, filename: str, language: str, code: str, finding: Finding, repla
 
 # ---------------- agent loop ----------------
 
-def candidates(findings: list[Finding], tests: list[TestResult], limit: int) -> list[Finding]:
-    """Verified findings worth a minimal patch, most valuable first: proven by a test, then severity."""
+def candidates(findings: list[Finding], tests: list[TestResult], limit: int, code: str = "") -> list[Finding]:
+    """Verified findings worth a minimal patch, most valuable first: proven by a test, then severity.
+
+    `limit` caps the findings that may need the fix MODEL. Findings with a fix written by code (a tool's suggestion
+    or `deterministic_fix`) cost no model call and are added on top, at most `limit` of them. Laptop run 2026-12-09:
+    the sort-direction finding carried a ready `reverse=True` fix but was never tried, because three findings that
+    needed the 3B fix model used up the limit."""
     from core.verify import category
     out = []
     for f in findings:
@@ -253,7 +258,53 @@ def candidates(findings: list[Finding], tests: list[TestResult], limit: int) -> 
             continue
         out.append(f)
     out.sort(key=lambda f: (not linked_tests(f, tests), policy.SEV_ORDER[f.severity], f.line))
-    return out[:max(0, limit)]
+    free = [f for f in out if f.fix.strip() or (code and deterministic_fix(f, code))]
+    paid = [f for f in out if f not in free]
+    return (paid[:max(0, limit)] + free[:max(0, limit)]) if code else out[:max(0, limit)]
+
+
+SQL_FSTRING = re.compile(r"""^(\s*)([A-Za-z_]\w*)\s*=\s*f(["'])(.*)\3\s*$""")
+SQL_PLACEHOLDER = re.compile(r"""(['"]?)\{([A-Za-z_][\w.]*)\}\1""")
+RETURN_DIV_LEN = re.compile(r"^(\s*)return (.+/\s*len\(([A-Za-z_]\w*)\))\s*$")
+
+
+def deterministic_fix(finding: Finding, code: str) -> str:
+    """A fix written by code for patterns with one standard repair, so no model call is needed (and a 3B model
+    cannot delete the line after it, as it did three times on the laptop). Returns the replacement for the lines
+    of `fix_span(finding)`, or "" when the pattern does not match exactly. The result is still validated like any
+    other patch and still needs human approval.
+
+    - SQL built with an f-string into a variable, then `.execute(var)`: plain string with placeholders and the
+      values passed as parameters (`?`, or `%s` for psycopg/pymysql/MySQLdb code).
+    - `return expr / len(x)` with no empty check: `... if x else 0`.
+    """
+    from core.verify import category
+    if not code:
+        return ""
+    cat = finding.category if finding.category != "other" else category(finding)
+    lines = code.rstrip("\n").split("\n")
+    span = fix_span(finding, code)
+    if not (1 <= span.line <= span.end_line <= len(lines)):
+        return ""
+    block = lines[span.line - 1:span.end_line]
+    if cat == "sql" and len(block) == 2:
+        m = SQL_FSTRING.match(block[0])
+        if not m or not re.search(rf"\.execute\(\s*{re.escape(m.group(2))}\s*\)", block[1]):
+            return ""
+        indent, var, quote, body = m.groups()
+        names = [p.group(2) for p in SQL_PLACEHOLDER.finditer(body)]
+        if not names or "{" in SQL_PLACEHOLDER.sub("", body) or "}" in SQL_PLACEHOLDER.sub("", body):
+            return ""                       # format specs or expressions: not a pattern with one safe rewrite
+        mark = "%s" if re.search(r"\b(psycopg2?|pymysql|MySQLdb)\b", code) else "?"
+        sql = SQL_PLACEHOLDER.sub(mark, body)
+        params = "(" + ", ".join(names) + ("," if len(names) == 1 else "") + ")"
+        call = re.sub(rf"\.execute\(\s*{re.escape(var)}\s*\)", f".execute({var}, {params})", block[1], count=1)
+        return f"{indent}{var} = {quote}{sql}{quote}\n{call}"
+    if cat in ("divzero", "emptycrash") and len(block) == 1:
+        m = RETURN_DIV_LEN.match(block[0])
+        if m and " if " not in m.group(2):
+            return f"{m.group(1)}return {m.group(2)} if {m.group(3)} else 0"
+    return ""
 
 
 INJECTION = ("sql", "command", "path")
@@ -293,6 +344,7 @@ def propose(*, filename: str, language: str, code: str, finding: Finding, tests:
             log_fn: Callable[[str, str], None] = lambda m, l: None) -> Fix:
     """Generates and verifies a fix for one finding (≤ max_iterations attempts, errors fed back)."""
     from core import prompts
+    rule_fix = deterministic_fix(finding, code)   # computed on the finding as reported (it applies fix_span itself)
     finding = fix_span(finding, code)
     src = code.rstrip("\n").split("\n")
     original = src[finding.line - 1:finding.end_line]
@@ -303,7 +355,10 @@ def propose(*, filename: str, language: str, code: str, finding: Finding, tests:
     best: tuple[FixCheck, str, str, str, str] | None = None  # check, replacement, patched, explanation, risk
     for iteration in range(1, max(1, max_iterations) + 1):
         explanation, model_risk, source = "", "", "reviewer"
-        if iteration == 1 and finding.fix and finding.fix.strip():
+        if iteration == 1 and rule_fix:
+            replacement, source = rule_fix, "rule"  # standard repair written by code: no model call
+            explanation = "Standard repair for this pattern, written by code (no model call)."
+        elif iteration == 1 and finding.fix and finding.fix.strip():
             replacement = finding.fix  # deterministic first: the review's own suggestion, no model call
             explanation = "Replacement suggested in the review for these lines."
         elif client is None:

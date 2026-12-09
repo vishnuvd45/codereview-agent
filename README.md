@@ -13,7 +13,7 @@ Free by default (local models); hosted providers are opt-in.
 ![Python](https://img.shields.io/badge/python-3.11%2B-blue) ![License](https://img.shields.io/badge/license-MIT-green)
 
 > **Validation status in one line:** the full pipeline has run end to end on the target laptop with real Qwen2.5-Coder
-> models and the Docker sandbox (9 recorded reviews, [results below](#real-reviews-on-the-laptop)); the test suite is
+> models and the Docker sandbox (10 recorded reviews, [results below](#real-reviews-on-the-laptop)); the test suite is
 > green on Windows and in CI; the deterministic layer has benchmark numbers; **the per-model benchmark (1.5B / 3B / 7B /
 > routed on the 64 labelled cases) has not been run yet.** The exact split is in
 > [docs/VALIDATION_STATUS.md](docs/VALIDATION_STATUS.md).
@@ -293,6 +293,7 @@ What this real run showed, and what was changed because of it (regression tests 
 | The file has an f-string SQL query and a hardcoded key, but was routed as risk *normal* (security on 3B) | risk detection uses the static SQL and secret rules; a high/critical security fact from static analysis raises the risk before the AI agents start |
 | "Empty List Handling" stayed at medium although `test_top_customers_empty_orders_list` passed | unproven AI findings are removed when a passing generated test exercises the case they name, otherwise lowered one severity level |
 | In the 380.5 s deep run the 3B test writer was cut off at the 4,096-token cap three times (~260 s) while other agents waited | an answer cut off at the cap is not retried with the identical request |
+| The 3B fix model rewrote the SQL and division lines but deleted the line after them (laptop re-run after these fixes) | standard repairs written by code, validated like any patch: parameterized query (`?` / `%s`) and an empty check before `/ len(x)`; fixes that need no model no longer use up the 3-fix limit |
 | The test-writer card said `7b` although 3B answered | agent cards show the model that actually answered, the fallback, and the time spent waiting for a turn |
 
 The two failed patches show the regression check working as intended: both were rejected automatically and nothing
@@ -331,6 +332,7 @@ dashboard or CLI. Source: [docs/BENCHMARK_BASELINE.md](docs/BENCHMARK_BASELINE.m
 | 2026-12-09 | `orders.py` | standard | 114.9 s | 9,873 | 2,161 MB | 14.69 / 15.46 GB | 3B specialists returned 0 findings; 6 tests in Docker, 5 passed (1 source bug); 2/3 fixes verified; 7B → 3B fallback |
 | 2026-12-09 | `orders.py` | standard | 297 s | 10,158 | 2,279 MB | n/r | all specialists answered; 3/3 fixes verified incl. the SQL injection fix; sandbox failed (Docker bind mount, fixed) |
 | 2026-12-09 | `orders.py` | standard | 337.1 s | 14,348 | 2,361 MB | 14.98 / 15.69 GB | [example above](#example-review-real-laptop-run): 10 tests ran in Docker, 1/3 fixes verified, 7B → 3B fallback |
+| 2026-12-09 | `orders.py` | standard | 124.1 s | 9,769 | 2,361 MB | 13.34 / 15.69 GB | **after the fixes**: risk high, security routed to 7B (fell back to 3B, 3.0 GB free); sort-order bug found by the new rule; wrong test marked invalid; "Empty List Handling" rejected by a passing test; 8 tests in Docker, 6 passed; 1/3 fixes verified (3B patches deleted the next line, which led to fixes written by code) |
 
 Peak VRAM stayed between 2.2 and 3.5 GB on the 4 GB GPU in every run: one model call at a time and the 7B → 3B
 fallback did their job. The tightest limit on this laptop is **system RAM** (Docker Desktop + browser + Ollama), which
@@ -362,7 +364,7 @@ on Windows) recall is lower: 44% on all 64 cases, because semgrep adds the JS/TS
 | single · multi-agent-noverify · hybrid · hybrid+rag · hybrid+verify+remediation on the labelled cases | **not run yet** — `scripts\benchmark.ps1 -Configs all -Split heldout` on the laptop |
 | per model 1.5B / 3B / 7B / routed (accuracy, latency, peak RAM/VRAM) | **not run yet** — `scripts\benchmark.ps1 -Split heldout` |
 
-Test suite: **232 passed, 3 skipped** (`pytest -q`, Linux, stand-in models) on 2026-12-09; 186 passed, 0 failed,
+Test suite: **236 passed, 3 skipped** (`pytest -q`, Linux, stand-in models) on 2026-12-09; 186 passed, 0 failed,
 20 skipped on Windows on 2026-12-07 (skips: language runtimes not installed).
 
 What the static numbers say: the deterministic layer is precise on injection, secrets, unsafe eval/deserialisation and

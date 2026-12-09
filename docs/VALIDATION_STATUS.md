@@ -10,9 +10,9 @@ Last updated: 2026-12-09 (v2.1.0).
 
 | | Mock-tested / measured without a model (CI, cloud) | Locally validated on the laptop |
 | --- | --- | --- |
-| Test suite | **232 passed, 3 skipped** (2026-12-09) (`pytest -q`; skips need a Redis/Postgres server or optional tree-sitter) | **validated 2026-12-07: 186 passed, 0 failed, 20 skipped** (Windows, Python 3.12; skips = runtimes not installed / Docker not started). First run had 8 failures, all fixed (PHASE_LOG) |
+| Test suite | **236 passed, 3 skipped** (2026-12-09) (`pytest -q`; skips need a Redis/Postgres server or optional tree-sitter) | **validated 2026-12-07: 186 passed, 0 failed, 20 skipped** (Windows, Python 3.12; skips = runtimes not installed / Docker not started). First run had 8 failures, all fixed (PHASE_LOG) |
 | Deterministic benchmark | **measured**: static-only 46% recall / 79% precision on 64 cases; 85% / 85% on the original 12 | n/a (same code, no model) |
-| Full pipeline with real models (routing, fallback, one call at a time, resource monitor, Docker sandbox, fixes) | stand-in models | **validated: 9 real reviews 2026-12-07 to 2026-12-09** (README "Real reviews on the laptop"; peak VRAM 2.2–3.5 GB of 4 GB; 7B → 3B fallback on low RAM observed and logged) |
+| Full pipeline with real models (routing, fallback, one call at a time, resource monitor, Docker sandbox, fixes) | stand-in models | **validated: 10 real reviews 2026-12-07 to 2026-12-09** (README "Real reviews on the laptop"; peak VRAM 2.2–3.5 GB of 4 GB; 7B → 3B fallback on low RAM observed and logged) |
 | Model accuracy on the labelled dataset (configurations, 1.5B/3B/7B/routed) | stand-in models only | **pending — benchmark not run** |
 | Docker sandbox | command and config checked; image built on GitHub Actions | **validated**: generated tests ran in Docker on the laptop (6, 9, 10 and 16 tests in different runs) |
 | Compose services | config checked | pending |

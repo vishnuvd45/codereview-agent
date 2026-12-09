@@ -329,7 +329,11 @@ class FixingRun:
         raise AssertionError(schema)
 
 
-def test_16_automatic_fix_verification(tmp_path):
+def test_16_automatic_fix_verification(tmp_path, monkeypatch):
+    # this test is about the feedback loop (evidence fed back to the fix model), so the code-written repair for
+    # division by len() — which would solve the case at once — is turned off here (covered in test_review_quality)
+    from core import fixes
+    monkeypatch.setattr(fixes, "deterministic_fix", lambda finding, code: "")
     FixingRun.prompts = []
     repo = tmp_path / "repo"
     repo.mkdir()

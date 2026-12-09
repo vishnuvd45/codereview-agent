@@ -26,7 +26,7 @@ DEFAULT_ROUTES: dict[str, dict[str, str]] = {
     "fast": {"planner": "small", "single": "medium", "bug": "medium", "security": "medium", "performance": "medium",
              "tests": "medium", "critic": "medium", "judge": "small", "fix": "medium"},
     "standard": {"planner": "small", "single": "medium", "bug": "medium", "security": "auto", "performance": "medium",
-                 "tests": "large", "critic": "medium", "judge": "small", "fix": "large"},
+                 "tests": "large", "critic": "medium", "judge": "medium", "fix": "large"},
     "deep": {"planner": "small", "single": "large", "bug": "large", "security": "large", "performance": "medium",
              "tests": "large", "critic": "large", "judge": "medium", "fix": "large"},
 }

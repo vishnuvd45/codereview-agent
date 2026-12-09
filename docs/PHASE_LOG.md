@@ -301,3 +301,22 @@ Laptop CLI run on `samples/user_service.py` (standard): **the 7B security agent 
   reports `done_reason: length` the retry doubles the limit (cap 4096) and grows the context to fit.
 - The next call then skipped 7B "(only 2.5 GB RAM free)" although 7B was already loaded and holding that memory, and
   swapped to 3B (19 tests written by 3B). `too_tight_for` now returns OK for a model that is already loaded.
+
+## 2026-12-09 · Second laptop, deep mode on `orders.py` · quality fixes
+
+Report from a second laptop (deep mode, 173.7 s, 6,046 tokens, peak VRAM 2,289 MB, peak RAM 14.34 of 15.46 GB):
+bug / security / performance / test writer all "0.0 s, 0 s generating"; only tool facts reported; the wrong sort
+order in `top_customers` was caught by two failing tests but the judge called them invalid; the SQL injection fix
+failed three times. Causes and fixes (tests in `tests/test_laptop_regressions.py`):
+
+| Problem | Cause | Fix |
+| --- | --- | --- |
+| Agents answered in 0 s with nothing | **LLM cache poisoning:** an answer was stored under the *requested* model's key even when a fallback model (3B, low RAM) produced it, so 3B "no findings" answers were replayed as 7B answers forever | only the intended model's answers are cached; cache keys versioned (`CACHE_VERSION = v2`) so old entries are ignored; the agent graph labels cached answers |
+| Specialists return `{"findings": []}` | JSON mode gives a small model no room to reason; the prompt ended on "return an empty list" | `SpecialistResult` now requires a per-function checklist (`checks`, minItems 1) *before* `findings` (Ollama writes fields in schema order); prompt rewritten around it; output budgets raised |
+| Judge discarded tests that proved a real bug | it never saw what the code returned, and ran on 1.5B in standard mode | the Python runner adds `[check: expr == expected -> left X, right Y]` to failed asserts; judge prompt compares those values with the docstring; standard-mode judge on 3B (the critic's model: no extra switch) |
+| SQL fix could never pass | the patch could only replace the flagged query line, not the `execute` line | injection fixes span the line (≤ 3 below, same block) that uses the query variable |
+| "Removed" list repeated findings still in the review | tool facts the critic removed are restored, but stayed in the list | removed list excludes restored tool facts |
+
+Not measured yet: the effect of the checklist and judge changes on real models. Measure with
+`scripts\benchmark.ps1 -Configs hybrid -Split heldout` (before/after comparison against the static baseline).
+Suite: 218 passed, 3 skipped. Static benchmark unchanged (deterministic layer untouched).

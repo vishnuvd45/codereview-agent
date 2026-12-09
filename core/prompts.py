@@ -69,23 +69,28 @@ Planner notes: {notes or "none"}
 
 {context_block(chunks)}{file_block(filename, language, code, focus)}
 
-How to work: go through the file ONE FUNCTION AT A TIME. For each function, ask:
-what do its name and docstring promise, which inputs could break it (empty, zero, negative, missing key,
-None, untrusted text), and does the code really do what it promises? Report every real problem you find.
+Step 1, "checks": go through the file ONE FUNCTION AT A TIME, in order, and add one row per function:
+- promise: what its name, docstring or comments say it does (for example "returns the n customers who spent
+  the most", "amount must be positive").
+- verdict: read the body line by line and compare it with the promise. Try realistic inputs in your area:
+  empty list, zero, negative number, missing key, None, a value from a user (path, SQL text, shell text).
+  Write "problem" when the code does something different from the promise or breaks on such an input.
+  Watch for: sort order (ascending vs descending), off-by-one in ranges and slices, a missing check that the
+  docstring requires, input reaching SQL, a shell, a file path or a deserializer.
+- why: for a problem, the exact line and input that breaks it.
 
-Rules:
-- Use the exact line number shown at the left of the problem line. Double-check it before answering.
-- Report only real, specific problems in this file. No style advice. No guesses about code you cannot see.
-- If the related code shows a problem is already handled elsewhere, do not report it.
-- If nothing is wrong, return an empty findings list. At most 5 findings.
+Step 2, "findings": one finding for every row with verdict "problem" that is in your area (at most 5).
+- line: the exact line number shown at the left of the problem line.
 - severity: high = breaks or is exploitable, medium = likely bug or real risk, low = minor.
+- Only problems in this file, no style advice. If related code shows a problem is handled elsewhere, skip it.
 - fix: ONLY the replacement code for lines line..end_line, with correct indentation. No explanations in fix.
   Use "" if the fix needs changes elsewhere.
 
 - quote: copy the exact code of the problem line from the listing, without the line number. It is used to
   check your line number, and a finding whose quote is not in the file is discarded.
 
-Answer with JSON: {{"findings": [{{"quote", "line", "end_line", "severity", "title", "message", "fix"}}]}}"""
+Answer with JSON: {{"checks": [{{"function", "promise", "verdict", "why"}}],
+"findings": [{{"quote", "line", "end_line", "severity", "title", "message", "fix"}}]}}"""
 
 
 TEST_FORMATS = {
@@ -217,8 +222,11 @@ def single_agent_prompt(filename: str, language: str, code: str) -> str:
 
 {file_block(filename, language, code)}
 
-Use exact line numbers from the left column, and copy the problem line into "quote". No style advice. At most 8 findings.
-Answer with JSON: {{"findings": [{{"quote", "line", "end_line", "severity", "title", "message", "fix"}}]}}"""
+First fill "checks": one row per function with what it promises, "ok" or "problem", and why.
+Then list a finding for every problem. Use exact line numbers from the left column, and copy the problem line into
+"quote". No style advice. At most 8 findings.
+Answer with JSON: {{"checks": [{{"function", "promise", "verdict", "why"}}],
+"findings": [{{"quote", "line", "end_line", "severity", "title", "message", "fix"}}]}}"""
 
 
 def fix_prompt(filename: str, language: str, code: str, finding: Finding,

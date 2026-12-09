@@ -86,6 +86,52 @@ if not results:
     except Exception as e:  # noqa: BLE001
         results.append({"name": "load tests", "ok": False, "error": f"{type(e).__name__}: {e}", "kind": "test-error"})
 
+def explain_assert(exc, tests_source):
+    """For a failed `assert a == b`, the values both sides evaluated to (like pytest's assertion rewriting).
+    Without them the test judge has to guess why a test failed (laptop: it called a test that caught a real
+    wrong-sort bug "invalid" because it never saw what the code returned)."""
+    import ast
+    tb, frame, lineno = exc.__traceback__, None, None
+    while tb is not None:
+        if tb.tb_frame.f_code.co_filename == "tests_gen.py":
+            frame, lineno = tb.tb_frame, tb.tb_lineno
+        tb = tb.tb_next
+    if frame is None:
+        return ""
+    try:
+        tree = ast.parse(tests_source)
+    except SyntaxError:
+        return ""
+    node = next((n for n in ast.walk(tree) if isinstance(n, ast.Assert) and n.lineno <= lineno <= (n.end_lineno or n.lineno)), None)
+    if node is None or not isinstance(node.test, ast.Compare) or len(node.test.ops) != 1:
+        return ""
+    sides = [node.test.left, node.test.comparators[0]]
+    out = {}
+
+    def evaluate():
+        try:
+            out["v"] = [eval(compile(ast.Expression(s), "tests_gen.py", "eval"), frame.f_globals, frame.f_locals) for s in sides]  # noqa: S307 - re-evaluates the test's own expression inside the sandbox
+        except BaseException:  # noqa: BLE001
+            pass
+    t = threading.Thread(target=evaluate, daemon=True)
+    t.start()
+    t.join(1)
+    if "v" not in out:
+        return ""
+    text = [ast.get_source_segment(tests_source, s) or "?" for s in sides]
+    op = {ast.Eq: "==", ast.NotEq: "!=", ast.Lt: "<", ast.LtE: "<=", ast.Gt: ">", ast.GtE: ">=", ast.In: "in",
+          ast.NotIn: "not in", ast.Is: "is", ast.IsNot: "is not"}.get(type(node.test.ops[0]), "?")
+    left, right = (repr(v)[:150] for v in out["v"])
+    return f" [check: {text[0][:80]} {op} {text[1][:80]} -> left {left}, right {right}]"
+
+
+try:
+    with open(os.path.join(here, "tests_gen.py"), encoding="utf-8") as f:
+        TESTS_SOURCE = f.read()
+except OSError:
+    TESTS_SOURCE = ""
+
+
 def run_one(fn, box):
     try:
         with contextlib.redirect_stdout(io.StringIO()):
@@ -111,7 +157,9 @@ for name, fn in list(namespace.items()):
         if type(e).__name__ in ("SkipTest", "Skipped"):  # unittest.SkipTest / pytest.skip()
             results.append({"name": name, "ok": True, "error": f"skipped: {e}"[:200]})
         elif isinstance(e, AssertionError):
-            results.append({"name": name, "ok": False, "error": "AssertionError: " + (str(e) or "assert failed")})
+            detail = explain_assert(e, TESTS_SOURCE)
+            results.append({"name": name, "ok": False,
+                            "error": ("AssertionError: " + (str(e) or "assert failed") + detail)[:500]})
         else:
             tb = traceback.extract_tb(e.__traceback__)
             where = next((f"target.py line {fr.lineno}" for fr in reversed(tb) if fr.filename == "target.py"), "")

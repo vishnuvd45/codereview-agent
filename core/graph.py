@@ -409,7 +409,14 @@ def critic_node(state: State, config: RunnableConfig) -> dict:
         res = cl.generate(prompts.critic_prompt(filename, state["language"], code, raw, tests, "", state.get("sandbox_mode", "off"),
                                                 facts), CriticResult)
         final = finalize(clean_findings(res.kept, code))
-        removed = [r for r in res.removed if r.title not in {f.title for f in restored}]
+        # Tool facts the critic "removed" are put back by finalize/protect; listing them as removed as well showed
+        # the same finding in both lists (laptop: unused imports "removed: pure style" yet still in the review).
+        final_titles = {f.title.strip().lower() for f in final}
+        protected = [r for r in res.removed if r.title.strip().lower() in final_titles]
+        removed = [r for r in res.removed if r.title not in {f.title for f in restored} and r not in protected]
+        if protected:
+            _log(config, "verifier", f"kept {len(protected)} tool fact(s) the critic tried to remove: "
+                 + ", ".join(r.title for r in protected)[:200], "info")
         _log(config, "critic", f"{len(raw)} AI findings → {len(res.kept)} kept by critic · {len(rejected)} rejected by "
              f"verifier · {len(restored)} restored · {len(final)} final (with {len(facts)} tool facts)")
         for r in rejected:

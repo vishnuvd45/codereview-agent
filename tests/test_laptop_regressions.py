@@ -186,3 +186,58 @@ def test_a_model_that_is_already_loaded_is_never_skipped_for_memory(monkeypatch)
                         lambda: [{"model": "qwen2.5-coder:7b", "size_mb": 6000, "vram_mb": 3500}])
     monkeypatch.setattr("core.routing.tier_of", lambda m: "large")
     assert resources.too_tight_for("qwen2.5-coder:7b") is None
+
+
+def test_fallback_answers_are_never_cached_as_the_intended_model(monkeypatch, tmp_path):
+    """Laptop (deep mode): 3B fallback answers were cached under the 7B key and replayed in 0 s ever after."""
+    from app.config import get_settings
+    from core import llm
+    from core.models import Plan
+    s = get_settings()
+    new = s.__class__(**{**s.__dict__, "llm_cache": True, "cache_dir": str(tmp_path), "fallback_enabled": True})
+    monkeypatch.setattr(llm, "get_settings", lambda: new)
+    monkeypatch.setattr("core.cache.get_settings", lambda: new)
+    tight = {"on": True}
+    monkeypatch.setattr("core.resources.too_tight_for", lambda m: "only 1 GB RAM free" if tight["on"] and m == "big" else None)
+    answered = []
+
+    class Fake:
+        def __init__(self, model):
+            self.model, self.usage, self.stats = model, llm.Usage(), llm._CallStats()
+
+        def generate(self, prompt, schema):
+            answered.append(self.model)
+            return Plan(purpose=f"from {self.model}")
+
+    rc = llm.RoutedClient("bug", ["big", "small"], make=Fake)
+    assert rc.generate("p", Plan).purpose == "from small"        # big skipped: low RAM
+    tight["on"] = False
+    rc2 = llm.RoutedClient("bug", ["big", "small"], make=Fake)
+    assert rc2.generate("p", Plan).purpose == "from big"         # not the cached fallback answer
+    rc3 = llm.RoutedClient("bug", ["big", "small"], make=Fake)
+    assert rc3.generate("p", Plan).purpose == "from big" and answered == ["small", "big"]   # big's answer is cached
+
+
+def test_specialist_schema_makes_the_model_fill_a_checklist_first():
+    from core.models import SpecialistResult
+    schema = SpecialistResult.model_json_schema()
+    assert list(schema["properties"]) == ["checks", "findings"]          # Ollama writes fields in this order
+    assert schema["required"] == ["checks", "findings"] and schema["properties"]["checks"]["minItems"] == 1
+    assert SpecialistResult(findings=[]).checks == []                    # existing callers still validate
+
+
+def test_judge_routes_to_the_model_already_used_by_the_critic():
+    from core import routing
+    assert routing.DEFAULT_ROUTES["standard"]["judge"] == routing.DEFAULT_ROUTES["standard"]["critic"] == "medium"
+
+
+def test_sql_fix_span_includes_the_execute_line():
+    """Laptop: the SQL injection fix failed 3 times because only the query line could be replaced."""
+    from core.fixes import fix_span
+    code = ('def find_order(db, order_id):\n    query = f"SELECT * FROM orders WHERE id = {order_id}"\n'
+            '    return db.execute(query).fetchone()\n\n\ndef other():\n    query = 1\n')
+    f = Finding(agent="Static: bandit", line=2, end_line=2, severity="critical", title="Possible SQL injection",
+                message="string-based query construction", category="sql", status="supported")
+    assert fix_span(f, code).end_line == 3
+    nonsql = f.model_copy(update={"category": "secret", "title": "Hardcoded secret", "message": "literal"})
+    assert fix_span(nonsql, code).end_line == 2            # other findings keep their span

@@ -176,13 +176,17 @@ File: {filename}
 
 {blocks}
 
-Rules:
-- source_bug: the test expects what the code clearly promises (its name, docstring, comments, or an obvious
-  rule of the domain such as "a transfer must not create money" or "a balance must not go negative"),
-  and the code breaks that promise.
-- invalid_test: the expectation is a guess, contradicts the code's documentation, or the test sets up or calls
-  the code wrongly.
-- Quote the name, docstring or comment that decides it in "reason".
+How to decide each test:
+1. Find the function the test calls and write down what its name, docstring or comments promise.
+2. "[check: ... -> left X, right Y]" in the error shows what both sides of the failed assert REALLY evaluated
+   to: usually left = what the code returned, right = what the test expected. Compare both with the promise.
+3. source_bug: the expected value is what the promise (or an obvious domain rule such as "a balance must not go
+   negative" or "a transfer must not create money") requires, and the code returned something else.
+   Example: docstring "Return the n customers who spent the most", left ['ann'] (spent 5), right ['bob']
+   (spent 50) -> source_bug: the code returns the customers who spent the least.
+4. invalid_test: the expected value contradicts the promise, is a guess the promise does not support, or the
+   test builds its input or calls the function wrongly (wrong arguments, wrong arithmetic in the test).
+- In "reason", quote the promise and name the returned and expected values.
 
 Answer with JSON: {{"verdicts": [{{"name", "verdict", "reason"}}]}}"""
 

@@ -73,11 +73,13 @@ def _extract_json(text: str) -> dict:
         return json.loads(m.group(0))
 
 
-MAX_OUTPUT = {"planner": 500, "single": 1200, "bug": 1000, "security": 1000, "performance": 800, "specialist": 1000,
+# Specialists also write a per-function checklist before their findings (core/models.SpecialistResult).
+MAX_OUTPUT = {"planner": 500, "single": 2000, "bug": 1600, "security": 1600, "performance": 1200, "specialist": 1600,
               "tests": 2500, "critic": 1800, "judge": 600, "fix": 1500}
 # When Ollama stops an answer at num_predict (done_reason "length") the JSON is cut off; the retry doubles the limit
 # instead of repeating the same request (laptop: the 7B test writer failed twice with "Unterminated string").
 MAX_OUTPUT_RETRY_CAP = 4096
+CACHE_VERSION = "v2"   # bump when prompts/schemas change meaningfully or a cache bug is fixed
 
 
 class ModelGate:
@@ -520,7 +522,9 @@ class RoutedClient:
         from core import cache, resources
         from core import observability as obs
         s = get_settings()
-        key = cache.key(self.chain[0], schema.__name__, prompt)
+        # v2: v1 stored the answer of whichever model replied under the REQUESTED model's key, so 3B fallback answers
+        # ("no findings") were replayed as 7B answers in 0 s on every later review (laptop, deep mode).
+        key = cache.key(CACHE_VERSION, self.chain[0], schema.__name__, prompt)
         if s.llm_cache:
             hit = cache.get_llm(key)
             obs.count(obs.CACHE, "llm", "hit" if hit is not None else "miss")
@@ -557,7 +561,7 @@ class RoutedClient:
             if self.fallbacks:
                 stats["fallbacks"] = list(self.fallbacks)
             self.stats.set(**stats)
-            if s.llm_cache:
+            if s.llm_cache and model == self.chain[0]:   # never cache a fallback answer as the intended model's
                 cache.put_llm(key, {"model": model, "result": result.model_dump()})
             return result
         raise last or LLMError(f"no model could answer for {self.role}")

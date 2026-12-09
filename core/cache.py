@@ -46,7 +46,8 @@ def put_llm(k: str, value: dict) -> None:
 
 
 def review_key(filename: str, code: str, mode: str, models: dict[str, str], repo_dir: str | None) -> str:
-    return key(filename, code, mode, json.dumps(models, sort_keys=True), repo_dir or "")
+    from core.llm import CACHE_VERSION  # new prompts or a cache fix invalidate old reviews too
+    return key(CACHE_VERSION, filename, code, mode, json.dumps(models, sort_keys=True), repo_dir or "")
 
 
 def get_review(k: str) -> dict | None:

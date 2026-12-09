@@ -39,7 +39,26 @@ class RawFinding(BaseModel):
     fix: str = Field(default="", description="Replacement code for lines line..end_line with exact indentation, or empty")
 
 
+class FunctionCheck(BaseModel):
+    """One row of the checklist a specialist fills in BEFORE its findings (see SpecialistResult)."""
+    function: str = Field(description="Function or method name")
+    promise: str = Field(description="What its name, docstring or comments promise, in a few words")
+    verdict: Literal["ok", "problem"] = Field(description="problem when the code does not keep the promise or "
+                                                          "breaks on a realistic input in your area")
+    why: str = Field(default="", description="For a problem: the exact input or line that breaks it")
+
+
+def _require_checklist(schema: dict) -> None:
+    # Ollama writes the JSON in schema order, so the checklist comes first and acts as the model's reasoning space.
+    # With findings alone, small models answered {"findings": []} within a second (laptop runs, qwen2.5-coder:3b).
+    schema["required"] = ["checks", "findings"]
+    schema["properties"]["checks"]["minItems"] = 1
+
+
 class SpecialistResult(BaseModel):
+    model_config = {"json_schema_extra": _require_checklist}
+    checks: list[FunctionCheck] = Field(default_factory=list,
+                                        description="One row per function in your area, in file order, BEFORE findings")
     findings: list[RawFinding] = Field(default_factory=list)
 
 

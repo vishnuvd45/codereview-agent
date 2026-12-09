@@ -256,6 +256,33 @@ def candidates(findings: list[Finding], tests: list[TestResult], limit: int) -> 
     return out[:max(0, limit)]
 
 
+INJECTION = ("sql", "command", "path")
+ASSIGN = re.compile(r"^\s*([A-Za-z_]\w*)\s*(?::[^=]+)?=(?!=)")
+
+
+def fix_span(finding: Finding, code: str) -> Finding:
+    """The lines a patch may replace. For an injection finding on a line that builds a query/command into a
+    variable, the span grows to the line (≤3 below, same block) that uses the variable: the fix must change both
+    (laptop: bandit B608 flags `query = f"..."` on line 12, the fix also needs `db.execute(query, (id,))` on line 13,
+    so three 1-line attempts could never pass)."""
+    from core.verify import category
+    cat = finding.category if finding.category != "other" else category(finding)
+    if cat not in INJECTION:
+        return finding
+    lines = code.rstrip("\n").split("\n")
+    m = ASSIGN.match(lines[finding.end_line - 1]) if finding.end_line <= len(lines) else None
+    if not m:
+        return finding
+    var, indent = m.group(1), _indent(lines[finding.end_line - 1])
+    for i in range(finding.end_line, min(finding.end_line + 3, len(lines))):
+        text = lines[i]
+        if text.strip() and _indent(text) < indent:
+            break                                   # left the block
+        if re.search(rf"\b{re.escape(var)}\b", text):
+            return finding.model_copy(update={"end_line": i + 1})
+    return finding
+
+
 def fix_id(finding: Finding) -> str:
     return "FX-" + (finding.id[3:] if finding.id.startswith("CR-") else re.sub(r"\W", "", finding.title)[:8].upper())
 
@@ -266,6 +293,7 @@ def propose(*, filename: str, language: str, code: str, finding: Finding, tests:
             log_fn: Callable[[str, str], None] = lambda m, l: None) -> Fix:
     """Generates and verifies a fix for one finding (≤ max_iterations attempts, errors fed back)."""
     from core import prompts
+    finding = fix_span(finding, code)
     src = code.rstrip("\n").split("\n")
     original = src[finding.line - 1:finding.end_line]
     fx = Fix(id=fix_id(finding), finding_id=finding.id, finding_title=finding.title, line=finding.line,

@@ -69,7 +69,8 @@ function renderNodes() {
     const st = state.nodes[n.id] || { status: "wait" };
     const model = n.role && health ? health.models[n.role] : "";
     const p = st.profile;
-    const speed = p && p.model != null ? ` · ${p.model}s generating${p.queued ? `, ${p.queued}s queued` : ""}` : "";
+    const speed = p && p.cached ? " · cached answer (no model call)"
+      : p && p.model != null ? ` · ${p.model}s generating${p.queued ? `, ${p.queued}s queued` : ""}` : "";
     const meta = (st.note || (model ? `${model} · ${n.meta}` : n.meta)) + speed;
     const res = st.status === "done" ? `${st.count ? esc(st.count) + " · " : ""}${(st.ms / 1000).toFixed(1)}s`
       : st.status === "start" ? "running…" : st.status === "error" ? "failed" : st.status === "skip" ? "skipped" : "waiting";

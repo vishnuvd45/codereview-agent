@@ -32,6 +32,7 @@ CATEGORIES = [
     ("balance", r"balance|insufficient|overdraw|sufficient|stock|inventory"),
     ("strbuild", r"string built|concatenat|\+= in a loop|quadratic|string builder|join"),
     ("emptycrash", r"empty (list|input|array)|crash on empty"),
+    ("sortorder", r"sort order|sort(s|ed)? (ascending|descending)|reverse=true|wrong order|returns? (the )?(smallest|largest|least|lowest|biggest)"),
     ("complexity", r"cyclomatic complexity|maintainability index|function too long"),
     ("deadcode", r"unreachable code|dead code|unused private function"),
 ]
@@ -324,3 +325,52 @@ def protect(kept: list[Finding], static: list[Finding], tests: list[TestResult],
         out.extend(unreported_test_failures(out, tests, test_source, code))
     from core.policy import SEV_ORDER
     return sorted(out, key=lambda f: (SEV_ORDER[f.severity], f.line))
+
+
+# words in a finding title that name a concrete input case a generated test can exercise
+CASE_WORDS = {"empty", "none", "null", "negative", "zero", "duplicate", "duplicates", "tie", "ties", "overflow",
+              "unicode", "whitespace", "missing"}
+AI_ONLY = ("Static:", "Quality:", "Test runner")
+
+
+def settle_unproven(findings: list[Finding], tests: list[TestResult], test_source: str,
+                    code: str) -> tuple[list[Finding], list[RemovedFinding]]:
+    """Run AFTER policy.apply (which clamps severity per category). For AI findings nothing supports:
+
+    - removed, when a PASSING generated test calls the same function with the input case the title names
+      ("Empty List Handling" in top_customers() vs a passing test_top_customers_empty_orders_list);
+    - otherwise kept, one severity level lower (never below low), with a note saying why.
+
+    Laptop run 2026-12-09: two such findings stayed at medium although passing tests contradicted them.
+    Findings from tools and tests, and supported or confirmed ones, are never touched."""
+    from core.policy import LEVELS, SEV_ORDER
+    funcs = _functions(code)
+    passed = [t for t in tests if t.ok and t.outcome == "passed"]
+    kept, removed = [], []
+    for f in findings:
+        if f.status != "unverified" or f.agent.startswith(AI_ONLY):
+            kept.append(f)
+            continue
+        owners = [n for n, (a, b) in funcs.items() if a <= f.line <= b or a <= f.end_line <= b]
+        cases = set(re.findall(r"[a-z]+", f.title.lower())) & CASE_WORDS
+        proof = None
+        if owners and cases:
+            for t in passed:
+                words = set(t.name.lower().split("_"))
+                body = _test_body(test_source, t.name) if test_source else ""
+                calls = any(n in t.name or re.search(rf"\b{re.escape(n)}\s*\(", body) for n in owners)
+                if calls and words & cases:
+                    proof = t
+                    break
+        if proof is not None:
+            removed.append(RemovedFinding(agent=f.agent, title=f.title,
+                                          reason=f"rejected: passing test {proof.name} exercises this case in "
+                                                 f"{owners[0]}() and the code handles it"))
+            continue
+        lower = LEVELS[min(SEV_ORDER[f.severity] + 1, SEV_ORDER["low"])]
+        if lower != f.severity and SEV_ORDER[f.severity] < SEV_ORDER["low"]:
+            note = f"unproven: no tool, test or code pattern supports it, so severity lowered from {f.severity}"
+            f.evidence = f"{f.evidence}; {note}" if f.evidence else note
+            f.severity = lower
+        kept.append(f)
+    return sorted(kept, key=lambda x: (SEV_ORDER[x.severity], x.line)), removed

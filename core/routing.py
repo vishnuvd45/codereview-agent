@@ -75,7 +75,38 @@ def tier_models(provider: str | None = None) -> dict[str, str]:
 
 
 def risk_of(code: str) -> str:
-    return "high" if HIGH_RISK.search(code) else "normal"
+    """'high' when the file shows a pattern the large model should review. Besides HIGH_RISK this uses the same
+    line rules static analysis uses: SQL text built from values into a variable (query = f"SELECT ... {id}", then
+    execute(query)) and a hardcoded secret. Laptop run 2026-12-09: orders.py had both, was routed as 'normal' and
+    its security agent ran on 3B, while the review ended with risk 'critical'."""
+    if HIGH_RISK.search(code):
+        return "high"
+    from core import static  # local import: static is heavier and not needed for routing tables
+    for line in code.split("\n"):
+        if line.lstrip().startswith(("#", "//")):
+            continue
+        if static.SQL_KW.search(line) and static.SQL_INTERP.search(line):
+            return "high"
+        m = static.SECRET.search(line)
+        if (m and not static.looks_like_placeholder_secret(m.group(2))
+                and not re.search(r"(?i)example|changeme|your[_-]|xxx|<.*>|\{\{", m.group(2))):
+            return "high"
+    return "normal"
+
+
+ESCALATING_CATEGORIES = ("sql", "command", "eval", "deserialize", "path", "secret")
+
+
+def escalated_risk(risk: str, static_findings: list) -> tuple[str, str]:
+    """Raises the routing risk after static analysis: a high or critical security fact found by a tool means the
+    security agent (which starts after static analysis) should get the large model. Returns (risk, reason)."""
+    if risk == "high":
+        return risk, ""
+    from core.verify import category
+    for f in static_findings:
+        if f.severity in ("critical", "high") and category(f) in ESCALATING_CATEGORIES:
+            return "high", f"static analysis found '{f.title}' on line {f.line}"
+    return risk, ""
 
 
 def tier_for(role: str, mode: str = "standard", risk: str = "normal") -> str:

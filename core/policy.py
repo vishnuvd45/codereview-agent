@@ -28,6 +28,7 @@ POLICY: dict[str, tuple[str, str, str, str]] = {
     "sensitive": ("CWE-200", "A01:2021 Broken Access Control", "medium", "high"),
     "divzero": ("CWE-369", "", "medium", "high"),
     "emptycrash": ("", "", "medium", "high"),
+    "sortorder": ("", "", "medium", "high"),
     "resource": ("CWE-772", "", "low", "medium"),
     "validation": ("CWE-20", "", "medium", "high"),
     "balance": ("CWE-20", "", "medium", "high"),

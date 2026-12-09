@@ -79,6 +79,7 @@ class Runtime:
     client: Callable[[str], LLMClient]
     cancelled: Callable[[], bool]
     options: Options = field(default_factory=Options)
+    risk: str = "normal"     # routing risk; static analysis may raise it before the AI agents start
 
 
 def _merge(a: dict, b: dict) -> dict:
@@ -203,6 +204,13 @@ def static_node(state: State, config: RunnableConfig) -> dict:
             return {"static_findings": [], "static_tools": [], "_status": "skip", "_note": "off (ablation)"}
         found, used, status = static.analyze_with_status(state["filename"], state["language"], state["code"])
         _log(config, "static", f"{', '.join(used)}: " + (" · ".join(f"L{f.line} {f.title}" for f in found) or "no issues"))
+        rt = _rt(config)
+        # LangGraph runs static analysis in the same step as the planner, so every AI agent starts after this line:
+        # a raised risk reaches the security agent's model choice without a race.
+        risk, why = routing.escalated_risk(rt.risk, found)
+        if risk != rt.risk:
+            rt.risk = risk
+            _log(config, "routing", f"risk raised to {risk}: {why} · security={routing.resolve('security', rt.options.mode, risk)}")
         missing = {t: v for t, v in status.items() if v != "ran"}
         if missing:
             _log(config, "static", "not run: " + " · ".join(f"{t} {v}" for t, v in missing.items()), "warn")
@@ -332,6 +340,7 @@ def sandbox_node(state: State, config: RunnableConfig) -> dict:
             tests_src = fixed.tests
         results = report.results
         testcheck.classify(results, code)
+        testcheck.check_contracts(results, code)
         unsure = [r for r in results if r.outcome == "inconclusive"]
         if unsure and "judge" in state.get("selected", []):
             items = [(r, verify._test_body(tests_src, r.name)) for r in unsure]
@@ -391,7 +400,10 @@ def critic_node(state: State, config: RunnableConfig) -> dict:
                 checked.append(f)
                 restored.append(f)
         final = verify.protect(checked, facts, tests, code, state.get("test_source", ""))
-        return policy.apply(final, filename, code)[:20]
+        final, unproven = verify.settle_unproven(policy.apply(final, filename, code), tests,
+                                                 state.get("test_source", ""), code)
+        rejected.extend(unproven)
+        return final[:20]
 
     def work():
         rt = _rt(config)
@@ -548,15 +560,14 @@ def _run_review(filename: str, code: str, repo_dir: str | None, emit: Emit | Non
 
     def get(role: str) -> LLMClient:  # one client per role per run, so usage is counted per role
         if role not in clients:
-            clients[role] = client(role) if client else get_client(role, (options or Options()).mode,
-                                                                    routing.risk_of(code))
+            clients[role] = client(role) if client else get_client(role, (options or Options()).mode, rt.risk)
         return clients[role]
 
     opts = options or Options()
     language = language_of(filename)
     risk = routing.risk_of(code)
     routes = routing.routing_table(opts.mode, risk)
-    rt = Runtime(emit=emit, client=get, cancelled=cancelled or (lambda: False), options=opts)
+    rt = Runtime(emit=emit, client=get, cancelled=cancelled or (lambda: False), options=opts, risk=risk)
     start = time.perf_counter()
     emit({"type": "log", "tag": "review", "msg": f"{filename} · {line_count(code)} lines · {language} · {opts.mode} mode"
           f" · risk {risk}", "level": "info"})
@@ -588,6 +599,8 @@ def _run_review(filename: str, code: str, repo_dir: str | None, emit: Emit | Non
         )
     review: Review = final["review"]
     review.resources = mon.summary()
+    if rt.risk != risk:
+        routes = routing.routing_table(opts.mode, rt.risk)
     review.routing = {r: routes[r] for r in review.agents_run if r in routes} if client is None else {}
     review.timings = final.get("timings", {})
     review.profile = final.get("profile", {})

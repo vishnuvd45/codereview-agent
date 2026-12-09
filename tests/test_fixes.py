@@ -56,12 +56,21 @@ def test_static_rule_resolution_verifies_without_tests():
 
 
 def test_unproven_fix_stays_unverified():
-    code = "def top(o, n=1):\n    return sorted(o)[:n]\n"
-    f = finding(title="Returns smallest", status="supported")
+    code = "def pick(o, n=1):\n    return sorted(o)[:n]\n"   # no name or docstring promise: no rule applies
+    f = finding(title="Returns the wrong items", status="supported")
     chk, _ = fixes.validate(filename="a.py", language="python", code=code, finding=f,
                             replacement="    return sorted(o, reverse=True)[:n]", before_facts=fixes.facts("a.py", "python", code),
                             tests_before=[], test_source="", repo_dir=None, iteration=1, source="reviewer")
     assert chk.verdict == "unverified"  # nothing broke, but nothing proved it either
+
+
+def test_sort_direction_fix_is_verified_by_the_rule_it_silences():
+    code = 'def top(o, n=1):\n    """Return the n biggest."""\n    return sorted(o)[:n]\n'
+    [f] = [x for x in fixes.facts("a.py", "python", code) if x.rule_id == "rules:sort-direction"]
+    chk, _ = fixes.validate(filename="a.py", language="python", code=code, finding=f,
+                            replacement="    return sorted(o, reverse=True)[:n]", before_facts=fixes.facts("a.py", "python", code),
+                            tests_before=[], test_source="", repo_dir=None, iteration=1, source="reviewer")
+    assert chk.verdict == "verified"
 
 
 def test_candidates_prefer_test_proven_and_skip_unverified():

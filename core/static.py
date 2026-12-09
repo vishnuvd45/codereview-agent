@@ -514,6 +514,57 @@ def _rules_python(code: str, lines: list[str]) -> list[Finding]:
                               f"'{fn.name}' inserts into '{table}' without checking for an existing row, and the "
                               f"table has no UNIQUE or PRIMARY KEY, so duplicates (for example the same username) "
                               "can be created.", f"table '{table}' has no UNIQUE key; no SELECT before INSERT in {fn.name}()"))
+    out += _sort_direction(funcs, lines)
+    return out
+
+
+WANTS_LARGEST = re.compile(r"(?i)\b(most|largest|biggest|highest|greatest|top|best|maximum|max|richest|longest|newest|latest)\b")
+WANTS_SMALLEST = re.compile(r"(?i)\b(least|smallest|lowest|fewest|minimum|min|cheapest|shortest|oldest|earliest|worst)\b")
+
+
+def _sort_direction(funcs: list, lines: list[str]) -> list[Finding]:
+    """A function that promises the largest items (name or docstring: 'top', 'most', 'highest') but sorts ascending
+    and keeps the first n, or the reverse. Laptop run 2026-12-09: no agent saw that top_customers() returns the
+    customers who spent the LEAST (sorted(...) without reverse=True, then [:n])."""
+    out = []
+    for fn in funcs:
+        doc = ast.get_docstring(fn) or ""
+        promise = f"{fn.name.replace('_', ' ')} {doc.split(chr(10))[0]}"
+        want_large = bool(WANTS_LARGEST.search(promise))
+        want_small = bool(WANTS_SMALLEST.search(promise))
+        if want_large == want_small:
+            continue                                   # no promise, or both words: nothing to compare against
+        for call in ast.walk(fn):
+            if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id == "sorted"):
+                continue
+            rev = next((k.value for k in call.keywords if k.arg == "reverse"), None)
+            if rev is not None and not isinstance(rev, ast.Constant):
+                continue                               # reverse=some_flag: decided at run time
+            descending = bool(rev.value) if rev is not None else False
+            key = next((k.value for k in call.keywords if k.arg == "key"), None)
+            if key is not None and any(isinstance(n, ast.UnaryOp) and isinstance(n.op, ast.USub) for n in ast.walk(key)):
+                descending = not descending            # key=lambda x: -x[1] flips the order
+            body = "\n".join(lines[fn.lineno - 1:fn.end_lineno])
+            if re.search(r"\[::-1\]|reversed\(|\[-\w+:\]|\.reverse\(\)", body):
+                continue                               # the order is flipped later, or the end of the list is taken
+            if not re.search(r"\[:\s*\w+\s*\]|\[0\]|\bnext\(", body):
+                continue                               # the result is not cut to the first items
+            if want_large and descending or want_small and not descending:
+                continue
+            ln = call.lineno
+            fix = ""
+            if call.end_lineno == ln and rev is None:
+                src = lines[ln - 1]
+                end = call.end_col_offset - 1          # the closing parenthesis of sorted(...)
+                if 0 <= end < len(src) and src[end] == ")":
+                    fix = src[:end] + ", reverse=True" + src[end:]
+            order, wanted = ("ascending", "largest") if want_large else ("descending", "smallest")
+            out.append(_f("rules", ln, ln, "high", "Sort order is the opposite of what the function promises",
+                          f"'{fn.name}' promises the {wanted} items ({promise.strip()[:80]!r}) but sorts {order} "
+                          f"and keeps the first ones, so it returns the {'smallest' if want_large else 'largest'}.",
+                          f"line {ln} sorts {order} (reverse={'True' if descending else 'not set'}); "
+                          f"{fn.name}() then takes the first items", fix=fix, rule_id="rules:sort-direction"))
+            break
     return out
 
 

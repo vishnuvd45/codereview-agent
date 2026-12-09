@@ -156,6 +156,62 @@ def classify(results: list[TestResult], code: str) -> None:
             r.outcome, r.reason = "inconclusive", "could not tell why the test failed"
 
 
+CHECK = re.compile(r"\[check: (?P<call>.+?) == .+ -> left (?P<left>.+), right (?P<right>.+)\]")
+COUNT_PARAMS = re.compile(r"(?i)^(n|k|count|limit|top|top_n|topn|num|number|size|how_many|max_items|max_results)$")
+
+
+def _count_arg(code: str, call_src: str) -> int | None:
+    """The value of the 'how many items' argument of a call like top(orders, n=3), using the function's default
+    when the call leaves it out. None when the function has no such parameter or the value is not a literal."""
+    try:
+        call = ast.parse(call_src.strip(), mode="eval").body
+        tree = ast.parse(code)
+    except SyntaxError:
+        return None
+    if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name):
+        return None
+    fn = next((n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+               and n.name == call.func.id), None)
+    if fn is None:
+        return None
+    params = [a.arg for a in fn.args.args]
+    defaults = dict(zip(params[len(params) - len(fn.args.defaults):], fn.args.defaults))
+    name = next((p for p in params if COUNT_PARAMS.match(p)), None)
+    if name is None:
+        return None
+    value = next((k.value for k in call.keywords if k.arg == name), None)
+    if value is None and params.index(name) < len(call.args):
+        value = call.args[params.index(name)]
+    if value is None:
+        value = defaults.get(name)
+    return value.value if isinstance(value, ast.Constant) and isinstance(value.value, int) else None
+
+
+def check_contracts(results: list[TestResult], code: str) -> None:
+    """Marks failed list-length expectations that contradict the call's own 'n' argument as invalid tests, before
+    the judge sees them. Laptop run 2026-12-09: three tests expected ['Bob'] from top_customers(orders) with n=3
+    (default) while 3 customers existed, and the 3B judge called them source bugs. A function asked for n items that
+    returns n (or every item when fewer exist) cannot be wrong about the COUNT; only the content can be."""
+    for r in results:
+        if r.ok or r.outcome != "inconclusive":
+            continue
+        m = CHECK.search(r.error)
+        if not m:
+            continue
+        try:
+            left, right = ast.literal_eval(m.group("left")), ast.literal_eval(m.group("right"))
+        except (ValueError, SyntaxError):
+            continue
+        if not (isinstance(left, (list, tuple)) and isinstance(right, (list, tuple))):
+            continue
+        n = _count_arg(code, m.group("call"))
+        if n is None or len(left) > n or len(right) >= len(left):
+            continue
+        r.outcome = "invalid_test"
+        r.reason = (f"the test expects {len(right)} item(s) but the call asks for n={n} and the code returned "
+                    f"{len(left)}; the expected value contradicts the function's own argument")
+
+
 class Verdict(BaseModel):
     name: str
     verdict: str = Field(description="source_bug or invalid_test")

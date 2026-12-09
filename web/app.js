@@ -67,10 +67,17 @@ function setStatus(text, cls) { $("#statusText").textContent = text; $("#status"
 function renderNodes() {
   $("#nodes").innerHTML = NODES.map((n) => {
     const st = state.nodes[n.id] || { status: "wait" };
-    const model = n.role && health ? health.models[n.role] : "";
     const p = st.profile;
+    // the model that actually answered (after any fallback), not the one the routing table planned
+    const planned = n.role && health ? health.models[n.role] : "";
+    const used = p && p.model_name ? p.model_name : "";
+    const fell = p && p.fallbacks && p.fallbacks.length ? String(p.fallbacks[0]).split(" ")[0] : "";
+    const model = used ? (fell && fell !== used ? `${used} (fallback from ${fell})` : used) : planned;
+    // node time = waiting for its turn (one model call at a time) + Ollama queue + generating
+    const waited = p && p.model != null && st.ms ? st.ms / 1000 - p.model - (p.queued || 0) : 0;
     const speed = p && p.cached ? " · cached answer (no model call)"
-      : p && p.model != null ? ` · ${p.model}s generating${p.queued ? `, ${p.queued}s queued` : ""}` : "";
+      : p && p.model != null ? ` · ${p.model}s generating${p.queued ? `, ${p.queued}s queued` : ""}`
+        + (waited >= 1 ? `, ${waited.toFixed(1)}s waiting for its turn` : "") : "";
     const meta = (st.note || (model ? `${model} · ${n.meta}` : n.meta)) + speed;
     const res = st.status === "done" ? `${st.count ? esc(st.count) + " · " : ""}${(st.ms / 1000).toFixed(1)}s`
       : st.status === "start" ? "running…" : st.status === "error" ? "failed" : st.status === "skip" ? "skipped" : "waiting";

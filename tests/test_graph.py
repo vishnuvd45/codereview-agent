@@ -15,7 +15,8 @@ def test_full_pipeline(fake):
 
     assert review.risk == "medium"
     assert [(f.line, f.agent) for f in review.findings] == [(2, "Bug hunter"), (7, "Test runner"), (1, "Static: ruff")]
-    assert review.raw_count == 5  # 3 from the AI specialists + 2 static-analysis facts
+    # 3 from the AI specialists + 3 static facts (ruff, division rule, sort-direction rule on top())
+    assert review.raw_count == 6
     crash = review.findings[0]
     assert "ZeroDivisionError" in crash.evidence and "len(xs)" in crash.evidence  # test + static proof merged
     assert review.removed[0].title == "Name too short"
@@ -49,7 +50,7 @@ def test_line_numbers_are_clamped_and_fix_prefix_removed(fake):
 
 def test_critic_failure_falls_back_to_raw_findings(fake):
     review = run_review("helpers.py", SAMPLE, client=lambda r: FakeLLM(r, delay=0, fail=("CriticResult",)), options=DEEP)
-    assert review.raw_count == 5 and len(review.findings) >= 3
+    assert review.raw_count == 6 and len(review.findings) >= 3
     assert "without filtering" in review.summary
     assert any(e.startswith("critic:") for e in review.errors)
 

@@ -198,3 +198,37 @@ def test_orders_review_end_to_end():
     assert any(r.title == "Empty List Handling" and "passing test" in r.reason for r in review.removed)
     # orders.py is high risk before any model runs, so no escalation is needed or logged
     assert not any(e.get("tag") == "routing" and "raised" in e.get("msg", "") for e in events)
+
+
+# ---------- answers cut off at the output cap are not retried ----------
+
+def test_answer_cut_off_at_the_cap_is_not_retried(monkeypatch):
+    """Laptop, deep mode, 2026-12-09: 'qwen2.5-coder:3b gave no valid answer after 3 tries: answer cut off at 4096
+    output tokens; retrying with 4096' — the same 4096-token request was sent again, wasting ~260 s."""
+    import httpx
+    import pytest
+
+    from core import llm
+    from core.models import TestSuite
+
+    class Resp:
+        status_code, text = 200, ""
+
+        def json(self):
+            return {"message": {"content": '{"tests": "def test_a():\\n    assert'}, "done_reason": "length"}
+
+        def raise_for_status(self):
+            pass
+
+    limits = []
+
+    def post(url, json=None, timeout=None, **kw):
+        if url.endswith("/api/chat"):
+            limits.append(json["options"]["num_predict"])
+            return Resp()
+        raise httpx.ConnectError("no unload in this test")
+    monkeypatch.setattr(llm.httpx, "post", post)
+    client = llm.OllamaClient(model="m", base_url="http://x", max_output=2500, unload_on_switch=False)
+    with pytest.raises(llm.LLMError, match="cap"):
+        client.generate("write tests", TestSuite)
+    assert limits == [2500, 4096]       # doubled once, then stopped: never the same 4096 request again

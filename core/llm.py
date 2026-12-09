@@ -209,6 +209,11 @@ class OllamaClient:
                 data = r.json()
                 if data.get("done_reason") == "length":
                     limit = payload["options"]["num_predict"]
+                    if limit >= MAX_OUTPUT_RETRY_CAP:
+                        # A retry would repeat the identical request. Laptop (deep mode): the 3B test writer was cut
+                        # off at 4096 tokens three times (~260 s) while the other agents waited for their turn.
+                        raise LLMError(f"{self.model} answer cut off at the {limit}-token cap (the model kept writing; "
+                                       "usually repetition). Not retried.")
                     if limit < MAX_OUTPUT_RETRY_CAP:
                         payload["options"]["num_predict"] = min(limit * 2, MAX_OUTPUT_RETRY_CAP)
                         payload["options"]["num_ctx"] = min(max(payload["options"]["num_ctx"],

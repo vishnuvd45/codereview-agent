@@ -3,6 +3,12 @@
 #   powershell -ExecutionPolicy Bypass -File scripts\run.ps1 -Mode fast # small/medium models only
 param([ValidateSet("fast", "standard", "deep")][string]$Mode = "standard", [int]$Port = 8000)
 Set-Location (Split-Path $PSScriptRoot -Parent)
+# Python: the active virtual environment, else .venv, else venv (a venv made by hand on another laptop)
+$py = $null
+if ($env:VIRTUAL_ENV -and (Test-Path "$env:VIRTUAL_ENV\Scripts\python.exe")) { $py = "$env:VIRTUAL_ENV\Scripts\python.exe" }
+if (-not $py -and (Test-Path .\.venv\Scripts\python.exe)) { $py = ".\.venv\Scripts\python.exe" }
+if (-not $py -and (Test-Path .\venv\Scripts\python.exe)) { $py = ".\venv\Scripts\python.exe" }
+if (-not $py) { throw "No Python environment found. Run scripts\setup.ps1 first." }
 
 # Ollama server settings for a 4 GB GPU: one model in memory, one request at a time, smaller KV cache.
 # These apply when this script starts Ollama. If the Ollama tray app is already running, set them once with
@@ -21,4 +27,4 @@ catch {
 
 $env:REVIEW_MODE = $Mode
 Write-Host "CodeReview Agent on http://127.0.0.1:$Port  (mode: $Mode)" -ForegroundColor Green
-& .\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port $Port
+& $py -m uvicorn app.main:app --host 127.0.0.1 --port $Port

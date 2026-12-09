@@ -150,3 +150,11 @@ def test_check_ps1_helpers_run():
         r = subprocess.run([sys.executable, str(ROOT / "scripts" / helper)], capture_output=True, text=True, timeout=120)
         assert r.returncode == 0, (helper, r.stderr[-500:])
     assert "-c \"import" not in ps1          # no inline Python left that tests cannot see
+
+
+def test_powershell_scripts_use_the_active_venv():
+    """A second laptop used a venv named `venv` (activated); the scripts only knew `.venv`."""
+    for name in ("check.ps1", "run.ps1", "benchmark.ps1", "setup.ps1"):
+        text = (ROOT / "scripts" / name).read_text()
+        assert "$env:VIRTUAL_ENV" in text and ".\\venv\\Scripts\\python.exe" in text, name
+        assert "& .\\.venv\\Scripts\\python.exe" not in text, name        # every call goes through $py

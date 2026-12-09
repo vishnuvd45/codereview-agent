@@ -20,8 +20,12 @@ param(
     [switch]$Quick
 )
 Set-Location (Split-Path $PSScriptRoot -Parent)
-$py = ".\.venv\Scripts\python.exe"
-if (-not (Test-Path $py)) { $py = "python" }
+# Python: the active virtual environment, else .venv, else venv (a venv made by hand on another laptop)
+$py = $null
+if ($env:VIRTUAL_ENV -and (Test-Path "$env:VIRTUAL_ENV\Scripts\python.exe")) { $py = "$env:VIRTUAL_ENV\Scripts\python.exe" }
+if (-not $py -and (Test-Path .\.venv\Scripts\python.exe)) { $py = ".\.venv\Scripts\python.exe" }
+if (-not $py -and (Test-Path .\venv\Scripts\python.exe)) { $py = ".\venv\Scripts\python.exe" }
+if (-not $py) { throw "No Python environment found. Run scripts\setup.ps1 first." }
 $env:REVIEW_MODE = $Mode
 $env:LLM_MAX_CONCURRENCY = "1"
 $env:LLM_CACHE = "false"

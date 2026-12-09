@@ -10,11 +10,17 @@ $py = (Get-Command python -ErrorAction SilentlyContinue)
 if (-not $py) { throw "Python not found. Install Python 3.11+ from python.org (tick 'Add to PATH')." }
 python --version
 
-if (-not (Test-Path .venv)) { python -m venv .venv }
-& .\.venv\Scripts\python.exe -m pip install --upgrade pip -q
-if ($Unpinned) { & .\.venv\Scripts\python.exe -m pip install -r requirements.txt -q }
-else { & .\.venv\Scripts\python.exe -m pip install -r requirements.lock -q }
-Write-Host "Packages installed in .venv" -ForegroundColor Green
+# Python: the active virtual environment, else .venv, else venv (a venv made by hand on another laptop)
+$py = $null
+if ($env:VIRTUAL_ENV -and (Test-Path "$env:VIRTUAL_ENV\Scripts\python.exe")) { $py = "$env:VIRTUAL_ENV\Scripts\python.exe" }
+if (-not $py -and (Test-Path .\.venv\Scripts\python.exe)) { $py = ".\.venv\Scripts\python.exe" }
+if (-not $py -and (Test-Path .\venv\Scripts\python.exe)) { $py = ".\venv\Scripts\python.exe" }
+if (-not $py) { python -m venv .venv; $py = ".\.venv\Scripts\python.exe" }
+Write-Host "Using $py"
+& $py -m pip install --upgrade pip -q
+if ($Unpinned) { & $py -m pip install -r requirements.txt -q }
+else { & $py -m pip install -r requirements.lock -q }
+Write-Host "Packages installed ($py)" -ForegroundColor Green
 
 if (-not (Test-Path .env)) { Copy-Item .env.example .env; Write-Host "Created .env from .env.example" }
 
@@ -38,5 +44,5 @@ if (Get-Command docker -ErrorAction SilentlyContinue) {
 } else { Write-Host "Docker not found: reviews work, generated tests are skipped." -ForegroundColor Yellow }
 
 Write-Host "== Self-test (no models needed) ==" -ForegroundColor Cyan
-& .\.venv\Scripts\python.exe -m pytest -q
+& $py -m pytest -q
 Write-Host "`nSetup done. Next: scripts\check.ps1, then scripts\run.ps1" -ForegroundColor Green

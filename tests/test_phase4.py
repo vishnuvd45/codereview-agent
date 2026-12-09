@@ -42,10 +42,11 @@ def _docker(monkeypatch, **overrides):
     cfg = s.__class__(**{**s.__dict__, "sandbox_mode": "docker", **overrides})
     monkeypatch.setattr(sandbox, "get_settings", lambda: cfg)
     monkeypatch.setattr(sandbox, "docker_available", lambda: True)
+    monkeypatch.setattr(sandbox, "ensure_image", lambda image: None)
     seen = {}
 
     def fake_run(cmd, **kw):
-        seen["cmd"] = cmd
+        seen["cmd"], seen["input"] = cmd, kw.get("input")
         out = '__CRA_RESULTS__[{"name": "test_a", "ok": true}, {"name": "test_b", "ok": false, "error": "x"}]'
         return subprocess.CompletedProcess(cmd, 1, stdout=out, stderr="")
     monkeypatch.setattr(sandbox.subprocess, "run", fake_run)

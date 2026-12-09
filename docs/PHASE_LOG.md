@@ -320,3 +320,16 @@ failed three times. Causes and fixes (tests in `tests/test_laptop_regressions.py
 Not measured yet: the effect of the checklist and judge changes on real models. Measure with
 `scripts\benchmark.ps1 -Configs hybrid -Split heldout` (before/after comparison against the static baseline).
 Suite: 218 passed, 3 skipped. Static benchmark unchanged (deterministic layer untouched).
+
+Second laptop, standard mode on `orders.py` after the quality fixes: **all specialists generated real answers**
+(bug 4, security 2, performance 3 findings; 17.7 s / 9.2 s / 12.2 s generating); the wrong sort order in
+`top_customers` was reported ("Sorting Order", unverified: no test proof because the sandbox failed); **3/3 fixes
+verified, including the SQL injection fix over lines 12-13**. 297 s, 10,158 tokens, peak VRAM 2,279 MB.
+
+The sandbox failed: Docker Desktop on that laptop turned every bind mount of a new temp folder (`-v %TEMP%\cra-*:/work`)
+into a "shared folder" (prompt, later "Shared folder invalid: missing shared directory") and the container waited until
+the run was reported as "tests timed out after 30s (possible infinite loop)". **Fix:** no host folder is mounted any
+more; the test files (and optional repository sources, secrets and dependency folders excluded) are streamed in as a tar
+archive on stdin and unpacked into the tmpfs. The sandbox image is pulled once before the run, so a first download no
+longer counts against the test timeout. Pipeline checked by running the container's script locally on the streamed
+archive; not yet run in a real container (no Docker daemon in the cloud environment).

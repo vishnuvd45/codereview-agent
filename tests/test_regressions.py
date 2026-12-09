@@ -191,11 +191,12 @@ def test_14_docker_container_is_hardened(monkeypatch):
     s = get_settings()
     monkeypatch.setattr(sandbox, "get_settings", lambda: s.__class__(**{**s.__dict__, "sandbox_mode": "docker"}))
     monkeypatch.setattr(sandbox, "docker_available", lambda: True)
+    monkeypatch.setattr(sandbox, "ensure_image", lambda image: None)
     seen = {}
 
     def fake_run(cmd, **kw):
-        seen["cmd"] = cmd
-        return subprocess.CompletedProcess(cmd, 0, stdout='__CRA_RESULTS__[{"name": "test_a", "ok": true}]', stderr="")
+        seen["cmd"], seen["input"] = cmd, kw.get("input")
+        return subprocess.CompletedProcess(cmd, 0, stdout=b'__CRA_RESULTS__[{"name": "test_a", "ok": true}]', stderr=b"")
     monkeypatch.setattr(sandbox.subprocess, "run", fake_run)
     sandbox.run_tests_report("x = 1\n", "def test_a():\n    pass\n")
     cmd = " ".join(seen["cmd"])
@@ -203,6 +204,13 @@ def test_14_docker_container_is_hardened(monkeypatch):
                  "--user 65534:65534", "--pids-limit", "--memory 512m", "--cpus 1"):
         assert flag in cmd
     assert "/var/run/docker.sock" not in cmd
+    # no host folder is mounted: files arrive as a tar stream on stdin (Docker Desktop "shared folder" prompts
+    # made the container wait until the review timed out on a second laptop)
+    assert "-v" not in seen["cmd"] and "-i" in seen["cmd"]
+    import io
+    import tarfile
+    names = tarfile.open(fileobj=io.BytesIO(seen["input"])).getnames()
+    assert "run/runner.py" in names and "run/tests_gen.py" in names and "run/target.py" in names
 
 
 # 15. Repository-level reasoning: symbol index, imports, call graph, cross-file context, secret deny-list, cache

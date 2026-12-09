@@ -241,3 +241,20 @@ def test_sql_fix_span_includes_the_execute_line():
     assert fix_span(f, code).end_line == 3
     nonsql = f.model_copy(update={"category": "secret", "title": "Hardcoded secret", "message": "literal"})
     assert fix_span(nonsql, code).end_line == 2            # other findings keep their span
+
+
+def test_repo_copy_for_the_sandbox_skips_secrets_and_dependency_folders(tmp_path):
+    import io
+    import tarfile
+
+    from core.sandbox import _tar_inputs
+    work, repo = tmp_path / "work", tmp_path / "repo"
+    (work).mkdir()
+    (work / "runner.py").write_text("x = 1\n")
+    for rel, text in {"pkg/util.py": "def f(): pass\n", ".env": "KEY=secret\n", "keys/id_rsa": "x",
+                      "node_modules/a/index.js": "x", ".git/config": "x"}.items():
+        (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+        (repo / rel).write_text(text)
+    payload, included = _tar_inputs(work, str(repo))
+    names = set(tarfile.open(fileobj=io.BytesIO(payload)).getnames())
+    assert included and names == {"run/runner.py", "repo/pkg/util.py"}

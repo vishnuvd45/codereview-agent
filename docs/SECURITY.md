@@ -41,7 +41,7 @@ The host only receives the container's stdout/stderr (capped) and exit code.
 
 | Attack | Mitigation | Residual risk |
 | --- | --- | --- |
-| Read host files or secrets | only a temp folder is mounted (read-only); optional repo folder mounted read-only; no host env passed | a repo folder you mount is readable inside the container (secret files in it too) |
+| Read host files or secrets | **nothing from the host is mounted**: the test files (and, if given, the repository's source files, without secret files, dependency folders or files over 1 MB, at most 20 MB) are streamed in as a tar archive on stdin and unpacked into the container's tmpfs; no host env passed | source files of a repository you point the review at are readable inside the container |
 | Network exfiltration or attacks | `--network none` | none known for TCP/UDP; covert channels via timing remain theoretical |
 | Privilege escalation in the container | non-root user 65534, all capabilities dropped, `no-new-privileges`, read-only root | kernel bugs |
 | Container escape via syscalls | Docker's default seccomp profile (blocks ~44 dangerous syscalls such as `mount`, `kexec_load`, `bpf`, `ptrace` on older kernels); optional stricter profile | kernel vulnerabilities reachable through allowed syscalls |

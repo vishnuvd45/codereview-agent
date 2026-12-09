@@ -10,6 +10,7 @@ Every run has up to three phases. A failure in each is reported as one result:
     "load tests" - the generated tests do not compile or load
     "run"        - the tests run; each test reports pass or fail
 """
+import io
 import json
 import logging
 import os
@@ -18,6 +19,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import uuid
@@ -481,11 +483,49 @@ def seccomp_args() -> list[str]:
     return ["--security-opt", f"seccomp={Path(value).resolve()}"]
 
 
+REPO_SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", "dist", "build", "target", ".idea", ".vscode"}
+REPO_MAX_FILE = 1_000_000
+REPO_MAX_TOTAL = 20_000_000
+
+
+def _tar_inputs(work: Path, repo_dir: str | None) -> tuple[bytes, bool]:
+    """The test files (and, when given, the repository's source files) as one tar stream for the container's stdin.
+    Nothing from the host is mounted: on Docker Desktop every bind mount of a new temp folder became a "shared
+    folder" (file-sharing prompt, then "Shared folder invalid" once the folder was deleted) and the container waited
+    until the review timed out (second laptop, 2026-12-09). Secret files are left out of the repository copy."""
+    from core.repo_index import is_denied
+    buf = io.BytesIO()
+    repo_included = False
+    with tarfile.open(fileobj=buf, mode="w") as tar:
+        for p in sorted(work.rglob("*")):
+            if p.is_file():
+                tar.add(p, arcname=f"run/{p.relative_to(work).as_posix()}", recursive=False)
+        if repo_dir and Path(repo_dir).is_dir():
+            root, total, files = Path(repo_dir).resolve(), 0, []
+            for p in sorted(root.rglob("*")):
+                rel = p.relative_to(root)
+                if (not p.is_file() or set(rel.parts[:-1]) & REPO_SKIP_DIRS or p.stat().st_size > REPO_MAX_FILE
+                        or is_denied(rel.as_posix())):
+                    continue
+                total += p.stat().st_size
+                if total > REPO_MAX_TOTAL:
+                    files = []
+                    log.warning("repository too large to copy into the sandbox (> %d MB); tests run without it",
+                                REPO_MAX_TOTAL // 1_000_000)
+                    break
+                files.append((p, rel))
+            for p, rel in files:
+                tar.add(p, arcname=f"repo/{rel.as_posix()}", recursive=False)
+            repo_included = bool(files)
+    return buf.getvalue(), repo_included
+
+
 def _run_docker(lang: Lang, steps: list[Step], work: Path, repo_dir, module_name, timeout) -> tuple[str, int | None]:
     # /tmp below is the container's private tmpfs (see --tmpfs), not the host's /tmp
     out_dir = "/tmp/out"  # nosec B108
-    # copy the read-only files to a writable scratch folder, so code that creates files (e.g. SQLite) works
-    script = [f"mkdir -p {out_dir} /tmp/run", "cp -r /work/. /tmp/run", "cd /tmp/run"]  # nosec B108
+    # the files arrive as a tar stream on stdin and are unpacked into the writable tmpfs (no host mounts)
+    payload, repo_included = _tar_inputs(work, repo_dir)
+    script = [f"mkdir -p {out_dir}", "tar -xf - -C /tmp", "cd /tmp/run"]  # nosec B108
     for i, step in enumerate(steps):
         cmd = " ".join(shlex.quote(a) for a in _fill(step.argv, out_dir)).replace(shlex.quote(sys.executable), "python")
         if step.phase == "run":
@@ -503,18 +543,40 @@ def _run_docker(lang: Lang, steps: list[Step], work: Path, repo_dir, module_name
            *seccomp_args(),
            "-e", "HOME=/tmp",
            "-e", "PYTHONDONTWRITEBYTECODE=1", "-e", f"MODULE_NAME={module_name}",
-           "-v", f"{work}:/work:ro", "-w", "/work"]
+           "-i", "-w", "/tmp"]  # nosec B108
     for k, v in lang.env.items():
         cmd += ["-e", f"{k}={v.replace('{out}', out_dir)}"]
-    if repo_dir:
-        cmd += ["-v", f"{Path(repo_dir).resolve()}:/repo:ro", "-e", "REPO_ROOT=/repo"]
+    if repo_included:
+        cmd += ["-e", "REPO_ROOT=/tmp/repo"]  # nosec B108
     cmd += [lang.image, "sh", "-c", " && ".join(script)]
+    ensure_image(lang.image)   # a first-time pull must not count against the test time limit
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                           timeout=timeout + 30)
+        p = subprocess.run(cmd, input=payload, capture_output=True, timeout=timeout + 30)
     except subprocess.TimeoutExpired:
         subprocess.run(["docker", "rm", "-f", name], capture_output=True)
         raise RuntimeError(f"tests timed out after {timeout}s (possible infinite loop)") from None
+    def text(x: bytes | str | None) -> str:
+        return x.decode("utf-8", "replace") if isinstance(x, bytes) else (x or "")
+    stdout, stderr = text(p.stdout), text(p.stderr)
     if p.returncode == 125:
-        raise RuntimeError("docker could not start the sandbox: " + _clean(p.stderr)[-300:])
-    return _bounded((p.stdout or "") + (p.stderr or "")), p.returncode
+        raise RuntimeError("docker could not start the sandbox: " + _clean(stderr)[-300:])
+    return _bounded(stdout + stderr), p.returncode
+
+
+_PULLED: set[str] = set()
+
+
+def ensure_image(image: str, timeout: int = 900) -> None:
+    """Pull the sandbox image once, outside the test timeout. Before, `docker run` pulled it inside the time limit and a
+    slow first download was reported as "tests timed out (possible infinite loop)"."""
+    if image in _PULLED:
+        return
+    try:
+        if subprocess.run(["docker", "image", "inspect", image], capture_output=True, timeout=30).returncode != 0:
+            log.info("pulling sandbox image %s (first use)", image)
+            r = subprocess.run(["docker", "pull", image], capture_output=True, text=True, timeout=timeout)
+            if r.returncode != 0:
+                raise RuntimeError(f"could not pull sandbox image {image}: {_clean(r.stderr)[-200:]}")
+        _PULLED.add(image)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"pulling sandbox image {image} took longer than {timeout}s") from None

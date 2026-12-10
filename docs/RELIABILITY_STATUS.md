@@ -89,6 +89,9 @@ descending and respects n. All pass.
 
 ## Handoff notes for session 3 (Phases 3 and 4)
 
+- Before the first commit set `git config user.name "Vishnu Dukanam"` and `user.email "vishnuduknam@gmail.com"`. Session 2 forgot
+  this: commits `1769a4c` to `4678edc` carry the author "Claude". They were not rewritten, because that needs a force push;
+  the owner decides.
 - **First:** retire the repair holdout: move `repair_holdout.py` into the dev split, read its 3 wrongly verified and 5
   not-abstained cases, fix the causes, then have a separate agent write a fresh holdout. Do the same for `families_holdout.py`
   if its rules are changed again. Report the old and new numbers side by side.

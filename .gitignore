@@ -6,7 +6,8 @@ __pycache__/
 .env
 *.pem
 data/
-evals/results/
+evals/results/*
+!evals/results/reliability-*.json
 evals/candidates/
 deploy/full.env
 backups/

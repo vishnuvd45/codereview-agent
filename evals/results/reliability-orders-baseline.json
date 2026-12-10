@@ -1,0 +1,131 @@
+{
+  "model": "scripted stand-in (not a real model)",
+  "seconds_not_comparable": 2.9,
+  "findings": [
+    {
+      "line": 12,
+      "severity": "critical",
+      "status": "confirmed",
+      "title": "Possible SQL injection vector through string-based query construction"
+    },
+    {
+      "line": 4,
+      "severity": "high",
+      "status": "supported",
+      "title": "Hardcoded secret"
+    },
+    {
+      "line": 27,
+      "severity": "high",
+      "status": "confirmed",
+      "title": "Sort order is the opposite of what the function promises"
+    },
+    {
+      "line": 8,
+      "severity": "medium",
+      "status": "confirmed",
+      "title": "Division by zero on empty input"
+    },
+    {
+      "line": 1,
+      "severity": "low",
+      "status": "confirmed",
+      "title": "Unused import 'os'"
+    },
+    {
+      "line": 2,
+      "severity": "low",
+      "status": "confirmed",
+      "title": "Unused import 'sqlite3'"
+    },
+    {
+      "line": 7,
+      "severity": "info",
+      "status": "confirmed",
+      "title": "Missing type hints"
+    }
+  ],
+  "tests": {
+    "test_average_order_multiple": {
+      "want": "passed",
+      "got": "passed"
+    },
+    "test_average_order_empty": {
+      "want": "source_bug",
+      "got": "source_bug"
+    },
+    "test_find_order_returns_row": {
+      "want": "passed",
+      "got": "passed"
+    },
+    "test_apply_discount": {
+      "want": "passed",
+      "got": "passed"
+    },
+    "test_apply_discount_over_100": {
+      "want": "passed",
+      "got": "passed"
+    },
+    "test_top_customers_empty_orders_list": {
+      "want": "passed",
+      "got": "passed"
+    },
+    "test_top_customers_biggest_spender": {
+      "want": "source_bug",
+      "got": "source_bug"
+    },
+    "test_top_customers_multiple_orders": {
+      "want": "invalid_test",
+      "got": "invalid_test"
+    }
+  },
+  "tests_right": 8,
+  "tests_total": 8,
+  "fixes": [
+    {
+      "finding": "Hardcoded secret",
+      "line": 4,
+      "status": "failed",
+      "attempts": 3,
+      "source": "fix agent"
+    },
+    {
+      "finding": "Unused import 'os'",
+      "line": 1,
+      "status": "failed",
+      "attempts": 3,
+      "source": "fix agent"
+    },
+    {
+      "finding": "Unused import 'sqlite3'",
+      "line": 2,
+      "status": "failed",
+      "attempts": 3,
+      "source": "fix agent"
+    },
+    {
+      "finding": "Sort order is the opposite of what the function promises",
+      "line": 27,
+      "status": "verified",
+      "attempts": 1,
+      "source": "reviewer"
+    },
+    {
+      "finding": "Division by zero on empty input",
+      "line": 8,
+      "status": "verified",
+      "attempts": 1,
+      "source": "rule"
+    },
+    {
+      "finding": "Possible SQL injection vector through string-based query construction",
+      "line": 12,
+      "status": "verified",
+      "attempts": 1,
+      "source": "rule"
+    }
+  ],
+  "fixes_verified": 3,
+  "fixes_total": 6,
+  "errors": []
+}

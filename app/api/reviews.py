@@ -257,8 +257,9 @@ def _decide(request: Request, run_id: str, fix_id: str, decision: str, note: str
     fx = next((f for f in review.get("fixes", []) if f.get("id") == fix_id), None)
     if fx is None:
         raise HTTPException(404, "Fix not found")
-    if decision == "approved" and fx.get("status") == "failed":
-        raise HTTPException(409, "A fix that failed regression validation cannot be approved")
+    if decision == "approved" and fx.get("status") in ("failed", "abstained"):
+        raise HTTPException(409, "A fix that failed regression validation cannot be approved" if fx["status"] == "failed"
+                            else "There is no patch to approve: the fix agent left this finding to a person")
     fx["approval"] = decision
     run = manager.get(run_id)
     if run and run.review is not review:

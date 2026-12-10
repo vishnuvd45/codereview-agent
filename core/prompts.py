@@ -242,7 +242,7 @@ Answer with JSON: {{"checks": [{{"function", "promise", "verdict", "why"}}],
 
 
 def fix_prompt(filename: str, language: str, code: str, finding: Finding,
-               history: Sequence[tuple[str, FixCheck]] = ()) -> str:
+               history: Sequence[tuple[str, FixCheck]] = (), analysis: str = "", tests: str = "") -> str:
     """Fix agent: one minimal replacement for the finding's lines. Earlier failed attempts come back as evidence."""
     focus = set(range(max(1, finding.line - 8), finding.end_line + 9))
     lines = code.rstrip("\n").split("\n")
@@ -258,6 +258,8 @@ def fix_prompt(filename: str, language: str, code: str, finding: Finding,
 Problem ({finding.severity}, lines {finding.line}-{finding.end_line}): {finding.title}
 {finding.message[:400]}
 Evidence: {(finding.evidence or "none")[:400]}
+{f"Analysis: {analysis[:500]}" if analysis else ""}
+{f"Tests the fixed code must pass:{chr(10)}```{chr(10)}{tests}{chr(10)}```" if tests else ""}
 
 Lines {finding.line}-{finding.end_line} now:
 ```
@@ -269,7 +271,10 @@ Rules:
   It may be more or fewer lines. No line numbers, no explanations, no code fences inside it.
 - Keep the function name, parameters and return type unless the problem is in them. No unrelated refactoring.
 - Follow the file's style. Use only names that exist in the file or the standard library.
-- If an earlier attempt was rejected, fix exactly what its evidence says.
+- If an earlier attempt was rejected, fix exactly what its evidence says. Never send the same patch again.
+- Keep every line that is not part of the problem, above all `return` lines. Results for valid input stay the same.
+- These patches are always rejected: deleted code or returns, # nosec / noqa / type: ignore, skipped tests, a broad or
+  silent except, a changed signature, a new dependency, a credential as a fallback value (use os.environ["NAME"]).
 - explanation: 1-3 sentences, what changed and why it fixes the problem.
 - regression_risk: low (local, behaviour kept), medium (changes behaviour on some inputs), high (changes an
   interface or many lines).

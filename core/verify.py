@@ -159,13 +159,17 @@ DEF = re.compile(r"^\s*(?:def|function|func|fn|sub)\s+(?:\([^)]*\)\s*)?(\w+)|"
                  r"^\s*(?:public|private|protected|static|\w+[\w<>\[\], ]*)\s+(\w+)\s*\([^;]*\)\s*\{?\s*$", re.M)
 
 
+# "return round(x)" looks like "type name(...)" to the pattern above
+NOT_DEF = re.compile(r"^\s*(?:return|await|yield|raise|throw|new|else|elif|assert|del|not|in|and|or|print|case|delete|typeof)\b")
+
+
 def _functions(code: str) -> dict[str, tuple[int, int]]:
     """name -> (first line, last line), found with simple patterns for common languages."""
     lines = code.split("\n")
     starts = []
     for i, line in enumerate(lines, start=1):
         m = DEF.match(line)
-        if m:
+        if m and not NOT_DEF.match(line):
             name = m.group(1) or m.group(2)
             if name and name not in ("if", "for", "while", "switch", "return", "catch"):
                 starts.append((name, i))
@@ -203,6 +207,8 @@ def attach_test_evidence(findings: list[Finding], tests: list[TestResult], test_
                 continue
             text = f"{f.title} {f.message}".lower()
             score = sum(1 for w in words if w in text) + 1
+            if t.expects == "exception" and category(f) in ("validation", "balance"):
+                score += 1                             # "must raise for this input" is what a missing check means
             if score > best_score:
                 best, best_score = f, score
         if best is not None and best_score > 1:

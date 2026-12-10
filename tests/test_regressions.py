@@ -332,8 +332,8 @@ class FixingRun:
 def test_16_automatic_fix_verification(tmp_path, monkeypatch):
     # this test is about the feedback loop (evidence fed back to the fix model), so the code-written repair for
     # division by len() — which would solve the case at once — is turned off here (covered in test_review_quality)
-    from core import fixes
-    monkeypatch.setattr(fixes, "deterministic_fix", lambda finding, code: "")
+    from core import repairs
+    monkeypatch.setattr(repairs, "analyze", lambda *a, **k: repairs.Analysis("model", "division by zero"))
     FixingRun.prompts = []
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -343,7 +343,7 @@ def test_16_automatic_fix_verification(tmp_path, monkeypatch):
     fx = review.fixes[0]
     assert [c.verdict for c in fx.checks] == ["failed", "failed", "verified"] and fx.iterations == 3
     first, second, third = fx.checks
-    assert first.source == "reviewer" and first.broken_tests == ["test_average"]       # behaviour regression caught
+    assert first.source == "reviewer" and any("empties" in r for r in first.rejected)   # `return 0.0` for every input
     assert second.source == "fix agent" and any("eval" in n.lower() for n in second.new_findings)  # new vuln caught
     assert "test_average" in FixingRun.prompts[0] and "eval" in FixingRun.prompts[1]  # evidence fed back
     assert third.fixed_tests == ["test_average_empty"] and not third.broken_tests and not third.new_findings

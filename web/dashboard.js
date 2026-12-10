@@ -210,7 +210,7 @@ function renderFixCenter() {
         <div class="tools">
           <label class="sr" for="note-${esc(f.id)}">Note for ${esc(f.id)}</label>
           <input class="field" id="note-${esc(f.id)}" placeholder="Optional note" maxlength="500">
-          <button class="btn" type="button" data-fapprove="${esc(f.id)}" ${f.status === "failed" || !C.state.id ? "disabled" : ""}>Approve</button>
+          <button class="btn" type="button" data-fapprove="${esc(f.id)}" ${f.status === "failed" || f.status === "abstained" || !C.state.id ? "disabled" : ""}>Approve</button>
           <button class="btn ghost" type="button" data-freject="${esc(f.id)}" ${!C.state.id ? "disabled" : ""}>Reject</button>
           <span class="note" role="status" id="fmsg-${esc(f.id)}">${f.status === "failed" ? "Failed fixes cannot be approved." : ""}</span>
         </div>

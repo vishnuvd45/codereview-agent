@@ -359,8 +359,9 @@ def run_tests(code: str, tests: str, repo_dir: str | None = None, module_name: s
 
 
 def run_tests_report(code: str, tests: str, repo_dir: str | None = None, module_name: str = "",
-                     language: str = "python") -> SandboxReport:
+                     language: str = "python", env: dict[str, str] | None = None) -> SandboxReport:
     """Runs the tests and returns results plus what the sandbox printed, its exit code and test counts.
+    `env`: extra environment variables, e.g. a stand-in value for a credential a patched file now requires.
     Raises RuntimeError on timeout or a crash of the sandbox itself."""
     lang = LANGS.get(language)
     mode = mode_for(language)
@@ -375,10 +376,10 @@ def run_tests_report(code: str, tests: str, repo_dir: str | None = None, module_
         work = Path(tmp)
         steps = lang.prepare(work, code, tests, module_name)
         if mode == "docker":
-            out, exit_code = _run_docker(lang, steps, work, repo_dir, module_name, timeout)
+            out, exit_code = _run_docker(lang, steps, work, repo_dir, module_name, timeout, env)
         else:
             before = _child_usage()
-            out, exit_code = _run_local(lang, steps, work, repo_dir, module_name, timeout)
+            out, exit_code = _run_local(lang, steps, work, repo_dir, module_name, timeout, env)
             after = _child_usage()
             if before and after:
                 usage = {"cpu_s": round(after[0] - before[0], 2), "max_rss_mb": round(after[1], 1)}
@@ -443,12 +444,14 @@ def _fill(argv: list[str], out_dir: str) -> list[str]:
     return [a.replace("{out}", out_dir).replace("{python}", sys.executable) for a in argv]
 
 
-def _run_local(lang: Lang, steps: list[Step], work: Path, repo_dir, module_name, timeout) -> tuple[str, int | None]:
+def _run_local(lang: Lang, steps: list[Step], work: Path, repo_dir, module_name, timeout,
+               extra_env: dict[str, str] | None = None) -> tuple[str, int | None]:
     out_dir = work / "out"
     out_dir.mkdir()
     secret = ("GITHUB_", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "AWS_", "AZURE_")
     env = {k: v for k, v in os.environ.items() if not k.startswith(secret)}
     env.update({k: v.replace("{out}", str(out_dir)) for k, v in lang.env.items()})
+    env.update(_safe_env(extra_env))
     env.update({"PYTHONDONTWRITEBYTECODE": "1", "MODULE_NAME": module_name})
     if repo_dir:
         env["REPO_ROOT"] = str(Path(repo_dir).resolve())
@@ -520,7 +523,14 @@ def _tar_inputs(work: Path, repo_dir: str | None) -> tuple[bytes, bool]:
     return buf.getvalue(), repo_included
 
 
-def _run_docker(lang: Lang, steps: list[Step], work: Path, repo_dir, module_name, timeout) -> tuple[str, int | None]:
+def _safe_env(env: dict[str, str] | None) -> dict[str, str]:
+    """Only plain variable names, and none that changes how the sandbox itself runs."""
+    reserved = re.compile(r"^(?:PATH|HOME|REPO_ROOT|MODULE_NAME|LD_\w+|PYTHON\w*|NODE_\w+|RUBY\w*|JAVA_\w+|GO\w*|PHP\w*)$")
+    return {k: v for k, v in (env or {}).items() if re.fullmatch(r"[A-Za-z_]\w*", k) and not reserved.match(k) and "\x00" not in v}
+
+
+def _run_docker(lang: Lang, steps: list[Step], work: Path, repo_dir, module_name, timeout,
+                extra_env: dict[str, str] | None = None) -> tuple[str, int | None]:
     # /tmp below is the container's private tmpfs (see --tmpfs), not the host's /tmp
     out_dir = "/tmp/out"  # nosec B108
     # the files arrive as a tar stream on stdin and are unpacked into the writable tmpfs (no host mounts)
@@ -546,6 +556,8 @@ def _run_docker(lang: Lang, steps: list[Step], work: Path, repo_dir, module_name
            "-i", "-w", "/tmp"]  # nosec B108
     for k, v in lang.env.items():
         cmd += ["-e", f"{k}={v.replace('{out}', out_dir)}"]
+    for k, v in _safe_env(extra_env).items():
+        cmd += ["-e", f"{k}={v}"]
     if repo_included:
         cmd += ["-e", "REPO_ROOT=/tmp/repo"]  # nosec B108
     cmd += [lang.image, "sh", "-c", " && ".join(script)]

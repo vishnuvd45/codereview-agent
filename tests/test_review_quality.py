@@ -242,35 +242,43 @@ def _finding(title, line, end, sev="high", agent="Static: bandit", status="confi
     return policy.apply([f], "orders.py", ORDERS)[0]
 
 
+def _repair(f, code):
+    from core import repairs
+    return repairs.analyze(f, code, "python", "orders.py")
+
+
 def test_sql_fstring_gets_a_parameterized_fix_without_a_model():
-    from core import fixes
     f = _finding("Possible SQL injection vector through string-based query construction", 12, 12)
-    assert fixes.deterministic_fix(f, ORDERS) == ('    query = "SELECT * FROM orders WHERE id = ?"\n'
-                                                  '    return db.execute(query, (order_id,)).fetchone()')
+    assert ('    query = "SELECT * FROM orders WHERE id = ?"\n'
+            '    return db.execute(query, (order_id,)).fetchone()\n') in _repair(f, ORDERS).patched
     pg = ORDERS.replace("import sqlite3", "import psycopg2").replace("id = {order_id}", "id = '{order_id}' AND a = {a.b}")
-    assert "id = %s AND a = %s" in fixes.deterministic_fix(f, pg) and "(order_id, a.b)" in fixes.deterministic_fix(f, pg)
+    assert "id = %s AND a = %s" in _repair(f, pg).patched and "(order_id, a.b)" in _repair(f, pg).patched
     expr = ORDERS.replace("{order_id}", "{order_id + 1}")
-    assert fixes.deterministic_fix(f, expr) == ""          # an expression: no single safe rewrite
+    assert "db.execute(query, (order_id + 1,))" in _repair(f, expr).patched      # an expression is a value like any other
 
 
-def test_division_by_len_gets_an_empty_check_without_a_model():
-    from core import fixes
+def test_division_by_len_needs_a_documented_result_for_empty_input():
+    """Reliability program, phase 2: the result for empty input comes from a contract, never from a guess."""
     f = _finding("Division by Zero Error", 8, 8, agent="Bug hunter")
-    assert fixes.deterministic_fix(f, ORDERS) == "    return sum(totals) / len(totals) if totals else 0"
+    assert _repair(f, ORDERS).decision == "abstain"
+    documented = ORDERS.replace("def average_order(totals):", 'def average_order(totals):\n    """Average, or 0 for an empty list."""')
+    f = _finding("Division by Zero Error", 9, 9, agent="Bug hunter")
+    assert ("    if len(totals) == 0:\n        return 0\n    return sum(totals) / len(totals)\n") in _repair(f, documented).patched
 
 
 def test_rule_fixes_are_verified_and_need_no_fix_model(tmp_path):
     from core import fixes
     from core.models import TestResult as TR
     tests_src = "def test_empty():\n    assert average_order([]) == 0\n"
-    for f in (_finding("Possible SQL injection vector through string-based query construction", 12, 12),
-              _finding("Division by Zero Error", 8, 8, agent="Bug hunter")):
+    documented = ORDERS.replace("def average_order(totals):", 'def average_order(totals):  # 0 for []\n    """Average, or 0 for an empty list."""')
+    for f in (_finding("Possible SQL injection vector through string-based query construction", 13, 13),
+              _finding("Division by Zero Error", 9, 9, agent="Bug hunter")):
         def no_model():
             raise AssertionError("the fix model must not be called")
-        fx = fixes.propose(filename="orders.py", language="python", code=ORDERS, finding=f,
+        fx = fixes.propose(filename="orders.py", language="python", code=documented, finding=f,
                            tests=[TR(name="test_empty", ok=False, outcome="source_bug")], test_source=tests_src,
-                           repo_dir=None, before_facts=fixes.facts("orders.py", "python", ORDERS), client=no_model)
-        assert fx.status == "verified" and fx.checks[0].source == "rule", (f.title, fx.checks[0].errors)
+                           repo_dir=None, before_facts=fixes.facts("orders.py", "python", documented), client=no_model)
+        assert fx.status == "verified" and fx.checks[0].source == "rule", (f.title, fx.reason)
 
 
 def test_free_fixes_do_not_use_up_the_fix_limit():
@@ -281,8 +289,8 @@ def test_free_fixes_do_not_use_up_the_fix_limit():
     [sort] = _sort_findings(ORDERS)
     vague = _finding("Unchecked customer key", 25, 25, agent="Bug hunter", status="supported", sev="medium")
     every = [sql, secret, other, sort, vague]
-    # default limit 3: the two findings that need the model (secret, vague) plus all three free fixes
+    # default limit 3: the finding that needs the model (vague), the free fixes, and the abstention on the division
     assert set(map(id, fixes.candidates(every, [], 3, ORDERS))) == set(map(id, every))
-    # limit 1: one paid + one free (the most valuable of each)
-    assert fixes.candidates(every, [], 1, ORDERS) == [secret, sql]
+    # limit 1: one paid + one free (the most valuable of each) + one that is reported without a patch
+    assert fixes.candidates(every, [], 1, ORDERS) == [vague, sql, other]
     assert fixes.candidates([sql, secret], [], 1) == [sql]                               # old call: unchanged

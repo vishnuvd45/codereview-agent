@@ -91,8 +91,8 @@ def test_fix_agent_failure_is_recorded_not_raised():
 
         def generate(self, prompt, schema):
             raise RuntimeError("model down")
-    fx = fixes.propose(filename="a.py", language="python", code=code, finding=finding(), tests=[], test_source="",
-                       repo_dir=None, before_facts=[], client=lambda: Broken(), max_iterations=3)
+    fx = fixes.propose(filename="a.py", language="python", code=code, finding=finding(title="Wrong result", message="m"),
+                       tests=[], test_source="", repo_dir=None, before_facts=[], client=lambda: Broken(), max_iterations=3)
     assert fx.status == "failed" and "model down" in fx.checks[0].errors[0] and fx.iterations == 1
 
 

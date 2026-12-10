@@ -313,6 +313,19 @@ def _code_match(rx: re.Pattern, line: str) -> re.Match | None:
     return m if m and not _in_string(line, m.start()) else None
 
 
+PLAIN_LITERAL = r"""(?<![\w"'])[rRuU]?(?:"[^"\\\n]*"|'[^'\\\n]*')"""
+FIXED_SQL_CALL = re.compile(rf"""\(\s*((?:{PLAIN_LITERAL}\s*)+)([,)])""")
+
+
+def _sql_text_is_fixed(line: str) -> bool:
+    """execute("... WHERE name LIKE ?", (f"%{text}%",)): the SQL text is a plain literal that ends at the comma, so the
+    value built behind it is a bound parameter. Anything else (f-string, +, %, .format, `${}`) is not fixed."""
+    m = FIXED_SQL_CALL.search(line)
+    if not m or m.group(2) != "," or not SQL_KW.search(m.group(1)) or re.search(r"\$\{|\$\w", m.group(1)):
+        return False
+    return not SQL_KW.search(line[:m.start(1)] + line[m.end(1):])
+
+
 def _rules_any_language(lines: list[str], language: str) -> list[Finding]:
     out = []
     for i, line in enumerate(lines, start=1):
@@ -330,7 +343,7 @@ def _rules_any_language(lines: list[str], language: str) -> list[Finding]:
             out.append(_f("rules", i, i, "high", "Weak hash (MD5/SHA-1)",
                           "MD5 and SHA-1 are broken for security use. For passwords use bcrypt, scrypt or argon2.",
                           f"line {i}: {s[:90]}"))
-        if SQL_KW.search(line) and SQL_INTERP.search(line):
+        if SQL_KW.search(line) and SQL_INTERP.search(line) and not _sql_text_is_fixed(line):
             out.append(_f("rules", i, i, "high", "SQL built from string values",
                           "The SQL text is built by inserting values into the string, which allows SQL injection. "
                           "Use parameterized queries.", f"line {i}: {s[:90]}"))
@@ -599,7 +612,8 @@ def _dedupe(findings: list[Finding]) -> list[Finding]:
         def same_thing(g):
             other = set(re.findall(r"'([\w.]+)'", g.title))
             return not (names and other and not names & other)
-        dup = any(abs(f.line - g.line) <= 1 and same_thing(g) and (f.title == g.title or (cat != "other" and cat == category(g)))
+        near = 0 if cat == "secret" else 1         # two credentials on neighbouring lines are two findings
+        dup = any(abs(f.line - g.line) <= near and same_thing(g) and (f.title == g.title or (cat != "other" and cat == category(g)))
                   for g in out)
         if not dup:
             out.append(f)

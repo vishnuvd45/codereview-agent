@@ -347,7 +347,7 @@ function renderFixes() {
       const cls = l.startsWith("+++") || l.startsWith("---") || l.startsWith("@@") ? "h" : l[0] === "+" ? "a" : l[0] === "-" ? "o" : "";
       return `<div class="${cls}">${esc(l)}</div>`;
     }).join("");
-    const can = state.id && f.status !== "failed";
+    const can = state.id && f.status !== "failed" && f.status !== "abstained";
     return `<li class="fixi"><div class="fxt"><b>${esc(f.id)}</b><span class="badge ${esc(f.status)}">${esc(f.status)}</span>` +
       `<span class="badge">risk ${esc(f.regression_risk)}</span><span class="badge">${esc(f.iterations)} attempt${f.iterations === 1 ? "" : "s"}</span>` +
       `<span class="badge ${esc(f.approval)}">${esc(f.approval)}</span></div>` +

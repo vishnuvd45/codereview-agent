@@ -2,10 +2,13 @@
 
 For each verified finding (status confirmed or supported), at most FIX_MAX_FINDINGS per review:
 
-1. Candidate patch. Deterministic first: if the review already carries a replacement for the finding's lines
-   (written by a specialist or the critic), that is tried first with no model call. Otherwise, or when it fails,
-   the fix agent (role "fix", routed to the large tier in standard/deep) writes a minimal replacement with an
-   explanation and a regression-risk estimate.
+0. Defect analysis (core/repairs.py): root cause, function, expected and existing behaviour, security impact. Findings
+   that are not proven are never patched. When the correct behaviour is not documented, or the standard repair would be
+   unsafe in this context, the agent abstains and says why.
+1. Candidate patch. A standard repair written by code is tried first (no model call), then the replacement the review
+   already carries, then the fix agent (role "fix", routed to the large tier in standard/deep).
+   A patch that breaks a rejection rule (core/patchrules.py: deleted code, suppressed warnings, kept credentials, hidden
+   errors, changed interfaces, new dependencies ...) fails, whatever the tests say. The same patch is never tried twice.
 2. Regression validation in an isolated copy (the patch is applied to an in-memory copy; tests and tools run in
    throw-away temp folders, never in the user's repository):
    - the patched file must still parse (Python) and load (sandbox "load file" phase)
@@ -18,6 +21,7 @@ For each verified finding (status confirmed or supported), at most FIX_MAX_FINDI
                test still fails
    unverified  nothing broke, but no test or tool rule could prove the fix
 4. A failed attempt is fed back to the fix agent with the evidence, up to FIX_MAX_ITERATIONS (default 3) attempts.
+   After that the finding is reported as unresolved: it needs human review.
 
 Approval is a separate human step (API/UI). Nothing here writes to any repository.
 """
@@ -25,11 +29,12 @@ import difflib
 import logging
 import re
 from collections import Counter
+from pathlib import Path
 from typing import Callable
 
-from core import policy, quality, sandbox, static, testcheck
+from core import patchrules, policy, quality, repairs, sandbox, static, testcheck
 from core.agents import _clean_fix
-from core.models import Finding, Fix, FixCheck, FixSuggestion, TestResult
+from core.models import Finding, Fix, FixCheck, FixEdit, FixSuggestion, TestResult
 
 log = logging.getLogger(__name__)
 RISK_ORDER = {"low": 0, "medium": 1, "high": 2}
@@ -131,13 +136,26 @@ def related_facts(finding: Finding, before: list[Finding]) -> list[Finding]:
     return out
 
 
-def target_resolved(finding: Finding, before: list[Finding], after: list[Finding], new_end: int) -> bool | None:
+def patched_region(finding: Finding, code: str, patched: str) -> tuple[int, int]:
+    """Where the finding's lines are in the patched file (an added import or guard moves them down)."""
+    first, last = finding.line, finding.end_line
+    lines: list[int] = []
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, code.split("\n"), patched.split("\n"), autojunk=False).get_opcodes():
+        lo, hi = max(i1 + 1, first), min(i2, last)
+        if tag == "equal" and lo <= hi:
+            lines += [lo - i1 + j1, hi - i1 + j1]
+        elif tag != "equal" and (lo <= hi or (i1 == i2 and first <= i1 + 1 <= last)):
+            lines += [j1 + 1, max(j1 + 1, j2)]
+    return (min(lines), max(lines)) if lines else (first, last)
+
+
+def target_resolved(finding: Finding, before: list[Finding], after: list[Finding], region: tuple[int, int]) -> bool | None:
     """True when every tool rule behind the finding stopped firing in the patched region; None if no rule backs it."""
     backing = related_facts(finding, before)
     if not backing:
         return None
     sigs = {signature(f) for f in backing}
-    lo, hi = finding.line - 1, new_end + 1
+    lo, hi = region[0] - 1, region[1] + 1
     still = [f for f in after if signature(f) in sigs and f.line <= hi and f.end_line >= lo]
     return not still
 
@@ -182,17 +200,22 @@ def combine_risk(*risks: str) -> str:
 
 # ---------------- validation ----------------
 
+STAND_IN = "stand-in-value-set-by-the-sandbox"
+
+
 def validate(*, filename: str, language: str, code: str, finding: Finding, replacement: str,
              before_facts: list[Finding], tests_before: list[TestResult], test_source: str,
-             repo_dir: str | None, iteration: int, source: str) -> tuple[FixCheck, str]:
-    """Applies the patch to a copy and compares tests and static analysis before/after. Returns (check, patched)."""
+             repo_dir: str | None, iteration: int, source: str, patched: str = "") -> tuple[FixCheck, str]:
+    """Applies the patch to a copy and compares tests and static analysis before/after. Returns (check, patched).
+    `patched`: the whole patched file, for repairs that change more than one place; else `replacement` is applied."""
     chk = FixCheck(iteration=iteration, source=source)
-    try:
-        patched = apply_patch(code, finding.line, finding.end_line, replacement)
-    except ValueError as e:
-        chk.patch_applies, chk.verdict = False, "failed"
-        chk.errors.append(str(e))
-        return chk, code
+    if not patched:
+        try:
+            patched = apply_patch(code, finding.line, finding.end_line, replacement)
+        except ValueError as e:
+            chk.patch_applies, chk.verdict = False, "failed"
+            chk.errors.append(str(e))
+            return chk, code
     if patched == code:
         chk.patch_applies, chk.verdict = False, "failed"
         chk.errors.append("the patch changes nothing")
@@ -202,16 +225,21 @@ def validate(*, filename: str, language: str, code: str, finding: Finding, repla
         chk.syntax_ok, chk.verdict = False, "failed"
         chk.errors.append(f"patched file does not parse: {err}")
         return chk, patched
-    new_end = finding.line + len(replacement.split("\n")) - 1
+    chk.rejected = patchrules.violations(code, patched, finding, language, replacement, _repo_modules(repo_dir))
+    if chk.rejected:                                  # no test run can make up for a forbidden change
+        chk.verdict = "failed"
+        chk.errors += chk.rejected
+        return chk, patched
     after_facts = facts(filename, language, patched)
     chk.new_findings = [f"L{f.line} {f.title} ({f.rule_id or f.agent})" for f in new_findings(before_facts, after_facts)]
-    chk.target_resolved = target_resolved(finding, before_facts, after_facts, new_end)
+    chk.target_resolved = target_resolved(finding, before_facts, after_facts, patched_region(finding, code, patched))
+    env = {name: STAND_IN for name in patchrules.new_env_names(code, patched)}
     linked = linked_tests(finding, tests_before)
     if test_source and usable(tests_before) and sandbox.mode_for(language) != "off":
         module = filename.replace("\\", "/").rsplit("/", 1)[-1].rsplit(".", 1)[0]
         tests_src = testcheck.prepare_python(patched, test_source)[0] if language == "python" else test_source
         try:
-            report = sandbox.run_tests_report(patched, tests_src, repo_dir, module, language=language)
+            report = sandbox.run_tests_report(patched, tests_src, repo_dir, module, language=language, env=env)
             after = report.results
         except RuntimeError as e:
             after = []
@@ -245,20 +273,47 @@ def validate(*, filename: str, language: str, code: str, finding: Finding, repla
         chk.verdict = "failed"
     elif proved_by_test or chk.target_resolved:
         chk.verdict = "verified"
+    elif gone := repairs.defect_gone(finding, code, patched, language):
+        chk.verdict, chk.proof = "verified", gone
     else:
         chk.verdict = "unverified"
     return chk, patched
 
 
+def _repo_modules(repo_dir: str | None) -> set[str]:
+    """Top-level modules and packages of the repository: importing them adds no dependency."""
+    root = Path(repo_dir) if repo_dir else None
+    if root is None or not root.is_dir():
+        return set()
+    return {p.stem for p in root.glob("*.py")} | {p.name for p in root.iterdir() if p.is_dir()}
+
+
+def env_note(repo_dir: str | None, names: list[str]) -> str:
+    """Start-up check for a repair that makes an environment variable required: is it configured anywhere?"""
+    if not names:
+        return ""
+    note = f"The program does not start (or the function fails) until {', '.join(names)} is set."
+    root = Path(repo_dir) if repo_dir else None
+    if root is None or not root.is_dir():
+        return note
+    files = [root / n for n in (".env.example", ".env.sample", "docker-compose.yml", "docker-compose.yaml", "compose.yml", "Dockerfile")]
+    present = [p for p in files if p.is_file()]
+    missing = [n for n in names if not any(re.search(rf"\b{re.escape(n)}\b", p.read_text(encoding="utf-8", errors="ignore")) for p in present)]
+    if missing and present:
+        note += f" {', '.join(missing)} is not mentioned in {', '.join(p.name for p in present)}: add it there."
+    return note
+
+
 # ---------------- agent loop ----------------
 
-def candidates(findings: list[Finding], tests: list[TestResult], limit: int, code: str = "") -> list[Finding]:
+def candidates(findings: list[Finding], tests: list[TestResult], limit: int, code: str = "", filename: str = "",
+               language: str = "python", repo_dir: str | None = None) -> list[Finding]:
     """Verified findings worth a minimal patch, most valuable first: proven by a test, then severity.
 
     `limit` caps the findings that may need the fix MODEL. Findings with a fix written by code (a tool's suggestion
-    or `deterministic_fix`) cost no model call and are added on top, at most `limit` of them. Laptop run 2026-12-09:
-    the sort-direction finding carried a ready `reverse=True` fix but was never tried, because three findings that
-    needed the 3B fix model used up the limit."""
+    or a standard repair) cost no model call and are added on top, at most `limit` of them; so are findings the agent
+    abstains from, which are reported with the reason. Laptop run 2026-12-09: the sort-direction finding carried a ready
+    `reverse=True` fix but was never tried, because three findings that needed the 3B fix model used up the limit."""
     from core.verify import category
     out = []
     for f in findings:
@@ -269,53 +324,13 @@ def candidates(findings: list[Finding], tests: list[TestResult], limit: int, cod
             continue
         out.append(f)
     out.sort(key=lambda f: (not linked_tests(f, tests), policy.SEV_ORDER[f.severity], f.line))
-    free = [f for f in out if f.fix.strip() or (code and deterministic_fix(f, code))]
-    paid = [f for f in out if f not in free]
-    return (paid[:max(0, limit)] + free[:max(0, limit)]) if code else out[:max(0, limit)]
-
-
-SQL_FSTRING = re.compile(r"""^(\s*)([A-Za-z_]\w*)\s*=\s*f(["'])(.*)\3\s*$""")
-SQL_PLACEHOLDER = re.compile(r"""(['"]?)\{([A-Za-z_][\w.]*)\}\1""")
-RETURN_DIV_LEN = re.compile(r"^(\s*)return (.+/\s*len\(([A-Za-z_]\w*)\))\s*$")
-
-
-def deterministic_fix(finding: Finding, code: str) -> str:
-    """A fix written by code for patterns with one standard repair, so no model call is needed (and a 3B model
-    cannot delete the line after it, as it did three times on the laptop). Returns the replacement for the lines
-    of `fix_span(finding)`, or "" when the pattern does not match exactly. The result is still validated like any
-    other patch and still needs human approval.
-
-    - SQL built with an f-string into a variable, then `.execute(var)`: plain string with placeholders and the
-      values passed as parameters (`?`, or `%s` for psycopg/pymysql/MySQLdb code).
-    - `return expr / len(x)` with no empty check: `... if x else 0`.
-    """
-    from core.verify import category
     if not code:
-        return ""
-    cat = finding.category if finding.category != "other" else category(finding)
-    lines = code.rstrip("\n").split("\n")
-    span = fix_span(finding, code)
-    if not (1 <= span.line <= span.end_line <= len(lines)):
-        return ""
-    block = lines[span.line - 1:span.end_line]
-    if cat == "sql" and len(block) == 2:
-        m = SQL_FSTRING.match(block[0])
-        if not m or not re.search(rf"\.execute\(\s*{re.escape(m.group(2))}\s*\)", block[1]):
-            return ""
-        indent, var, quote, body = m.groups()
-        names = [p.group(2) for p in SQL_PLACEHOLDER.finditer(body)]
-        if not names or "{" in SQL_PLACEHOLDER.sub("", body) or "}" in SQL_PLACEHOLDER.sub("", body):
-            return ""                       # format specs or expressions: not a pattern with one safe rewrite
-        mark = "%s" if re.search(r"\b(psycopg2?|pymysql|MySQLdb)\b", code) else "?"
-        sql = SQL_PLACEHOLDER.sub(mark, body)
-        params = "(" + ", ".join(names) + ("," if len(names) == 1 else "") + ")"
-        call = re.sub(rf"\.execute\(\s*{re.escape(var)}\s*\)", f".execute({var}, {params})", block[1], count=1)
-        return f"{indent}{var} = {quote}{sql}{quote}\n{call}"
-    if cat in ("divzero", "emptycrash") and len(block) == 1:
-        m = RETURN_DIV_LEN.match(block[0])
-        if m and " if " not in m.group(2):
-            return f"{m.group(1)}return {m.group(2)} if {m.group(3)} else 0"
-    return ""
+        return out[:max(0, limit)]
+    decision = {id(f): repairs.analyze(f, code, language, filename or "file.py", repo_dir).decision for f in out}
+    asks = [f for f in out if decision[id(f)] == "abstain"]
+    free = [f for f in out if f not in asks and (f.fix.strip() or decision[id(f)] == "repair")]
+    paid = [f for f in out if f not in asks and f not in free]
+    return paid[:max(0, limit)] + free[:max(0, limit)] + (asks[:max(0, limit)] if limit else [])
 
 
 INJECTION = ("sql", "command", "path")
@@ -349,28 +364,38 @@ def fix_id(finding: Finding) -> str:
     return "FX-" + (finding.id[3:] if finding.id.startswith("CR-") else re.sub(r"\W", "", finding.title)[:8].upper())
 
 
+UNRESOLVED = "unresolved, needs human review"
+
+
 def propose(*, filename: str, language: str, code: str, finding: Finding, tests: list[TestResult],
             test_source: str, repo_dir: str | None, before_facts: list[Finding],
             client: Callable[[], object] | None, max_iterations: int = 3,
             log_fn: Callable[[str, str], None] = lambda m, l: None) -> Fix:
-    """Generates and verifies a fix for one finding (≤ max_iterations attempts, errors fed back)."""
+    """Generates and verifies a fix for one finding (≤ max_iterations distinct attempts, errors fed back), or abstains."""
     from core import prompts
-    rule_fix = deterministic_fix(finding, code)   # computed on the finding as reported (it applies fix_span itself)
-    finding = fix_span(finding, code)
     src = code.rstrip("\n").split("\n")
-    original = src[finding.line - 1:finding.end_line]
     fx = Fix(id=fix_id(finding), finding_id=finding.id, finding_title=finding.title, line=finding.line,
-             end_line=finding.end_line, original="\n".join(original), replacement="", diff="")
+             end_line=finding.end_line, original="\n".join(src[finding.line - 1:finding.end_line]), replacement="", diff="")
+    plan = repairs.analyze(finding, code, language, filename, repo_dir)
+    fx.analysis = plan.text()
+    if plan.decision == "abstain":
+        fx.status, fx.reason = "abstained", plan.reason
+        fx.explanation = f"No patch was written: {plan.reason}. A person has to decide."
+        log_fn(f"{fx.id}: abstained — {plan.reason[:200]}", "info")
+        return fx
+    ready = repairs.Edit(*_cover(plan.edits, src)) if plan.decision == "repair" else None
+    span = fix_span(finding, code)
+    original = src[span.line - 1:span.end_line]
     history: list[tuple[str, FixCheck]] = []
     tried: set[str] = set()
     best: tuple[FixCheck, str, str, str, str] | None = None  # check, replacement, patched, explanation, risk
     for iteration in range(1, max(1, max_iterations) + 1):
-        explanation, model_risk, source = "", "", "reviewer"
-        if iteration == 1 and rule_fix:
-            replacement, source = rule_fix, "rule"  # standard repair written by code: no model call
-            explanation = "Standard repair for this pattern, written by code (no model call)."
-        elif iteration == 1 and finding.fix and finding.fix.strip():
-            replacement = finding.fix  # deterministic first: the review's own suggestion, no model call
+        explanation, model_risk, source, patched = "", "", "reviewer", ""
+        if iteration == 1 and ready:
+            replacement, source, patched = ready.replacement, "rule", plan.patched   # written by code: no model call
+            explanation, model_risk = plan.explanation, "medium" if plan.env else ""
+        elif finding.fix and finding.fix.strip() and not any(c.source == "reviewer" for c in fx.checks):
+            replacement = finding.fix  # the review's own suggestion, no model call
             explanation = "Replacement suggested in the review for these lines."
         elif client is None:
             break
@@ -378,8 +403,9 @@ def propose(*, filename: str, language: str, code: str, finding: Finding, tests:
             source = "fix agent"
             cl = client()
             try:
-                sug: FixSuggestion = cl.generate(prompts.fix_prompt(filename, language, code, finding, history),
-                                                 FixSuggestion)
+                sug: FixSuggestion = cl.generate(
+                    prompts.fix_prompt(filename, language, code, span, history, plan.text(), _relevant_tests(plan.function, test_source, tests, language)),
+                    FixSuggestion)
             except Exception as e:
                 fx.checks.append(FixCheck(iteration=iteration, source=source, patch_applies=False, verdict="failed",
                                           errors=[f"fix agent failed: {str(e)[:200]}"]))
@@ -389,25 +415,39 @@ def propose(*, filename: str, language: str, code: str, finding: Finding, tests:
             fx.model = getattr(cl, "model", "") or fx.model
             replacement = _clean_fix(sug.replacement, original)
             explanation, model_risk = sug.explanation.strip(), sug.regression_risk
-        replacement = reindent(_clean_fix(replacement, original) or "", original)
-        if not replacement.strip() or replacement in tried:
+        where = finding if source == "reviewer" else span
+        if not patched:
+            lines = src[where.line - 1:where.end_line]
+            replacement = reindent(_clean_fix(replacement, lines) or "", lines)
+            if replacement.strip():
+                try:
+                    patched = apply_patch(code, where.line, where.end_line, replacement)
+                except ValueError:
+                    patched = ""
+        key = patchrules.equivalent_key(patched, language) if patched else ""
+        empty = not replacement.strip() and source != "rule"           # a repair may delete a line (unused import)
+        if empty or not patched or key in tried:
             chk = FixCheck(iteration=iteration, source=source, patch_applies=False, verdict="failed",
-                           errors=["empty or repeated patch"])
+                           errors=["this patch does the same as an earlier, rejected attempt" if key in tried else "empty patch"])
             fx.checks.append(chk)
             fx.iterations = iteration
             history.append((replacement, chk))
             continue
-        tried.add(replacement)
+        tried.add(key)
         chk, patched = validate(filename=filename, language=language, code=code, finding=finding,
                                 replacement=replacement, before_facts=before_facts, tests_before=tests,
-                                test_source=test_source, repo_dir=repo_dir, iteration=iteration, source=source)
+                                test_source=test_source, repo_dir=repo_dir, iteration=iteration, source=source, patched=patched)
         fx.checks.append(chk)
         fx.iterations = iteration
         history.append((replacement, chk))
-        risk = combine_risk(heuristic_risk(original, replacement), model_risk)
+        risk = combine_risk(heuristic_risk(src[where.line - 1:where.end_line], replacement) if source != "rule" else "low", model_risk)
         rank = {"verified": 2, "unverified": 1, "failed": 0}
         if best is None or rank[chk.verdict] > rank[best[0].verdict]:
             best = (chk, replacement, patched, explanation, risk)
+            if source == "rule" and ready:
+                fx.line, fx.end_line = ready.line, ready.end_line
+            else:
+                fx.line, fx.end_line = where.line, where.end_line
         log_fn(f"{fx.id} attempt {iteration} ({source}): {chk.verdict}"
                + (f" — {'; '.join(chk.errors)[:180]}" if chk.errors else ""),
                "info" if chk.verdict != "failed" else "warn")
@@ -415,14 +455,46 @@ def propose(*, filename: str, language: str, code: str, finding: Finding, tests:
             break  # verified, or nothing more the evidence can tell the agent
     if best is None:
         fx.status = "failed"
+        fx.reason = UNRESOLVED + (f": {plan.reason}" if plan.reason else "")
         return fx
     chk, replacement, patched, explanation, risk = best
+    fx.original = "\n".join(src[fx.line - 1:fx.end_line])
     fx.replacement, fx.explanation, fx.regression_risk = replacement, explanation, risk
-    fx.end_line = finding.end_line
     fx.diff = unified_diff(filename, code, patched) if chk.patch_applies else ""
+    fx.edits = [FixEdit(line=e.line, end_line=e.end_line, replacement=e.replacement) for e in repairs.diff_edits(code, patched)]
+    fx.requires_env = patchrules.new_env_names(code, patched)
+    if note := env_note(repo_dir, fx.requires_env):
+        fx.explanation = f"{fx.explanation} {note}".strip()
     fx.status = chk.verdict if chk.verdict in ("verified", "unverified") else "failed"
+    if fx.status == "failed":
+        fx.reason = f"{UNRESOLVED}: {len(fx.checks)} attempt(s) failed, last evidence: {'; '.join(chk.errors)[:200]}"
     if fx.status == "verified":
         linked = linked_tests(finding, tests)
         fx.verified_by = (f"failing test now passes: {', '.join(linked)}" if linked and all(n in chk.fixed_tests for n in linked)
-                          else "static rule no longer fires") + "; no new findings, no broken tests"
+                          else chk.proof or "static rule no longer fires") + "; no new findings, no broken tests"
     return fx
+
+
+def _cover(edits: list[repairs.Edit], src: list[str]) -> tuple[int, int, str]:
+    """One (line, end_line, replacement) for the main change, for displays that show a single place: the largest edit."""
+    e = max(edits, key=lambda x: (x.end_line - x.line + 1, len(x.replacement)))
+    if e.end_line >= e.line:
+        return e.line, e.end_line, e.replacement
+    return e.line, e.line, e.replacement + "\n" + src[e.line - 1]      # an insertion: show it with the line below it
+
+
+def _relevant_tests(function: str, test_source: str, tests: list[TestResult], language: str) -> str:
+    """Generated tests that may be trusted (they passed, or proved the bug) and call the function being fixed."""
+    if not test_source:
+        return ""
+    from core import testvalidity
+    trusted = {t.name for t in tests if t.outcome in ("passed", "source_bug")}
+    name = function.split(".")[-1]
+    if language == "python":
+        try:
+            found = [(i.name, i.source) for i in testvalidity.inspect("", test_source, "python")[1]]
+        except SyntaxError:
+            return ""
+    else:
+        found = [(n, test_source[a:b]) for n, a, b in testvalidity.blocks(test_source, language)]
+    return "\n\n".join(body for n, body in found if n in trusted and (not name or re.search(rf"\b{re.escape(name)}\b", body)))[:1500]

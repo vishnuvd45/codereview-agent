@@ -126,7 +126,7 @@ def _specials(doc: str) -> list[Special]:
     out = [Special(_value(m.group(1)), m.group(2).strip()) for m in SPECIAL_OR.finditer(flat)]
     out += [Special(_value(m.group(2)), m.group(1).strip()) for m in SPECIAL_GIVES.finditer(flat)]
     out += [Special(_value(m.group(1)), m.group(2).strip()) for m in SPECIAL_RETURNS.finditer(flat)
-            if _value(m.group(1)) not in (True, False)]
+            if not isinstance(_value(m.group(1)), bool)]
     return out
 
 

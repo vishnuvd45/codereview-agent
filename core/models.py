@@ -139,9 +139,18 @@ class FixCheck(BaseModel):
     fixed_tests: list[str] = Field(default_factory=list)         # failed before, pass after
     broken_tests: list[str] = Field(default_factory=list)        # passed before, fail after
     target_resolved: bool | None = None   # static rule behind the finding no longer fires (None: not a tool finding)
+    proof: str = ""                       # what a check of the patched file established when no rule and no test covers it
     new_findings: list[str] = Field(default_factory=list)        # static findings present only after the patch
+    rejected: list[str] = Field(default_factory=list)            # patch-rejection rules it broke (core/patchrules.py)
     errors: list[str] = Field(default_factory=list)
     verdict: str = ""                     # verified | failed | unverified
+
+
+class FixEdit(BaseModel):
+    """Lines line..end_line become `replacement`; end_line = line - 1 inserts in front of `line`."""
+    line: int
+    end_line: int
+    replacement: str
 
 
 class Fix(BaseModel):
@@ -158,7 +167,12 @@ class Fix(BaseModel):
     # verified: a failing test now passes (or the tool rule no longer fires) and nothing new appeared
     # failed: every attempt broke a test, introduced a finding or did not compile
     # unverified: the patch looks fine but nothing could prove it (no test and no tool rule)
-    status: Literal["verified", "failed", "unverified"] = "unverified"
+    # abstained: no patch was written on purpose (undocumented behaviour, unsafe context); `reason` says why
+    status: Literal["verified", "failed", "unverified", "abstained"] = "unverified"
+    reason: str = ""                                             # why abstained / unresolved
+    analysis: str = ""                                           # root cause, expected and existing behaviour, impact
+    edits: list[FixEdit] = Field(default_factory=list)           # every changed place (a repair may also need an import)
+    requires_env: list[str] = Field(default_factory=list)        # environment variables the patched file needs
     verified_by: str = ""
     iterations: int = 0
     checks: list[FixCheck] = Field(default_factory=list)

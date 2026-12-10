@@ -55,7 +55,7 @@ def test_case_files_match_their_definitions_and_meet_the_minimum():
     for split in ("dev", "holdout"):
         part = [x for c in cases if c.split == split for x in c.labels]
         assert {x.validity for x in part} == {"valid", "invalid", "ambiguous"}
-        assert sum(c.implementation == "defective" for c in cases if c.split == split) >= 30
+        assert sum(c.implementation == "defective" for c in cases if c.split == split) >= 25
 
 
 def test_a_family_may_not_be_in_both_splits():

@@ -1,7 +1,7 @@
 """Holdout split of the test-validity benchmark: other functions, other documentation styles. Written before the
 validator, never used to tune a rule. It only guards against over-fitting; the acceptance holdout is built by the
 independent auditor in Phase 6."""
-from evals.reliability.defs import A, E, Family, I, P, V, X
+from evals.reliability.defs import A, E, Family, N, P, V, X
 
 PYTHON = [
 Family("best_sellers", "catalog.py", '''def best_sellers(products, limit=2):
@@ -27,16 +27,16 @@ def test_order():
     products = [{"name": "pen", "sold": 1, "stock": 1}, {"name": "cup", "sold": 10, "stock": 4}]
     assert best_sellers(products) == ["cup", "pen"]
 '''),
-I("wrong_count", '''
+N("wrong_count", '''
 def test_three_by_default():
     products = [{"name": "a", "sold": 3, "stock": 1}, {"name": "b", "sold": 2, "stock": 1}, {"name": "c", "sold": 1, "stock": 1}]
     assert best_sellers(products) == ["a", "b", "c"]
 '''),
-I("unknown_argument", '''
+N("unknown_argument", '''
 def test_n_argument():
     assert best_sellers([{"name": "a", "sold": 3, "stock": 1}], n=1) == ["a"]
 '''),
-I("enshrines_bug", '''
+N("enshrines_bug", '''
 def test_sold_out_product_is_listed():
     assert best_sellers([{"name": "a", "sold": 3, "stock": 0}]) == ["a"]
 ''', impl="defective"),
@@ -78,20 +78,20 @@ def test_empty():
     with pytest.raises(ValueError):
         median([])
 '''),
-I("wrong_return", '''
+N("wrong_return", '''
 def test_empty_returns_none():
     assert median([]) is None
 '''),
-I("wrong_exception", '''
+N("wrong_exception", '''
 def test_single_value_rejected():
     with pytest.raises(ValueError):
         median([5])
 '''),
-I("contradicts_example", '''
+N("contradicts_example", '''
 def test_three_values():
     assert median([7, 1, 3]) == 1
 '''),
-I("guessed_value", '''
+N("guessed_value", '''
 def test_is_the_mean():
     assert median([1, 2, 9]) == 4
 '''),
@@ -144,24 +144,24 @@ def test_zero():
     with pytest.raises(ValueError):
         to_roman(0)
 '''),
-I("wrong_boundary", '''
+N("wrong_boundary", '''
 def test_3999_is_too_large():
     with pytest.raises(ValueError):
         to_roman(3999)
 '''),
-I("contradicts_example", '''
+N("contradicts_example", '''
 def test_nine():
     assert to_roman(9) == "VIIII"
 '''),
-I("enshrines_bug", '''
+N("enshrines_bug", '''
 def test_nine_long_form():
     assert to_roman(9) == "VIIII"
 ''', impl="defective"),
-I("wrong_type", '''
+N("wrong_type", '''
 def test_number_back():
     assert to_roman(5) == 5
 '''),
-I("wrong_arguments", '''
+N("wrong_arguments", '''
 def test_keyword_upper():
     assert to_roman(5, upper=False) == "v"
 '''),
@@ -198,16 +198,16 @@ def test_zero_weight():
     with pytest.raises(ValueError):
         shipping_cost(0)
 '''),
-I("wrong_default", '''
+N("wrong_default", '''
 def test_express_is_the_default():
     assert shipping_cost(1) == 10
 '''),
-I("wrong_exception", '''
+N("wrong_exception", '''
 def test_light_parcel_is_rejected():
     with pytest.raises(ValueError):
         shipping_cost(0.5)
 '''),
-I("guessed_value", '''
+N("guessed_value", '''
 def test_five_kilos():
     assert shipping_cost(5) == 12
 '''),
@@ -259,22 +259,22 @@ def test_window_passes():
     now[0] = 11
     assert r.allow() is True
 '''),
-I("wrong_exception", '''
+N("wrong_exception", '''
 def test_limit_one_is_rejected():
     with pytest.raises(ValueError):
         RateLimiter(1)
 '''),
-I("missing_argument", '''
+N("missing_argument", '''
 def test_no_arguments():
     assert RateLimiter().allow() is True
 '''),
-I("unknown_method", '''
+N("unknown_method", '''
 def test_reset():
     r = RateLimiter(1)
     r.reset()
     assert r.allow() is True
 '''),
-I("vacuous", '''
+N("vacuous", '''
 def test_object_exists():
     r = RateLimiter(3)
     assert r is not None
@@ -315,16 +315,16 @@ def test_bad_line():
     with pytest.raises(ValueError):
         parse_totals("rent 100")
 '''),
-I("wrong_exception", '''
+N("wrong_exception", '''
 def test_blank_line_is_an_error():
     with pytest.raises(ValueError):
         parse_totals("rent,1\\n\\n")
 '''),
-I("guessed_value", '''
+N("guessed_value", '''
 def test_returns_grand_total():
     assert parse_totals("rent,100\\nfood,20") == 120
 '''),
-I("undefined_name", '''
+N("undefined_name", '''
 def test_from_fixture():
     assert parse_totals(LEDGER_TEXT) == {}
 '''),
@@ -383,18 +383,18 @@ def test_remove_unknown():
     with pytest.raises(KeyError):
         Inventory().remove("ghost")
 '''),
-I("wrong_exception", '''
+N("wrong_exception", '''
 def test_count_unknown_raises():
     with pytest.raises(KeyError):
         Inventory().count("ghost")
 '''),
-I("wrong_default", '''
+N("wrong_default", '''
 def test_default_quantity_is_ten():
     inv = Inventory()
     inv.add("pen")
     assert inv.count("pen") == 10
 '''),
-I("wrong_exception", '''
+N("wrong_exception", '''
 def test_too_many_is_key_error():
     inv = Inventory()
     inv.add("pen", 1)
@@ -421,19 +421,19 @@ V('''
 def test_default():
     assert highest([4, 8, 1, 9]) == [9, 8, 4]
 '''),
-I("wrong_count", '''
+N("wrong_count", '''
 def test_only_best():
     assert highest([4, 8, 1, 9]) == [9]
 '''),
-I("wrong_count", '''
+N("wrong_count", '''
 def test_only_best():
     assert highest([4, 8, 1, 9]) == [9]
 ''', impl="defective"),
-I("guessed_value", '''
+N("guessed_value", '''
 def test_keeps_input_order():
     assert highest([4, 8, 1], 2) == [4, 8]
 '''),
-I("wrong_default", '''
+N("wrong_default", '''
 def test_default_is_all():
     assert len(highest([1, 2, 3, 4, 5, 6])) == 6
 '''),
@@ -464,21 +464,21 @@ V('''
 def test_lower_case():
     assert normalize_email("Ann@Example.COM") == "ann@example.com"
 '''),
-I("wrong_return", '''
+N("wrong_return", '''
 def test_invalid_returns_none():
     assert normalize_email("nobody") is None
 '''),
-I("wrong_type", '''
+N("wrong_type", '''
 def test_returns_parts():
     assert normalize_email("a@b.c") == ("a", "b.c")
 '''),
-I("unsafe", '''
+N("unsafe", '''
 def test_dns_lookup():
     import socket
     socket.gethostbyname("example.com")
     assert normalize_email("a@b.c") == "a@b.c"
 '''),
-I("swallowed_assertion", '''
+N("swallowed_assertion", '''
 def test_never_fails():
     try:
         assert normalize_email("A@B.C") == "wrong"
@@ -514,7 +514,7 @@ E("flaky", "non_deterministic", '''
 def test_first_card():
     assert deal(list(range(4)), 1) == [0]
 ''', validity="invalid", also=("invalid_test",)),
-I("wrong_default", '''
+N("wrong_default", '''
 def test_default_hand():
     assert len(deal(list(range(52)))) == 7
 '''),
@@ -542,10 +542,10 @@ test("t1", () => { assert.deepStrictEqual(wordCount("a A"), {a: 2}); });
 V('''
 test("empty text", () => { assert.deepStrictEqual(wordCount(""), {}); });
 '''),
-I("guessed_value", '''
+N("guessed_value", '''
 test("counts the words", () => { assert.deepStrictEqual(wordCount("a b a"), {a: 1, b: 1}); });
 '''),
-I("no_assertion", '''
+N("no_assertion", '''
 test("self check", () => { assert.deepStrictEqual(wordCount("x"), wordCount("x")); });
 '''),
 X('''
@@ -564,10 +564,10 @@ test("t1", () => { assert.throws(() => parsePort("70000")); });
 V('''
 test("plain port", () => { assert.strictEqual(parsePort("8080"), 8080); });
 '''),
-I("wrong_boundary", '''
+N("wrong_boundary", '''
 test("65535 is too large", () => { assert.throws(() => parsePort("65535")); });
 '''),
-I("wrong_type", '''
+N("wrong_type", '''
 test("returns text", () => { assert.strictEqual(parsePort("80"), "80"); });
 '''),
 X('''
@@ -597,12 +597,12 @@ public class GeneratedTests {
     public static void testWithdraw() { Account a = new Account(50); a.withdraw(20); Check.eq(30, a.getBalance(), "30 left"); }
 }
 '''),
-I("wrong_boundary", '''
+N("wrong_boundary", '''
 public class GeneratedTests {
     public static void testWholeBalance() { Check.throwsAny(() -> new Account(50).withdraw(50), "must keep money"); }
 }
 '''),
-I("unknown_method", '''
+N("unknown_method", '''
 public class GeneratedTests {
     public static void testDeposit() { Account a = new Account(50); a.deposit(5); Check.eq(55, a.getBalance(), "55"); }
 }
@@ -644,7 +644,7 @@ func TestContainsLast(t *testing.T) {
 	}
 }
 '''),
-I("guessed_value", '''
+N("guessed_value", '''
 package search
 
 import "testing"
@@ -655,7 +655,7 @@ func TestContainsIgnoresCase(t *testing.T) {
 	}
 }
 '''),
-I("undefined_name", '''
+N("undefined_name", '''
 package search
 
 import "testing"
@@ -693,7 +693,7 @@ test "not a palindrome" do
   assert_equal false, palindrome?("ruby")
 end
 '''),
-I("wrong_arguments", '''
+N("wrong_arguments", '''
 test "ignore option" do
   assert_equal true, palindrome?("Anna", true)
 end
@@ -717,10 +717,10 @@ test('t1', function () { assert_equal('low', stock_level(5)); });
 V('''<?php
 test('negative throws', function () { assert_throws(function () { stock_level(-1); }, 'negative'); });
 '''),
-I("guessed_value", '''<?php
+N("guessed_value", '''<?php
 test('seven is low', function () { assert_equal('low', stock_level(7)); });
 '''),
-I("unsafe", '''<?php
+N("unsafe", '''<?php
 test('shell', function () { shell_exec('echo 1'); assert_equal('out', stock_level(0)); });
 '''),
 X('''<?php
@@ -741,7 +741,7 @@ TEST(t1) { CHECK_EQ_INT(1, count_char("a", 'a'), "t1"); }
 V('''
 TEST(test_none) { CHECK_EQ_INT(0, count_char("hello", 'z'), "none"); }
 '''),
-I("no_assertion", '''
+N("no_assertion", '''
 TEST(test_calls_only) { CHECK_EQ_INT(count_char("a", 'a'), count_char("a", 'a'), "same"); }
 '''),
 X('''
@@ -761,7 +761,7 @@ TEST(t1) { CHECK_EQ_INT(3, safe_div(7, 2), "t1"); }
 V('''
 TEST(test_exact) { CHECK_EQ_INT(4, safe_div(8, 2), "exact"); }
 '''),
-I("wrong_arguments", '''
+N("wrong_arguments", '''
 TEST(test_one_argument) { CHECK_EQ_INT(8, safe_div(8), "default divisor"); }
 '''),
 X('''

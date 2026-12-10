@@ -1,5 +1,5 @@
 """Development split of the test-validity benchmark (the rules in core/testvalidity.py are written against this one)."""
-from evals.reliability.defs import A, E, Family, I, P, V, X
+from evals.reliability.defs import A, E, Family, N, P, V, X
 
 PYTHON = [
 Family("top_customers", "orders.py", '''def top_customers(orders, n=3):
@@ -29,32 +29,32 @@ def test_totals_are_summed_per_customer():
     orders = [{"customer": "ann", "total": 5}, {"customer": "bob", "total": 9}, {"customer": "ann", "total": 6}]
     assert top_customers(orders, 1) == ["ann"], "ann spent 11"
 '''),
-I("wrong_count", '''
+N("wrong_count", '''
 def test_top_customers_multiple_orders():
     orders = [{"customer": "Alice", "total": 5}, {"customer": "Bob", "total": 50}, {"customer": "Charlie", "total": 1}]
     assert top_customers(orders) == ["Bob"]
 '''),
-I("wrong_count", '''
+N("wrong_count", '''
 def test_top_customers_multiple_orders():
     orders = [{"customer": "Alice", "total": 5}, {"customer": "Bob", "total": 50}, {"customer": "Charlie", "total": 1}]
     assert top_customers(orders) == ["Bob"]
 ''', impl="defective"),
-I("wrong_count", '''
+N("wrong_count", '''
 def test_default_returns_everyone():
     orders = [{"customer": c, "total": t} for c, t in [("a", 4), ("b", 3), ("c", 2), ("d", 1)]]
     assert top_customers(orders) == ["a", "b", "c", "d"]
 '''),
-I("wrong_default", '''
+N("wrong_default", '''
 def test_default_n_is_five():
     orders = [{"customer": c, "total": t} for c, t in [("a", 5), ("b", 4), ("c", 3), ("d", 2), ("e", 1)]]
     assert len(top_customers(orders)) == 5
 '''),
-I("unknown_argument", '''
+N("unknown_argument", '''
 def test_limit_argument():
     orders = [{"customer": "ann", "total": 5}, {"customer": "bob", "total": 50}]
     assert top_customers(orders, limit=1) == ["bob"]
 '''),
-I("enshrines_bug", '''
+N("enshrines_bug", '''
 def test_ranking():
     orders = [{"customer": "ann", "total": 5}, {"customer": "bob", "total": 50}]
     assert top_customers(orders, n=1) == ["ann"]
@@ -92,25 +92,25 @@ def test_over_100_is_rejected():
     with pytest.raises(ValueError):
         apply_discount(200, 101)
 '''),
-I("wrong_boundary", '''
+N("wrong_boundary", '''
 def test_100_percent_is_rejected():
     with pytest.raises(ValueError):
         apply_discount(200, 100)
 '''),
-I("wrong_exception", '''
+N("wrong_exception", '''
 def test_over_100_raises_type_error():
     with pytest.raises(TypeError):
         apply_discount(200, 150)
 '''),
-I("guessed_value", '''
+N("guessed_value", '''
 def test_discount_on_99():
     assert apply_discount(99, 10) == 90
 '''),
-I("missing_argument", '''
+N("missing_argument", '''
 def test_default_percent():
     assert apply_discount(100) == 100
 '''),
-I("enshrines_bug", '''
+N("enshrines_bug", '''
 def test_full_discount_not_allowed():
     with pytest.raises(ValueError):
         apply_discount(80, 100)
@@ -150,19 +150,19 @@ V('''
 def test_last_partial_page():
     assert page([1, 2, 3, 4, 5], 3, size=2) == [5]
 '''),
-I("wrong_default", '''
+N("wrong_default", '''
 def test_default_page_size():
     assert len(page(list(range(100)), 1)) == 20
 '''),
-I("contradicts_example", '''
+N("contradicts_example", '''
 def test_second_page():
     assert page([1, 2, 3, 4, 5], 2, size=2) == [5]
 '''),
-I("guessed_value", '''
+N("guessed_value", '''
 def test_zero_based():
     assert page(["a", "b", "c", "d"], 1, size=2) == ["c", "d"]
 '''),
-I("too_many_arguments", '''
+N("too_many_arguments", '''
 def test_four_arguments():
     assert page([1, 2, 3], 1, 2, True) == [1, 2]
 '''),
@@ -202,24 +202,24 @@ V('''
 def test_lower_case_and_dashes():
     assert slugify("My First Post") == "my-first-post"
 '''),
-I("contradicts_example", '''
+N("contradicts_example", '''
 def test_symbols():
     assert slugify("  Rock & Roll!  ") == "rock-and-roll"
 '''),
-I("wrong_type", '''
+N("wrong_type", '''
 def test_returns_a_list():
     assert slugify("a b") == ["a", "b"]
 '''),
-I("vacuous", '''
+N("vacuous", '''
 def test_is_true():
     slugify("Hello")
     assert True
 '''),
-I("self_comparison", '''
+N("self_comparison", '''
 def test_slug_is_itself():
     assert slugify("Hello World") == slugify("Hello World")
 '''),
-I("undefined_name", '''
+N("undefined_name", '''
 def test_unicode_helper():
     assert slugify(normalize("Hello")) == "hello"
 '''),
@@ -274,20 +274,20 @@ def test_garbage_is_rejected():
     with pytest.raises(ValueError):
         parse_duration("soon")
 '''),
-I("contradicts_example", '''
+N("contradicts_example", '''
 def test_hour_and_a_half():
     assert parse_duration("1h30m") == 90
 '''),
-I("wrong_exception", '''
+N("wrong_exception", '''
 def test_empty_text():
     with pytest.raises(KeyError):
         parse_duration("")
 '''),
-I("wrong_type", '''
+N("wrong_type", '''
 def test_returns_text():
     assert parse_duration("10s") == "10"
 '''),
-I("guessed_value", '''
+N("guessed_value", '''
 def test_two_hours():
     assert parse_duration("2h") == 720
 '''),
@@ -320,20 +320,20 @@ V('''
 def test_approx():
     assert average([0.1, 0.2]) == pytest.approx(0.15)
 '''),
-I("wrong_exception", '''
+N("wrong_exception", '''
 def test_empty_raises():
     with pytest.raises(ZeroDivisionError):
         average([])
 '''),
-I("guessed_value", '''
+N("guessed_value", '''
 def test_mean_of_three():
     assert average([1, 2, 6]) == 2
 '''),
-I("wrong_arguments", '''
+N("wrong_arguments", '''
 def test_varargs():
     assert average(1, 2, 3) == 2
 '''),
-I("swallowed_assertion", '''
+N("swallowed_assertion", '''
 def test_swallows_everything():
     try:
         average("abc")
@@ -341,7 +341,7 @@ def test_swallows_everything():
     except Exception:
         pass
 '''),
-I("non_deterministic", '''
+N("non_deterministic", '''
 def test_random_numbers():
     numbers = [random.randint(1, 10) for _ in range(5)]
     assert average(numbers) > 5
@@ -397,27 +397,27 @@ def test_pop_empty():
     with pytest.raises(IndexError):
         BoundedStack().pop()
 '''),
-I("wrong_exception", '''
+N("wrong_exception", '''
 def test_full_stack_value_error():
     s = BoundedStack(1)
     s.push(1)
     with pytest.raises(ValueError):
         s.push(2)
 '''),
-I("wrong_default", '''
+N("wrong_default", '''
 def test_default_capacity_is_ten():
     s = BoundedStack()
     for i in range(10):
         s.push(i)
     assert s.pop() == 9
 '''),
-I("unknown_method", '''
+N("unknown_method", '''
 def test_peek():
     s = BoundedStack()
     s.push(1)
     assert s.peek() == 1
 '''),
-I("wrong_arguments", '''
+N("wrong_arguments", '''
 def test_push_two_at_once():
     s = BoundedStack()
     s.push(1, 2)
@@ -470,27 +470,27 @@ def test_negative_age():
     with pytest.raises(ValueError):
         add_user(db, "ann", -1)
 '''),
-I("wrong_exception", '''
+N("wrong_exception", '''
 def test_unknown_user_raises():
     db = sqlite3.connect(":memory:")
     setup(db)
     with pytest.raises(KeyError):
         get_age(db, "nobody")
 '''),
-I("wrong_boundary", '''
+N("wrong_boundary", '''
 def test_zero_age_is_rejected():
     db = sqlite3.connect(":memory:")
     setup(db)
     with pytest.raises(ValueError):
         add_user(db, "baby", 0)
 '''),
-I("wrong_setup", '''
+N("wrong_setup", '''
 def test_without_setup():
     db = sqlite3.connect(":memory:")
     add_user(db, "ann", 30)
     assert get_age(db, "ann") == 30
 ''', also=("environment",)),
-I("missing_argument", '''
+N("missing_argument", '''
 def test_get_age_without_db():
     assert get_age("ann") is None
 '''),
@@ -523,24 +523,24 @@ def test_size_zero():
     with pytest.raises(ValueError):
         chunk([1], 0)
 '''),
-I("wrong_boundary", '''
+N("wrong_boundary", '''
 def test_size_one_is_rejected():
     with pytest.raises(ValueError):
         chunk([1, 2], 1)
 '''),
-I("guessed_value", '''
+N("guessed_value", '''
 def test_padding():
     assert chunk([1, 2, 3], 2) == [[1, 2], [3, None]]
 '''),
-I("missing_argument", '''
+N("missing_argument", '''
 def test_default_size():
     assert chunk([1, 2]) == [[1], [2]]
 '''),
-I("syntax_error", '''
+N("syntax_error", '''
 def test_broken():
     assert chunk([1, 2], 1) == [[1], [2]
 '''),
-I("no_target_call", '''
+N("no_target_call", '''
 def test_list_slicing():
     items = [1, 2, 3]
     assert items[:2] == [1, 2]
@@ -573,15 +573,15 @@ V('''
 def test_century_2000():
     assert is_leap(2000)
 '''),
-I("guessed_value", '''
+N("guessed_value", '''
 def test_1900_is_leap():
     assert is_leap(1900) is True
 '''),
-I("wrong_type", '''
+N("wrong_type", '''
 def test_returns_days():
     assert is_leap(2024) == 366
 '''),
-I("contradictory_tests", '''
+N("contradictory_tests", '''
 def test_2023():
     assert is_leap(2023) is False
 
@@ -631,17 +631,17 @@ def test_insufficient_funds():
     with pytest.raises(ValueError):
         transfer({"a": 10, "b": 0}, "a", "b", 30)
 '''),
-I("wrong_return", '''
+N("wrong_return", '''
 def test_returns_new_balance():
     assert transfer({"a": 100, "b": 0}, "a", "b", 30) == 70
 '''),
-I("guessed_value", '''
+N("guessed_value", '''
 def test_fee_is_charged():
     accounts = {"a": 100, "b": 0}
     transfer(accounts, "a", "b", 50)
     assert accounts["a"] == 49
 '''),
-I("wrong_exception", '''
+N("wrong_exception", '''
 def test_insufficient_is_runtime_error():
     with pytest.raises(RuntimeError):
         transfer({"a": 10, "b": 0}, "a", "b", 30)
@@ -680,7 +680,7 @@ E("flaky", "non_deterministic", '''
 def test_starts_with_vowel():
     assert new_token()[0] in "aeiou"
 ''', validity="invalid", also=("invalid_test",)),
-I("wrong_default", '''
+N("wrong_default", '''
 def test_default_length():
     assert len(new_token()) == 16
 '''),
@@ -723,12 +723,12 @@ E("environment", "needs_network", '''
 def test_rate():
     assert fetch_rate("EUR") > 0
 ''', validity="invalid", also=("invalid_test",)),
-I("unsafe", '''
+N("unsafe", '''
 def test_with_shell():
     os.system("echo '{}' > shell.json")
     assert load_settings("shell.json") == {}
 '''),
-I("unsafe", '''
+N("unsafe", '''
 def test_cleanup():
     import shutil
     shutil.rmtree("/tmp/shop-settings", ignore_errors=True)
@@ -759,11 +759,11 @@ V('''
 def test_three():
     assert countdown(3) == [3, 2, 1]
 '''),
-I("guessed_value", '''
+N("guessed_value", '''
 def test_includes_zero():
     assert countdown(2) == [2, 1, 0]
 '''),
-I("duplicate", '''
+N("duplicate", '''
 def test_zero():
     assert countdown(0) == []
 
@@ -867,16 +867,16 @@ test("t1", () => { assert.strictEqual(cartTotal([{price: 2, qty: 3}], 0), 6); })
 V('''
 test("no tax", () => { assert.strictEqual(cartTotal([{price: 2, qty: 1}, {price: 3, qty: 2}], 0), 8); });
 '''),
-I("wrong_default", '''
+N("wrong_default", '''
 test("default tax is 20 percent", () => { assert.strictEqual(cartTotal([{price: 10, qty: 1}]), 12); });
 '''),
-I("vacuous", '''
+N("vacuous", '''
 test("always true", () => { cartTotal([], 0); assert.ok(true); });
 '''),
-I("undefined_name", '''
+N("undefined_name", '''
 test("helper", () => { assert.strictEqual(cartTotal(makeItems(2), 0), 2); });
 '''),
-I("unsafe", '''
+N("unsafe", '''
 test("shell", () => {
   require("child_process").execSync("echo 1");
   assert.strictEqual(cartTotal([], 0), 0);
@@ -895,10 +895,10 @@ test("above the range", () => { assert.strictEqual(clamp(50, {low: 0, high: 10})
 V('''
 test("inverted range throws", () => { assert.throws(() => clamp(1, {low: 5, high: 1}), RangeError); });
 '''),
-I("wrong_exception", '''
+N("wrong_exception", '''
 test("inverted range is a SyntaxError", () => { assert.throws(() => clamp(1, {low: 5, high: 1}), SyntaxError); });
 '''),
-I("guessed_value", '''
+N("guessed_value", '''
 test("inside the range", () => { assert.strictEqual(clamp(7, {low: 0, high: 10}), 10); });
 '''),
 X('''
@@ -916,19 +916,19 @@ public class GeneratedTests {
     public static void testTopTwo() { Check.eq(List.of(9, 5), Scores.top(List.of(1, 9, 5), 2), "highest first"); }
 }
 '''),
-I("wrong_arguments", '''
+N("wrong_arguments", '''
 import java.util.*;
 public class GeneratedTests {
     public static void testDefaultN() { Check.eq(List.of(9), Scores.top(List.of(1, 9)), "default n"); }
 }
 '''),
-I("wrong_count", '''
+N("wrong_count", '''
 import java.util.*;
 public class GeneratedTests {
     public static void testThree() { Check.eq(List.of(9), Scores.top(List.of(1, 9, 5), 3), "only the best"); }
 }
 '''),
-I("wrong_arguments", '''
+N("wrong_arguments", '''
 import java.util.*;
 public class GeneratedTests {
     public static void testGood() { Check.eq(List.of(9), Scores.top(List.of(9, 1), 1), "best"); }
@@ -958,7 +958,7 @@ func TestAverageEmpty(t *testing.T) {
 	}
 }
 '''),
-I("guessed_value", '''
+N("guessed_value", '''
 package stats
 
 import "testing"
@@ -970,7 +970,7 @@ func TestAverageGuess(t *testing.T) {
 	}
 }
 '''),
-I("wrong_arguments", '''
+N("wrong_arguments", '''
 package stats
 
 import "testing"
@@ -982,7 +982,7 @@ func TestAverageRounded(t *testing.T) {
 	}
 }
 '''),
-I("no_assertion", '''
+N("no_assertion", '''
 package stats
 
 import "testing"
@@ -1021,12 +1021,12 @@ test "over 100 raises" do
   assert_raises(ArgumentError) { discount(10, 101) }
 end
 '''),
-I("wrong_exception", '''
+N("wrong_exception", '''
 test "over 100 raises a type error" do
   assert_raises(KeyError) { discount(10, 101) }
 end
 '''),
-I("wrong_arguments", '''
+N("wrong_arguments", '''
 test "three arguments" do
   assert_equal 90, discount(100, 10, true)
 end
@@ -1043,10 +1043,10 @@ test('t1', function () { assert_equal('AL', initials('ada lovelace')); });
 V('''<?php
 test('three names', function () { assert_equal('GBS', initials('george bernard shaw')); });
 '''),
-I("guessed_value", '''<?php
+N("guessed_value", '''<?php
 test('dots', function () { assert_equal('A.L.', initials('ada lovelace')); });
 '''),
-I("missing_argument", '''<?php
+N("missing_argument", '''<?php
 test('no name', function () { assert_equal('', initials()); });
 '''),
 X('''<?php
@@ -1059,10 +1059,10 @@ TEST(t1) { int xs[] = {-3, -1}; CHECK_EQ_INT(-1, max_value(xs, 2), "t1"); }
 V('''
 TEST(test_max) { int xs[] = {3, 9, 4}; CHECK_EQ_INT(9, max_value(xs, 3), "max"); }
 '''),
-I("guessed_value", '''
+N("guessed_value", '''
 TEST(test_max_is_last) { int xs[] = {3, 9, 4}; CHECK_EQ_INT(4, max_value(xs, 3), "last"); }
 '''),
-I("wrong_arguments", '''
+N("wrong_arguments", '''
 TEST(test_no_length) { int xs[] = {3, 9, 4}; CHECK_EQ_INT(9, max_value(xs), "max"); }
 '''),
 X('''
@@ -1075,10 +1075,10 @@ TEST(t1) { CHECK(join({"a", "b"}) == "a,b", "t1"); }
 V('''
 TEST(test_custom_separator) { CHECK(join({"a", "b", "c"}, "-") == "a-b-c", "dashes"); }
 '''),
-I("wrong_default", '''
+N("wrong_default", '''
 TEST(test_default_separator_is_space) { CHECK(join({"a", "b"}) == "a b", "space"); }
 '''),
-I("vacuous", '''
+N("vacuous", '''
 TEST(test_nothing) { join({"a"}); CHECK(1 == 1, "fine"); }
 '''),
 X('''

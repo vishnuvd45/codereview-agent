@@ -39,7 +39,7 @@ def X(tests, outcome="source_bug"):             # valid, exposes the defect
     return Entry("defective", "valid", outcome, "exposes_defect", tests)
 
 
-def I(kind, tests, impl="correct", also=()):    # invalid: contradicts the documentation, or is broken as a test
+def N(kind, tests, impl="correct", also=()):    # invalid: contradicts the documentation, or is broken as a test
     return Entry(impl, "invalid", "invalid_test", kind, tests, list(also))
 
 

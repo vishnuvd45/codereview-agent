@@ -135,6 +135,30 @@ def _is_true_literal(node: ast.AST) -> bool:
     return v is not UNKNOWN and bool(v)
 
 
+def _cannot_fail(node: ast.AST) -> bool:
+    """Assertions that hold for every value: True, `x or True`, `len(x) >= 0`, isinstance(x, object), `x == x`,
+    `x is None or x is not None`."""
+    if _is_true_literal(node):
+        return True
+    if isinstance(node, ast.BoolOp):
+        if isinstance(node.op, ast.And):
+            return all(_cannot_fail(v) for v in node.values)
+        texts = {ast.unparse(v) for v in node.values}
+        negated = {ast.unparse(v.operand) for v in node.values if isinstance(v, ast.UnaryOp) and isinstance(v.op, ast.Not)}
+        nones = {(ast.unparse(v.left), type(v.ops[0])) for v in node.values if isinstance(v, ast.Compare) and len(v.ops) == 1
+                 and isinstance(v.comparators[0], ast.Constant) and v.comparators[0].value is None}
+        return any(_cannot_fail(v) for v in node.values) or bool(texts & negated) or \
+            any((x, ast.Is) in nones and (x, ast.IsNot) in nones for x, _ in nones)
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "isinstance" and len(node.args) == 2:
+        return ast.unparse(node.args[1]) == "object"
+    if isinstance(node, ast.Compare) and len(node.ops) == 1:
+        left, op, right = node.left, node.ops[0], node.comparators[0]
+        if isinstance(left, ast.Call) and ast.unparse(left.func) == "len":
+            return isinstance(right, ast.Constant) and ((isinstance(op, ast.GtE) and right.value == 0) or (isinstance(op, ast.Gt) and right.value == -1))
+        return isinstance(op, (ast.Eq, ast.Is)) and isinstance(left, (ast.Name, ast.Attribute)) and ast.dump(left) == ast.dump(right)
+    return False
+
+
 def _calls(node: ast.AST) -> list[ast.Call]:
     return [n for n in ast.walk(node) if isinstance(n, ast.Call)]
 
@@ -360,7 +384,7 @@ def _inspect_python(info: TestInfo, fn: ast.FunctionDef | ast.AsyncFunctionDef, 
     elif defined and not names & defined and "target" not in names:
         info.reject("no_target_call", "the test never uses anything from the reviewed file")
     elif asserts and not unittest_style and not raising and not helpers:
-        useful = [a for a in asserts if not _is_true_literal(a.test)]
+        useful = [a for a in asserts if not _cannot_fail(a.test)]
         if not useful:
             info.reject("vacuous", "every assertion is true by itself, so the test can never fail")
         elif all(isinstance(a.test, ast.Compare) and len(a.test.ops) == 1 and isinstance(a.test.ops[0], (ast.Eq, ast.Is))
@@ -409,6 +433,8 @@ CHECK_CALL = {
     "php": r"\bassert\w*\s*\(|\bthrow\b", "c": r"\bCHECK\w*\s*\(|\bthrow\b",
 }
 CHECK_CALL["typescript"], CHECK_CALL["cpp"] = CHECK_CALL["javascript"], CHECK_CALL["c"]
+ALWAYS = re.compile(r"\|\|\s*true\b|\bor\s+true\b|(?:\.length|\.size\(\)|\.size|\.count|len\([^()]*\)|count\([^()]*\))\s*>=\s*0\s*$|"
+                    r"^(?P<x>[$\w.]+)\s*={2,3}\s*(?P=x)$")
 CONSTANT = re.compile(r"^(?:true|false|!true|!false|1|0|\d+\s*==\s*\d+|([\"']).*?\1\s*==\s*\1.*?\1|(\S+)\s*===?\s*\2)$")
 
 
@@ -514,6 +540,8 @@ def _inspect_foreign(info: TestInfo, language: str, known: dict[str, Contract], 
         info.reject("no_target_call", "the test never uses anything from the reviewed file")
     elif checks and language != "go":
         def constant(head: str, args: list[str]) -> bool:
+            if args and re.search(r"(?:ok|assert|isTrue|assert_true|CHECK|assert\.ok)$", head) and ALWAYS.search(args[0].strip()):
+                return True
             if not args or any(re.search(rf"(?<![\w$]){re.escape(n)}(?![\w])", a) for a in args for n in names):
                 return False
             if re.search(r"(?:ok|assert|isTrue|assert_true|CHECK|assert\.ok)$", head):

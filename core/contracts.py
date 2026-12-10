@@ -593,6 +593,35 @@ def _clause(clause: str, b: Bound, carried: str | None) -> tuple[Case, str | Non
         if tail and not re.match(r"(?:percent|%|items?|seconds?|years?|characters?|days?|,|and\b)", tail):
             return Case(None), subj
         return Case(op(a, limit), a == limit, (subj or "",)), subj
+    flat = re.sub(r"\bzero\b", "0", text)
+    m = re.search(rf"{NUM}\s+or\s+(less|fewer|lower|below|more|greater|higher|above)\b", flat)
+    if m:                                                     # "n is zero or less", "5 or more items"
+        subj = _subject(clause, b, flat[:m.start()]) if re.search(r"[a-z]{3,}", flat[:m.start()]) else _subject("", b)
+        a = number(subj.lower() if subj and b.contract.language != "python" else subj)
+        if a is None:
+            return Case(None), subj
+        limit_at = float(m.group(1))
+        return Case(a <= limit_at if m.group(2) in ("less", "fewer", "lower", "below") else a >= limit_at, a == limit_at, (subj or "",)), subj
+    m = re.search(rf"\b(?:(not)\s+(?:in|within|between|from)|(outside|out of)|(between|within|in|from))\s+(?:the\s+)?(?:range\s+)?(?:of\s+)?"
+                  rf"{NUM}\s*(?:and|to|-|\.\.)\s*{NUM}", flat)
+    if m:                                                     # "month is not between 1 and 12", "outside 0..100"
+        subj = _subject(clause, b, flat[:m.start()])
+        a = number(subj.lower() if subj and b.contract.language != "python" else subj)
+        if a is None:
+            return Case(None), subj
+        lo, hi = float(m.group(4)), float(m.group(5))
+        return Case((lo <= a <= hi) == bool(m.group(3)), a in (lo, hi), (subj or "",)), subj
+    m = re.match(r"\s*(?:an?\s+|the\s+|any\s+)?(negative|non-positive|zero|empty)\s+(\w+)", text, re.I)
+    if m:                                                     # "raises ValueError for a negative n"
+        text = f"{m.group(2)} is {'not positive' if m.group(1).lower() == 'non-positive' else m.group(1)}"
+        clause = f"{m.group(2)} is"
+        if m.group(1).lower() == "empty" and m.group(2) not in vals:
+            text = clause = f"an empty {m.group(2)}"          # handled below: the only text or list argument
+        elif m.group(2) not in vals:
+            numeric = [k for k, v in vals.items() if isinstance(v, (int, float)) and not isinstance(v, bool)]
+            if len(numeric) != 1 or any(v is UNKNOWN for v in vals.values()):
+                return Case(None), carried
+            text, clause = text.replace(m.group(2), numeric[0], 1), f"{numeric[0]} is"
     m = re.search(r"\b(?:is|are)\s+(not\s+)?(positive|negative|zero|none|empty)\b", text, re.I)
     if m:
         subj = _subject(clause, b, text[:m.start()]) or carried
@@ -631,7 +660,8 @@ def holds(when: str, b: Bound) -> Case:
     """Evaluates "percent is greater than 100", "n is negative or over 12", "an empty list", ... for one call."""
     if not when.strip() or re.search(r"\bunless\b|\bexcept\b", when):
         return Case(None)
-    joined = re.split(r",?\s+and\s+(?!equal)", when)
+    in_range = re.search(rf"(?:between|from|range(?: of)?)\s+{NUM}\s+and\s+{NUM}", when)
+    joined = [when] if in_range else re.split(r",?\s+and\s+(?!equal)", when)
     if len(joined) > 1:
         cases, carried = [], None
         for part in joined:
@@ -641,7 +671,7 @@ def holds(when: str, b: Bound) -> Case:
             return Case(False, any(c.on_limit for c in cases), tuple(p for c in cases for p in c.params))
         return Case(True if all(c.holds for c in cases) else None)
     cases, carried = [], None
-    for part in re.split(r",?\s+or\s+(?!equal)", when):
+    for part in re.split(r",?\s+or\s+(?!equal|(?:less|fewer|lower|below|more|greater|higher|above)\b(?!\s+than))", when):
         c, carried = _clause(part, b, carried)
         cases.append(c)
     params = tuple(p for c in cases for p in c.params)

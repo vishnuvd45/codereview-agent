@@ -69,6 +69,10 @@ def test_signatures_of_other_languages(language, code, params):
     ("percent is over 100", 5, False, False), ("percent is at least 100", 100, True, True),
     ("percent is not positive", 0, True, True), ("percent is negative or over 100", 120, True, False),
     ("percent is negative or over 100", 50, False, False), ("percent exceeds the credit limit", 5, None, False),
+    ("percent is zero or less", 0, True, True), ("percent is 90 or more", 89, False, False),
+    ("percent is not between 1 and 12", 13, True, False), ("percent is not between 1 and 12", 12, False, True),
+    ("percent is outside 0..100", 101, True, False), ("a negative percent", -1, True, False),
+    ("a negative percent", 3, False, False), ("a negative value", 3, None, False), ("a non-positive percent", 0, True, True),
     ("the server is down", 5, None, False), ("", 5, None, False)])
 def test_documented_conditions_are_evaluated_or_left_open(when, percent, want, limit):
     b, _, _ = bind_text(extract(DISCOUNT)[0], ["10", str(percent)], "discount()")
@@ -93,6 +97,9 @@ def test_decide_compares_with_the_documentation_only():
     ("assert discount(10, 20, 30) == 8", "too_many_arguments"), ("assert discount() == 8", "missing_argument"),
     ("assert discount(10, rate=3) == 8", "unknown_argument"), ("discount(10)", "no_assertion"),
     ("discount(10)\n    assert True", "vacuous"), ("assert discount(10) == discount(10)", "self_comparison"),
+    ("assert discount(10) or True", "vacuous"), ("r = discount(10)\n    assert r == r", "vacuous"),
+    ("assert isinstance(discount(10), object)", "vacuous"), ("r = discount(10)\n    assert r is None or r is not None", "vacuous"),
+    ("assert len(str(discount(10))) >= 0", "vacuous"),
     ("assert 1 + 1 == 2", "no_target_call"), ("assert discount(helper()) == 2", "undefined_name"),
     ("import os\n    os.system('ls')\n    assert discount(10) == 9", "unsafe"),
     ("import subprocess\n    subprocess.run(['ls'])\n    assert discount(10) == 9", "unsafe"),
@@ -116,6 +123,16 @@ def test_invalid_tests_are_rejected_before_running(body, kind):
 def test_valid_tests_are_not_rejected(body):
     _, infos = inspect(DISCOUNT, f"def test_x():\n    {body}\n", "python")
     assert [i.problem for i in infos] == [""]
+
+
+@pytest.mark.parametrize("language,code,test", [
+    ("javascript", "function f(a) { return [a]; }", 'test("x", () => { assert.ok(f(1).length >= 0); });'),
+    ("javascript", "function f(a) { return a; }", 'test("x", () => { assert.ok(f(1) || true); });'),
+    ("ruby", "def f(a)\n  a\nend", 'test "x" do\n  r = f(1)\n  assert(r == r, "same")\nend'),
+    ("php", "<?php\nfunction f($a) { return $a; }", "test('x', function () { $r = f(1); assert_true($r === $r, 'same'); });"),
+    ("cpp", "int f(int a) { return a; }", 'TEST(x) { int r = f(1); CHECK(r == r, "same"); }')])
+def test_assertions_that_cannot_fail_in_other_languages(language, code, test):
+    assert [i.problem for i in inspect(code, test, language)[1]] == ["vacuous"]
 
 
 def test_stand_ins_and_class_members_are_understood():

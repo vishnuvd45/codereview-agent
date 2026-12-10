@@ -364,3 +364,33 @@ ready `reverse=True` fix was never tried because the 3-fix limit was used up. **
 writes the standard repair for f-string SQL into a variable + `execute(var)` (placeholders, values as parameters) and
 for `return expr / len(x)` (empty check); it runs before any model call and is validated like any patch. Fixes that
 need no model call are added on top of `FIX_MAX_FINDINGS`. Suite: 236 passed, 3 skipped.
+
+
+## 2026-12-10 · Reliability program, session 2: Phase 1 finished, Phase 2 built
+
+Session 1 had committed the test-validity benchmark and the baseline but no reliability code and no handoff. Numbers,
+denominators and known defects: [RELIABILITY_STATUS.md](RELIABILITY_STATUS.md).
+
+| Area | Change | Files |
+| --- | --- | --- |
+| Contracts | signatures, defaults, documented exceptions, examples and special cases, 9 languages; conditions such as "n is negative or over 12" are evaluated or left open | `core/contracts.py` |
+| Test validation | every generated test is checked on its own before it runs; a rejected, broken or non-compiling test no longer costs the others; unsafe tests never run; random code runs twice; new classes `ambiguous_spec` and `flaky`; no repair call while a usable test is left | `core/testvalidity.py`, `core/testcheck.py`, `core/graph.py` |
+| Test writer, judge, fix prompts | get the documented facts; the fix prompt gets the analysis, trusted tests and the rejection rules | `core/prompts.py` |
+| Defect analysis | cause, function, expected and existing behaviour, security impact; decides repair, model or abstain | `core/repairs.py` |
+| Code-written repairs | SQL parameters, division by zero, sort direction, unused imports, credentials, documented limits, resources, yaml.load, mutable defaults | `core/repairs.py` |
+| Patch rejection | forbidden changes are rejected, whoever wrote the patch | `core/patchrules.py` |
+| Fix loop | equivalent patches are not tried twice; three failures end as "unresolved, needs human review"; status `abstained` cannot be approved; required environment variables are reported and set in the sandbox | `core/fixes.py`, `core/sandbox.py`, `app/api/reviews.py`, `web/*.js` |
+| Benchmark | `repair` suite: 219 cases with hidden tests, scorer, label check | `evals/reliability/repair_*.py`, `score_repair.py` |
+
+Bugs found on the way: `return f(x)` was read as a function definition, so failing tests were not linked to findings; a bound
+LIKE parameter was reported as SQL injection; credentials on neighbouring lines were merged into one finding; wrong-arity
+errors raised inside Ruby and PHP code were called source bugs.
+
+Behaviour change: `return sum(x) / len(x)` without documentation is no longer "fixed" with a guessed `else 0`; the agent
+abstains. Tests of the old helper `deterministic_fix` were rewritten for the new rules.
+
+Label and case corrections: the dev case `pg_login` imported psycopg2, which is not installed, so it failed to load before
+and after any patch; the import was moved into a function. No label was changed.
+
+Not measured: everything that needs the Qwen models, latency, RAM, VRAM, Docker. Static benchmark unchanged against
+`84a18bd`: 44/95 planted bugs found, 13 false alarms. Suite: 416 passed, 3 skipped. Expenditure $0.

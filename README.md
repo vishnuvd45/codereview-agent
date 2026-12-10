@@ -152,9 +152,9 @@ Ollama. This constraint shaped the architecture and is treated as a feature, not
 - **Evidence model** — `confirmed` (tool or failing test), `supported` (code shows the pattern), `unverified`
   (AI only, never blocks the gate), `rejected` (shown with reason, never posted).
 - **Test sandbox** — Python, JavaScript, TypeScript, Java, Go, Ruby, PHP, C, C++; per-test 3 s timeout; generated tests
-  validated, repaired (≤ 2), and classified (`source_bug`, `invalid_test`, `environment`, `inconclusive`).
-- **Fixes** — reviewer fix first (no model call), fix agent only on failure, verified / failed / unverified with
-  per-attempt evidence and regression risk; approve / reject records a decision only.
+  validated, repaired (≤ 2), and classified (`source_bug`, `invalid_test`, `environment`, `ambiguous_spec`, `flaky`, `inconclusive`).
+- **Fixes** — standard repairs written by code first (no model call), fix agent only when needed, abstains when the right
+  behaviour is not documented; verified / failed / unverified / abstained with per-attempt evidence and regression risk; approve / reject records a decision only.
 - **Repository intelligence** — Python `ast`, tree-sitter (optional) or regex for JS/TS/Go/Java; imports, call graph,
   file-hash cache, secret-file deny-list, `REPO_CONTEXT_CHARS` budget.
 - **Providers** — Ollama (default), OpenAI-compatible, Anthropic, Gemini; fallback provider, bounded retries,

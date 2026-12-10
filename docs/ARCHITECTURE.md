@@ -59,10 +59,12 @@ The fix node runs after the critic, one fix at a time (one model at a time on a 
 | Step | What happens | Model call? |
 | --- | --- | --- |
 | Pick | up to `FIX_MAX_FINDINGS` (3) findings with status confirmed/supported, span ≤ 15 lines, not type hints or complexity; test-proven first, then severity | no |
-| Attempt 1 | the replacement already in the review (from a specialist or the critic) | no |
-| Attempts 2-3 | fix agent (role `fix`, large tier in standard/deep) with the previous attempt and its evidence | yes |
+| Analyse | `core/repairs.py`: cause, expected and existing behaviour, impact; decides standard repair, model, or **abstain** with a reason (unproven, undocumented behaviour, unsafe context) | no |
+| Attempt 1 | standard repair written by code, else the replacement already in the review | no |
+| Attempts 2-3 | fix agent (role `fix`, large tier in standard/deep) with the analysis, trusted tests, the previous attempt and its evidence; equivalent patches are not tried twice | yes |
+| Reject | `core/patchrules.py`: deleted code or returns, suppressed warnings, skipped tests, kept credentials or fallbacks, hidden errors, changed interfaces, new dependencies | no |
 | Validate | patch an in-memory copy; Python parse check; static + quality analysis before/after (new findings = regressions); generated tests re-run on the patched copy in the sandbox (passed→failed = regression) | no |
-| Verdict | **verified**: a linked `source_bug` test now passes, or the tool rule behind the finding stopped firing, and no regression; **failed**: did not apply/parse/load, regression, or the linked test still fails; **unverified**: nothing broke but nothing proved it | no |
+| Verdict | **verified**: a linked `source_bug` test now passes, or the tool rule behind the finding stopped firing, and no regression; **failed**: did not apply/parse/load, regression, or the linked test still fails; **unverified**: nothing broke but nothing proved it; **abstained**: no patch on purpose | no |
 
 Regression risk = the higher of a deterministic estimate (lines changed, signature changed) and the model's own
 estimate. Approval (`/api/reviews/{id}/fixes/{fix_id}/approve|reject`) only records a decision in the review;
@@ -133,9 +135,10 @@ Rules enforced in code:
 4. Severity is clamped per category by `core/policy.py`; CWE/OWASP come from the tool or the policy table, never from a model.
 5. Only failing tests with outcome `source_bug` are attached as proof.
 
-## 4. Test outcomes (`core/testcheck.py`)
+## 4. Test outcomes (`core/testvalidity.py`, `core/testcheck.py`)
 
-`passed`, `source_bug`, `invalid_test`, `environment`, `dependency`, `timeout`, `skipped`, `inconclusive`.
+Before running, each test is compared with the signatures and the documentation (`core/contracts.py`) and rejected on its
+own when it cannot be right. `passed`, `source_bug`, `invalid_test`, `ambiguous_spec`, `flaky`, `environment`, `dependency`, `timeout`, `skipped`, `inconclusive`.
 Deterministic classification first (where did it crash, was the error raised on purpose, was the call wrong);
 assertion failures are then judged by a model against names, docstrings and comments. A test that cannot be proven
 to fail because of the code is never used as evidence.

@@ -36,6 +36,7 @@ from core import (
     static,
     supervisor,
     testcheck,
+    testvalidity,
     verify,
 )
 from core import observability as obs
@@ -325,22 +326,23 @@ def sandbox_node(state: State, config: RunnableConfig) -> dict:
         module = state["filename"].replace("\\", "/").rsplit("/", 1)[-1].rsplit(".", 1)[0]
         log_parts, attempts = [], 0
         while True:
-            problems = []
-            if lang == "python":
-                tests_src, problems = testcheck.prepare_python(code, tests_src)
-            report = sandbox.run_tests_report(code, tests_src, state.get("repo_dir"), module, language=lang)
-            log_parts.append(f"--- attempt {attempts + 1} (exit code {report.exit_code})\n{report.log}")
-            errors = testcheck.needs_repair(report.results, problems)
+            run = testvalidity.run_validated(code, tests_src, lang, state.get("repo_dir"), module,
+                                             fixes.sort_direction_repair(code, lang))
+            log_parts.append(f"--- attempt {attempts + 1} (exit code {run.report.exit_code if run.report else 'none'})\n"
+                             f"{run.report.log if run.report else 'no test was run'}")
+            errors = run.repair_reasons
             if not errors or attempts >= MAX_TEST_REPAIRS:
                 break
             attempts += 1
-            _log(config, "tests", f"generated tests are invalid ({'; '.join(errors)[:200]}): repair {attempts}/{MAX_TEST_REPAIRS}", "warn")
+            _log(config, "tests", f"no usable generated test ({'; '.join(errors)[:200]}): repair {attempts}/{MAX_TEST_REPAIRS}", "warn")
             fixed = rt.client("tests").generate(prompts.test_repair_prompt(state["filename"], lang, code, tests_src,
                                                                            errors), TestSuite)
             tests_src = fixed.tests
-        results = report.results
-        testcheck.classify(results, code)
-        testcheck.check_contracts(results, code)
+        tests_src, results = run.tests, run.results
+        report = run.report or sandbox.SandboxReport([], sandbox.mode_for(lang), stats={"mode": sandbox.mode_for(lang)})
+        if run.rejected:
+            _log(config, "tests", f"{run.rejected} generated test(s) rejected as invalid: "
+                 + "; ".join(f"{i.name} ({i.problem})" for i in run.infos if i.problem)[:300], "warn")
         unsure = [r for r in results if r.outcome == "inconclusive"]
         if unsure and "judge" in state.get("selected", []):
             items = [(r, verify._test_body(tests_src, r.name)) for r in unsure]
@@ -351,15 +353,16 @@ def sandbox_node(state: State, config: RunnableConfig) -> dict:
             except Exception as e:  # the judge is optional; failures stay inconclusive
                 _log(config, "judge", f"test judge failed: {str(e)[:150]}", "warn")
         counts = testcheck.outcome_counts(results)
-        ran = [r for r in results if r.name not in sandbox.PHASES]
+        early = {i.name for i in run.infos if i.problem}
+        ran = [r for r in results if r.name not in sandbox.PHASES and r.name not in early]
         passed = sum(r.ok for r in ran)
-        _log(config, "sandbox", f"[{report.mode}] {sandbox.count_tests(tests_src, lang)} written · {len(ran)} ran · "
+        _log(config, "sandbox", f"[{report.mode}] {sandbox.count_tests(tests_src, lang) + len(early)} written · {len(early)} rejected · {len(ran)} ran · "
              f"{passed} passed · outcomes {counts} · exit code {report.exit_code}"
              + (f" · {attempts} repair(s)" if attempts else ""), "warn" if passed < len(ran) else "info")
         for r in results:
             if not r.ok:
                 _log(config, "sandbox", f"{r.name} [{r.outcome}]: {r.error[:160]} — {r.reason}", "warn")
-        stats = {**report.stats, "repairs": attempts, "outcomes": counts}
+        stats = {**report.stats, "repairs": attempts, "outcomes": counts, "rejected": len(early)}
         _log(config, "sandbox", f"run stats: {stats.get('duration_s')}s · collected {stats.get('collected')} · executed "
              f"{stats.get('executed')} · passed {stats.get('passed')} · failed {stats.get('failed')} · skipped "
              f"{stats.get('skipped')}" + (" · output truncated" if stats.get("output_truncated") else ""))

@@ -6,6 +6,8 @@ Before running (deterministic):
 After running:
   - every failing test gets an outcome:
       source_bug    the code under test crashed or broke a documented promise
+      ambiguous_spec  the documentation does not say what should happen for this input
+      flaky         two runs of the same test gave different results
       invalid_test  the test itself is wrong (bad call, missing name, expects behaviour the code documents otherwise)
       environment   the sandbox cannot run the file (e.g. it needs a config file or a service)
       dependency    a library is missing
@@ -106,7 +108,7 @@ def _source_line(code: str, error: str) -> str:
 # Failures caused by what the sandbox does not have (no files outside the work folder, no network, empty databases).
 # Seen on the laptop: FileNotFoundError for '/srv/app/avatars/...' was reported as a source bug.
 ENV_ERROR = re.compile(r"^(FileNotFoundError|PermissionError|IsADirectoryError|NotADirectoryError|ConnectionError|"
-                       r"ConnectionRefusedError|ConnectionResetError|TimeoutError|socket\.gaierror|gaierror|"
+                       r"ConnectionRefusedError|ConnectionResetError|TimeoutError|socket\.gaierror|gaierror|URLError|"
                        r"(?:sqlite3\.)?OperationalError: (?:no such table|unable to open database))|"
                        r"^ENOENT|^EACCES|^ECONNREFUSED|java\.io\.FileNotFoundException|no such file or directory",
                        re.I)
@@ -225,10 +227,16 @@ class Verdicts(BaseModel):
 def judge_prompt(filename: str, code: str, items: list[tuple[TestResult, str]]) -> str:
     from core.code_utils import numbered
     blocks = "\n\n".join(f"Test {t.name}\nError: {t.error}\n{body.strip()[:1200]}" for t, body in items)
+    from core.code_utils import language_of
+    from core.contracts import for_prompt
+    facts = for_prompt(code, language_of(filename))
     return f"""You judge failed tests that an AI wrote for this file. Decide for each test who is wrong.
 
 File: {filename}
 {numbered(code)}
+
+Documented facts:
+{facts or "none"}
 
 {blocks}
 
@@ -253,6 +261,15 @@ def apply_verdicts(results: list[TestResult], verdicts: Verdicts) -> None:
         r = by_name.get(v.name)
         if r and r.outcome == "inconclusive" and v.verdict in ("source_bug", "invalid_test"):
             r.outcome, r.reason = v.verdict, f"judge: {v.reason}"[:300]
+
+
+FAILURE_CLASS = {"dependency": "environment", "skipped": "inconclusive", "": "inconclusive"}
+
+
+def failure_class(outcome: str) -> str:
+    """The eight classes of the reliability program: passed, source_bug, invalid_test, ambiguous_spec, environment,
+    timeout, flaky, inconclusive. `dependency` and `skipped` are finer outcomes kept for the user interface."""
+    return FAILURE_CLASS.get(outcome, outcome)
 
 
 def outcome_counts(results: list[TestResult]) -> dict[str, int]:

@@ -251,7 +251,7 @@ def summarize(findings: list[Finding], rejected: int, tests: list[TestResult]) -
         top = [f.title for f in findings[:3]]
         text = f"{len(findings)} issues ({', '.join(parts)}). Most important: " + "; ".join(top) + "."
     bugs = [t for t in tests if t.outcome == "source_bug"]
-    bad = [t for t in tests if t.outcome in ("invalid_test", "inconclusive")]
+    bad = [t for t in tests if t.outcome in ("invalid_test", "ambiguous_spec", "flaky", "inconclusive")]
     if bugs:
         text += f" {len(bugs)} generated test{'s' if len(bugs) != 1 else ''} failed because of the code, confirming real bugs."
     if bad:

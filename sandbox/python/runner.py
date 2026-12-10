@@ -86,6 +86,27 @@ if not results:
     except Exception as e:  # noqa: BLE001
         results.append({"name": "load tests", "ok": False, "error": f"{type(e).__name__}: {e}", "kind": "test-error"})
 
+def explain_not_raised(exc, tree, frame, lineno):
+    """For "DID NOT RAISE": what the call inside `with pytest.raises(...)` returned instead."""
+    import ast
+    if "DID NOT RAISE" not in str(exc):
+        return ""
+    node = next((n for n in ast.walk(tree) if isinstance(n, ast.With) and n.lineno <= lineno <= (n.end_lineno or n.lineno)), None)
+    if node is None or not isinstance(node.body[-1], (ast.Expr, ast.Assign)):
+        return ""
+    out = {}
+
+    def evaluate():
+        try:
+            out["v"] = eval(compile(ast.Expression(node.body[-1].value), "tests_gen.py", "eval"), frame.f_globals, frame.f_locals)  # noqa: S307 - re-evaluates the test's own call inside the sandbox
+        except BaseException:  # noqa: BLE001
+            pass
+    t = threading.Thread(target=evaluate, daemon=True)
+    t.start()
+    t.join(1)
+    return f" [returned: {repr(out['v'])[:150]}]" if "v" in out else ""
+
+
 def explain_assert(exc, tests_source):
     """For a failed `assert a == b`, the values both sides evaluated to (like pytest's assertion rewriting).
     Without them the test judge has to guess why a test failed (laptop: it called a test that caught a real
@@ -103,7 +124,9 @@ def explain_assert(exc, tests_source):
     except SyntaxError:
         return ""
     node = next((n for n in ast.walk(tree) if isinstance(n, ast.Assert) and n.lineno <= lineno <= (n.end_lineno or n.lineno)), None)
-    if node is None or not isinstance(node.test, ast.Compare) or len(node.test.ops) != 1:
+    if node is None:
+        return explain_not_raised(exc, tree, frame, lineno)
+    if not isinstance(node.test, ast.Compare) or len(node.test.ops) != 1:
         return ""
     sides = [node.test.left, node.test.comparators[0]]
     out = {}
@@ -156,7 +179,7 @@ for name, fn in list(namespace.items()):
         e = box.get("exc")
         if type(e).__name__ in ("SkipTest", "Skipped"):  # unittest.SkipTest / pytest.skip()
             results.append({"name": name, "ok": True, "error": f"skipped: {e}"[:200]})
-        elif isinstance(e, AssertionError):
+        elif isinstance(e, AssertionError) or "DID NOT RAISE" in str(e):   # pytest's Failed is not an AssertionError
             detail = explain_assert(e, TESTS_SOURCE)
             results.append({"name": name, "ok": False,
                             "error": ("AssertionError: " + (str(e) or "assert failed") + detail)[:500]})

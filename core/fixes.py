@@ -63,6 +63,17 @@ def apply_patch(code: str, line: int, end_line: int, replacement: str) -> str:
     return "\n".join(new) + "\n"
 
 
+def sort_direction_repair(code: str, language: str) -> str:
+    """The file with only the proven sort-direction defects corrected ("" when there are none). Needs no test and no
+    model: the rule compares the function's name/docstring with its own sorted() call."""
+    if language != "python":
+        return ""
+    found = [f for f in static.sort_direction(code) if f.fix]
+    for f in found:
+        code = apply_patch(code, f.line, f.end_line, f.fix)
+    return code if found else ""
+
+
 def unified_diff(filename: str, before: str, after: str) -> str:
     name = filename.replace("\\", "/")
     return "".join(difflib.unified_diff(before.splitlines(keepends=True), after.splitlines(keepends=True),

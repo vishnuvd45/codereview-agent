@@ -137,7 +137,12 @@ An exception thrown in a test counts as a failure.""",
 
 
 def test_writer_prompt(filename: str, language: str, code: str, plan: Plan | None) -> str:
+    from core.contracts import for_prompt
     notes = plan.focus.tests if plan else ""
+    facts = for_prompt(code, language)
+    facts_block = f"""Facts taken from the signatures and documentation (a test that contradicts them is thrown away):
+{facts}
+""" if facts else ""
     return f"""You are the test writer in a multi-agent code review.
 Write 4 to 6 small tests that check the behaviour this code SHOULD have (what a careful developer intends,
 judging from names, comments, docstrings and context), especially edge cases.
@@ -145,6 +150,7 @@ Planner notes: {notes or "none"}
 
 {file_block(filename, language, code)}
 
+{facts_block}
 Test format ({language}):
 {TEST_FORMATS[language]}
 
@@ -154,6 +160,12 @@ Rules:
 - No network and no reading input from the user. Do not read files the code did not create.
 - Each test must finish in under 1 second.
 - Only assert behaviour you are sure is intended, so a failing test means a real bug.
+- Call functions with exactly the parameters listed. A default value applies when you leave the argument out: top(items)
+  with n=3 returns up to 3 items, not 1. Use small numbers and work out the expected value step by step.
+- Expect an exception only where the documentation or an obvious rule requires it, and expect the documented type.
+- If the documentation does not say what happens for an input, do not test that input.
+- No random values, no shell commands, no deleting of files, no try/except around an assert. Every test needs an assert
+  that could fail.
 
 Answer with JSON: {{"tests": "<test source code>"}}"""
 
@@ -194,7 +206,7 @@ def critic_prompt(filename: str, language: str, code: str, raw: Sequence[Finding
 Facts from static analysis tools (always true; they are added to the review automatically, so do not
 repeat them, but use them to judge the AI findings): {fact_json}
 Raw findings from the AI specialists: {raw_json}
-Failing sandbox tests ({sandbox_note} sandbox; outcome source_bug = proven bug, invalid_test = the test was wrong): {test_json}
+Failing sandbox tests ({sandbox_note} sandbox; outcome source_bug = proven bug, invalid_test = the test was wrong, ambiguous_spec = undocumented case): {test_json}
 
 Rules:
 - Check every finding against the code. Keep only findings that are real, specific and correct.
@@ -206,7 +218,7 @@ Rules:
 - Do NOT remove a real problem because it is minor or "fixable": give it severity low instead.
 - Performance problems are valid findings (agent "Performance"). Keep real ones.
 - A test with outcome source_bug is strong evidence: put it in the evidence of the matching finding.
-- Tests with any other outcome (invalid_test, inconclusive, dependency, environment) are NOT evidence of a bug.
+- Tests with any other outcome (invalid_test, ambiguous_spec, flaky, inconclusive, dependency, environment) are NOT evidence of a bug.
 - evidence: concrete proof (the code fragment, the failing test and its error, or where bad input comes from).
 - fix: ONLY the replacement code for lines line..end_line with correct indentation (no explanations), or "".
 - Keep the line numbers from the code listing and copy the problem line into "quote". At most 10 kept findings.

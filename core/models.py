@@ -111,9 +111,13 @@ class TestResult(BaseModel):
     name: str
     ok: bool
     error: str = ""
-    # passed | source_bug | invalid_test | environment | dependency | timeout | skipped | inconclusive
+    # passed | source_bug | invalid_test | ambiguous_spec | environment | dependency | timeout | flaky | skipped | inconclusive
     outcome: str = ""
     reason: str = ""
+    # structured facts about the test (core/testvalidity.py)
+    target: str = ""        # functions of the reviewed file it calls
+    expects: str = ""       # value | exception | mixed
+    basis: str = ""         # documented | undocumented | not decided | rejected before running
 
 
 class FixSuggestion(BaseModel):

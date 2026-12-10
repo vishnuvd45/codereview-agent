@@ -57,7 +57,16 @@ def baseline_layer(case: Case) -> dict[str, tuple[str, str]]:
 
 
 def current_layer(case: Case) -> dict[str, tuple[str, str]]:
-    return baseline_layer(case)
+    """What core/graph.py does with generated tests, without a model (no repair call, no judge)."""
+    from core import fixes, testcheck, testvalidity
+    run = testvalidity.run_validated(case.code, case.tests, case.language, None, _module(case),
+                                     fixes.sort_direction_repair(case.code, case.language))
+    early = {i.name for i in run.infos if i.problem and i.problem != "does_not_compile"}
+    out = {r.name: (testcheck.failure_class(r.outcome), "before" if r.name in early else "after") for r in run.results}
+    if any(r.name in testcheck.PHASES for r in run.results):
+        phase = next(r for r in run.results if r.name in testcheck.PHASES)
+        out |= {x.name: (testcheck.failure_class(phase.outcome), "after") for x in case.labels if x.name not in out}
+    return out
 
 
 LAYERS: dict[str, Callable] = {"baseline": baseline_layer, "current": current_layer}

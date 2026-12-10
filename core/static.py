@@ -522,6 +522,16 @@ WANTS_LARGEST = re.compile(r"(?i)\b(most|largest|biggest|highest|greatest|top|be
 WANTS_SMALLEST = re.compile(r"(?i)\b(least|smallest|lowest|fewest|minimum|min|cheapest|shortest|oldest|earliest|worst)\b")
 
 
+def sort_direction(code: str) -> list[Finding]:
+    """The sort-direction rule alone (fast: no external tool)."""
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return []
+    funcs = [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+    return _sort_direction(funcs, code.split("\n"))
+
+
 def _sort_direction(funcs: list, lines: list[str]) -> list[Finding]:
     """A function that promises the largest items (name or docstring: 'top', 'most', 'highest') but sorts ascending
     and keeps the first n, or the reverse. Laptop run 2026-12-09: no agent saw that top_customers() returns the

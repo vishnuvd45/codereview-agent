@@ -95,7 +95,7 @@ textarea.ed{display:block;width:100%;min-height:420px;resize:vertical;border:0;b
 .badge{display:inline-flex;align-items:center;height:22px;padding:0 8px;border-radius:6px;font-size:12px;border:1px solid var(--line);color:var(--mute);white-space:nowrap}
 .badge.confirmed{border-color:var(--sky);color:var(--sky)}.badge.supported{color:#d6e6f8}.badge.unverified{border-style:dashed}
 .oc{display:inline-flex;height:20px;align-items:center;padding:0 7px;border-radius:6px;font-size:11.5px;font-weight:700;margin-left:6px;background:#163a5f;color:var(--mute)}
-.oc.source_bug{background:#2a1430;color:var(--pink)}.oc.invalid_test,.oc.inconclusive{background:#2e2a1a;color:var(--amber)}
+.oc.source_bug{background:#2a1430;color:var(--pink)}.oc.invalid_test,.oc.ambiguous_spec,.oc.flaky,.oc.inconclusive{background:#2e2a1a;color:var(--amber)}
 .tp .tr{grid-column:2;font-size:12px;color:var(--dim)}
 .cmt{font-weight:700;font-size:15px}.cmw{font-size:13px;color:var(--dim)}
 .cmb{padding:8px 14px 14px;display:flex;flex-direction:column;gap:10px}

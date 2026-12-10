@@ -363,7 +363,9 @@ def test_bound_parameters_are_not_reported_as_sql_injection():
     ok = 'def f(db, t):\n    return db.execute("SELECT a FROM t WHERE a LIKE ?", (f"%{t}%",)).fetchall()\n'
     assert not [f for f in static_analyze("a.py", "python", ok)[0] if "sql" in f.title.lower()]
     for bad in ('db.execute("SELECT a FROM t WHERE a = " + x, ())', 'db.execute(f"SELECT a FROM t WHERE a = {x}", ())', 'db.execute("SELECT a FROM t WHERE a = %s" % x)',
-                'q("SELECT a FROM t", "SELECT b FROM u WHERE a = " + x)', "db.query(`SELECT a FROM t WHERE a = ${x}`, [])"):
+                'q("SELECT a FROM t", "SELECT b FROM u WHERE a = " + x)', "db.query(`SELECT a FROM t WHERE a = ${x}`, [])",
+                "query := fmt.Sprintf(\"SELECT a FROM t WHERE a = '%s'\", name)", "String q = String.format(\"SELECT a FROM t WHERE a = %s\", x);",
+                "    \"SELECT a FROM t WHERE a = '%s'\", name)", "db.execute(\"SELECT a FROM t WHERE a = '%s'\", (x + y))"):
         assert not _sql_text_is_fixed(bad), bad
 
 
@@ -376,3 +378,92 @@ def test_neighbouring_credentials_are_two_findings():
 def test_return_of_a_call_is_not_a_function_definition():
     code = "def rate(a, b):\n    x = 1\n    return round(a / b, 2)\n"
     assert verify._functions(code)["rate"] == (1, 4) and "round" not in verify._functions(code)
+
+
+# ---------------- lessons of the second development set: context decides ----------------
+
+def test_no_repair_when_the_documented_case_is_already_handled():
+    code = ('def unit_price(total, quantity):\n    """Price per unit. If total is 0 the result is 0.0."""\n    if total == 0:\n        return 0.0\n'
+            "    return total / quantity\n")
+    assert analyze(code, "return total", "Division by zero when quantity is 0").decision == "abstain"
+
+
+def test_no_none_when_a_caller_formats_the_result():
+    code = ('def mean(xs):\n    """Mean of xs, or None for an empty list."""\n    return sum(xs) / len(xs)\n\n\n'
+            'def show(xs):\n    return f"{mean(xs):.1f}"\n')
+    a = analyze(code, "return sum", "Division by zero on empty input")
+    assert a.decision == "abstain" and "caller" in a.reason
+
+
+@pytest.mark.parametrize("doc", ["Return the highest bids in ascending order.", "The n highest bids, smallest first."])
+def test_contradicting_order_is_neither_reported_nor_repaired(doc):
+    from core import static
+    code = f'def highest(bids, n=3):\n    """{doc}"""\n    return sorted(bids)[:n]\n'
+    assert static.sort_direction(code) == []
+    assert analyze(code, "return sorted", "Sort order is the opposite of what the function promises").decision == "abstain"
+
+
+def test_list_sort_and_heapq_follow_the_documentation():
+    code = 'def board(rows, n):\n    """Rows with the highest points first."""\n    rows.sort(key=lambda r: r[1])\n    return rows[:n]\n'
+    assert "rows.sort(key=lambda r: r[1], reverse=True)" in patched(code, "rows.sort", "Sort order is the opposite of what the function promises")
+    code = 'import heapq\n\n\ndef offers(xs, n):\n    """The n cheapest offers."""\n    return heapq.nlargest(n, xs)\n'
+    assert "heapq.nsmallest(n, xs)" in patched(code, "heapq.nlargest", "Wrong order of results")
+    ties = 'def q(ts):\n    """Highest priority first, then by name."""\n    return sorted(ts, key=lambda t: (t.p, t.name))\n'
+    assert analyze(ties, "return sorted", "Wrong order of results").decision == "model"
+
+
+@pytest.mark.parametrize("code,at", [
+    ('from fractions import Fraction\n\n__all__ = ["Fraction"]\n', "import Fraction"),
+    ('import datetime\n\n\ndef f(d):\n    """\n    >>> f(datetime.date(2026, 1, 1))\n    1\n    """\n    return 1\n', "import datetime"),
+    ("from typing import Optional\n\n\ndef f(x):\n    # type: (Optional[int]) -> int\n    return 1\n", "import Optional"),
+    ("from decimal import InvalidOperation\n\n# InvalidOperation is imported from here by api/errors.py\nX = 1\n", "import InvalidOperation")])
+def test_imports_used_outside_the_syntax_tree_stay(code, at):
+    name = at.split()[-1]
+    assert analyze(code, at, f"Unused import '{name}'").decision == "abstain"
+
+
+@pytest.mark.parametrize("code,at", [
+    ('LICENCE_PUBLIC_KEY = "MCowBQYDK2VwAyEAq7Zt0Yh3mJx9"\n', "LICENCE"),
+    ('from enum import Enum\n\n\nclass Token(Enum):\n    RESET_PASSWORD = "K7-reset-9931"\n', "RESET"),
+    ('import os\n\n# only for local development, docker-compose uses the same value\nDB_PASSWORD = os.getenv("DB_PASSWORD", "pg-local-1")\n', "DB_PASSWORD = ")])
+def test_values_that_are_public_on_purpose_stay(code, at):
+    assert analyze(code, at, "Hardcoded secret").decision == "abstain"
+
+
+def test_or_fallback_is_removed():
+    code = 'import os\n\nAPI_KEY = os.environ.get("API_KEY") or "k7Fq29xLm4Tz8QwP"\n'
+    assert 'API_KEY = os.environ["API_KEY"]\n' in patched(code, "API_KEY = ", "Hardcoded secret")
+
+
+def test_documented_number_and_constant_must_agree():
+    code = 'MAX = 8\n\n\ndef f(n):\n    """Reserve for 1 to 10 guests."""\n    if n < 1 or n > MAX:\n        raise ValueError("n")\n    return n\n'
+    a = analyze(code, "if n < 1", "Documented limit is not respected")
+    assert a.decision == "abstain" and "disagree" in a.reason
+
+
+@pytest.mark.parametrize("doc,body,at,want", [
+    ("n must be between 1 and 99, otherwise ValueError.", "    if n < 1:\n        raise ValueError('n')\n    return n\n", "if n < 1", "if n < 1 or n > 99:"),
+    ("True if n is 0 to 100 inclusive.", "    return 0 < n < 100\n", "return 0", "return 0 <= n <= 100"),
+    ("One entry per month from 1 to n inclusive.", "    return [m for m in range(1, n)]\n", "range(1", "range(1, n + 1)")])
+def test_documented_ranges(doc, body, at, want):
+    assert want in patched(f'def f(n):\n    """{doc}"""\n{body}', at, "Off-by-one: limit is not respected")
+
+
+def test_every_resource_of_the_function_is_closed():
+    code = 'def copy(a, b):\n    src = open(a)\n    dst = open(b, "w")\n    for line in src:\n        dst.write(line)\n    return 1\n'
+    out = patched(code, "dst = open", "Files are opened but never closed")
+    assert "with open(a) as src:" in out and 'with open(b, "w") as dst:' in out
+
+
+def test_mutable_default_is_created_per_call_but_a_cache_is_left_alone():
+    code = "def f(x, seen=[]):\n    seen.append(x)\n    return seen\n"
+    assert "def f(x, seen=None):\n    if seen is None:\n        seen = []\n" in patched(code, "def f", "Mutable default argument")
+    assert analyze(code.replace("seen", "cache"), "def f", "Mutable default argument").decision == "abstain"
+
+
+def test_a_documented_repair_is_proven_by_an_independent_failing_test():
+    code = 'def board(rows, n):\n    """Rows with the highest points first."""\n    rows = list(rows)\n    rows.sort()\n    return rows[:n]\n'
+    f = finding(code, "rows.sort", "Sort order is the opposite of what the function promises", agent="Static: rules")
+    fx = propose(code, f, "def test_board():\n    assert board([1, 9, 5], 2) == [9, 5]\n")
+    assert fx.status == "verified" and "test_board" in fx.verified_by
+    assert propose(code, f).status == "unverified"                        # without the test nothing proves it

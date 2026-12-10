@@ -1,5 +1,5 @@
 """Writes cases/{test_validity,repair}/{dev,holdout}.jsonl from the case definitions.   python -m evals.reliability.build_cases"""
-from evals.reliability import families_dev, families_holdout, repair_defs, repair_dev, repair_holdout
+from evals.reliability import families_dev, families_holdout, repair_defs, repair_dev, repair_dev2, repair_holdout
 from evals.reliability.defs import build
 from evals.reliability.schema import check_set, dump, path_of
 
@@ -9,7 +9,7 @@ def all_cases() -> dict[str, list]:
 
 
 def repair_cases() -> dict[str, list]:
-    return {"dev": repair_defs.build(repair_dev.REPAIRS, "dev"), "holdout": repair_defs.build(repair_holdout.REPAIRS, "holdout")}
+    return {"dev": repair_defs.build(repair_dev.REPAIRS + repair_dev2.REPAIRS, "dev"), "holdout": repair_defs.build(repair_holdout.REPAIRS, "holdout")}
 
 
 def main() -> None:

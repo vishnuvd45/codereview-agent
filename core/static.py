@@ -314,14 +314,15 @@ def _code_match(rx: re.Pattern, line: str) -> re.Match | None:
 
 
 PLAIN_LITERAL = r"""(?<![\w"'])[rRuU]?(?:"[^"\\\n]*"|'[^'\\\n]*')"""
-FIXED_SQL_CALL = re.compile(rf"""\(\s*((?:{PLAIN_LITERAL}\s*)+)([,)])""")
+FIXED_SQL_CALL = re.compile(rf"""(?:\.(?:execute|executemany|query|raw|read_sql\w*|fetch\w*)\(|^)\s*((?:{PLAIN_LITERAL}\s*)+),\s*(?P<params>[(\[])""")
 
 
 def _sql_text_is_fixed(line: str) -> bool:
-    """execute("... WHERE name LIKE ?", (f"%{text}%",)): the SQL text is a plain literal that ends at the comma, so the
-    value built behind it is a bound parameter. Anything else (f-string, +, %, .format, `${}`) is not fixed."""
+    """cur.execute("... WHERE name LIKE ?", (f"%{text}%",)): the SQL text is a plain literal, passed to a query method and
+    followed by a parameter list, so the value built behind it is bound. Anything else is not fixed: f-strings, +, %,
+    .format, `${}` and formatting functions such as fmt.Sprintf("... '%s'", name)."""
     m = FIXED_SQL_CALL.search(line)
-    if not m or m.group(2) != "," or not SQL_KW.search(m.group(1)) or re.search(r"\$\{|\$\w", m.group(1)):
+    if not m or not SQL_KW.search(m.group(1)) or re.search(r"\$\{|\$\w|['\"]%[sdvq]['\"]|%[dvq]", m.group(1)[1:-1]):
         return False
     return not SQL_KW.search(line[:m.start(1)] + line[m.end(1):])
 
@@ -535,6 +536,11 @@ WANTS_LARGEST = re.compile(r"(?i)\b(most|largest|biggest|highest|greatest|top|be
 WANTS_SMALLEST = re.compile(r"(?i)\b(least|smallest|lowest|fewest|minimum|min|cheapest|shortest|oldest|earliest|worst)\b")
 
 
+# words that put the other end first, by "wants the largest"
+OPPOSITE_ORDER = {True: r"(?i)\bascending\b|\b(?:smallest|lowest|least|fewest|oldest|earliest|cheapest|shortest|worst)\b[^.;,]{0,30}\bfirst\b",
+                  False: r"(?i)\bdescending\b|\b(?:largest|highest|most|biggest|newest|latest|longest|best)\b[^.;,]{0,30}\bfirst\b"}
+
+
 def sort_direction(code: str) -> list[Finding]:
     """The sort-direction rule alone (fast: no external tool)."""
     try:
@@ -557,6 +563,8 @@ def _sort_direction(funcs: list, lines: list[str]) -> list[Finding]:
         want_small = bool(WANTS_SMALLEST.search(promise))
         if want_large == want_small:
             continue                                   # no promise, or both words: nothing to compare against
+        if re.search(OPPOSITE_ORDER[want_large], f"{promise} {doc}"):
+            continue                                   # "the highest bids, smallest first": the promise is not clear
         for call in ast.walk(fn):
             if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id == "sorted"):
                 continue

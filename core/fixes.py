@@ -198,6 +198,17 @@ def combine_risk(*risks: str) -> str:
     return max((r for r in risks if r in RISK_ORDER), key=RISK_ORDER.get, default="medium")
 
 
+def _independent_tests(fixed: list[str], before: list[TestResult], finding: Finding, code: str, language: str) -> list[str]:
+    """Tests of the finding's function that nobody could judge (no documentation parsed, no judge) and that a documented
+    repair turned from failing to passing. Tests known to be invalid, ambiguous or flaky do not count."""
+    if language != "python":
+        return []
+    from core import verify
+    inside = [n for n, (a, b) in verify._functions(code).items() if a <= finding.line <= b]
+    by = {t.name: t for t in before}
+    return [n for n in fixed if by[n].outcome in ("inconclusive", "source_bug") and any(re.search(rf"(?:^|[.\s]){re.escape(i)}\b", by[n].target) for i in inside)]
+
+
 # ---------------- validation ----------------
 
 STAND_IN = "stand-in-value-set-by-the-sandbox"
@@ -273,6 +284,9 @@ def validate(*, filename: str, language: str, code: str, finding: Finding, repla
         chk.verdict = "failed"
     elif proved_by_test or chk.target_resolved:
         chk.verdict = "verified"
+    elif source == "rule" and (agreed := _independent_tests(chk.fixed_tests, tests_before, finding, code, language)):
+        # the repair was derived from the documentation, the test was written without knowing it, and both agree
+        chk.verdict, chk.proof = "verified", f"tests that failed before pass now: {', '.join(agreed)}"
     elif gone := repairs.defect_gone(finding, code, patched, language):
         chk.verdict, chk.proof = "verified", gone
     else:

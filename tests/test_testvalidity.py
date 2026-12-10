@@ -298,3 +298,19 @@ def test_evaluate_has_limits():
     assert contracts.evaluate(ast.parse("'a' * 10**9", mode="eval").body) is contracts.UNKNOWN
     assert contracts.evaluate(ast.parse("list(range(3))", mode="eval").body) == [0, 1, 2]
     assert contracts.evaluate(ast.parse("open('x')", mode="eval").body) is contracts.UNKNOWN
+
+
+def test_expected_exception_belongs_to_the_method_not_to_the_constructor():
+    code = ('class Cart:\n    def put(self, n):\n        """Add n items.\n\n        n must be between 1 and 99, otherwise ValueError.\n        """\n'
+            "        return n\n")
+    run = run_validated(code, "def test_x():\n    with pytest.raises(ValueError):\n        Cart().put(100)\n", "python")
+    assert run.results[0].outcome == "source_bug" and run.results[0].target == "Cart.put"
+
+
+@pytest.mark.parametrize("doc,value,when", [
+    ("Mean, or ``None`` if *xs* is empty", None, "xs is empty"), ("If there are no samples, returns None.", None, "there are no samples"),
+    ("An empty basket costs 0.", 0, "An empty basket"), ("None until the first value arrives.", None, "until the first value arrives"),
+    ("float: the ratio, 0.0 when total is 0.", 0.0, "total is 0")])
+def test_special_cases_in_many_phrasings(doc, value, when):
+    [c] = extract(f'def f(xs):\n    """Do it.\n\n    {doc}\n    """\n')
+    assert (value, when) in [(s.value, s.when) for s in c.specials]

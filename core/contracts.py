@@ -113,6 +113,8 @@ def _raises(doc: str) -> list[Raise]:
     if section:                                              # Google / NumPy style section
         for m in re.finditer(r"(?m)^\s*(\w+(?:Error|Exception))\s*:?\s*\n?\s*(?:if|when|for)?\s+([^\n]*)", section.group(1)):
             out.append(Raise(m.group(1), m.group(2).strip().rstrip(".")))
+    for m in MUST_ELSE.finditer(flat):
+        out.append(Raise(m.group(3), f"{m.group(1)} is not {m.group(2)}"))
     if not out:
         for m in RAISE_SENTENCE.finditer(flat):
             if re.search(r"(?:Error|Exception)$", m.group(1)):
@@ -120,13 +122,24 @@ def _raises(doc: str) -> list[Raise]:
     return out
 
 
+MUST_ELSE = re.compile(r"`?(\w+)`?\s+(?:must|has to|needs to|should) be\s+([^.;]+?)[,;]?\s+(?:otherwise|or else|else)\s+(?:an?\s+|raises?\s+)?`?(\w+(?:Error|Exception))`?")
+SPECIAL_IF_FIRST = re.compile(rf"\b(?:If|When)\s+([^.;]+?),?\s+(?:(?:it|this|the (?:function|method|\w+))\s+)?(?:returns?|gives?|yields?|is reported as|is)\s+({VALUE})(?=[\s.,;]|$)")
+SPECIAL_IF_LAST = re.compile(rf"(?<![\w.-])({VALUE})\s+(?:if\s+|when\s+|(?=until\s))([^.;,)]+)", re.I)
+SPECIAL_EMPTY = re.compile(rf"(?:^|[.;]\s+)((?:An? empty|No|Zero)\s+\w+)\s+(?:costs?|counts?(?: as)?|means?|has|have|stays?|scores?|is|are)\s+(?:a \w+ of\s+)?({VALUE})(?=[\s.,;]|$)")
+
+
 def _specials(doc: str) -> list[Special]:
     text = re.sub(r"(?m)^\s*(?:>>>.*(?:\n(?!\s*\n).*)?)", "", doc)
+    text = re.sub(r"``?([^`\n]+)``?|(?<!\w)\*(\w+)\*(?!\w)", lambda m: m.group(1) or m.group(2), text)      # reST / Markdown marks
     flat = re.sub(r"[ \t]*\n[ \t]*(?=\S)", " ", text)
     out = [Special(_value(m.group(1)), m.group(2).strip()) for m in SPECIAL_OR.finditer(flat)]
     out += [Special(_value(m.group(2)), m.group(1).strip()) for m in SPECIAL_GIVES.finditer(flat)]
     out += [Special(_value(m.group(1)), m.group(2).strip()) for m in SPECIAL_RETURNS.finditer(flat)
             if not isinstance(_value(m.group(1)), bool)]
+    out += [Special(_value(m.group(2)), m.group(1).strip()) for m in [*SPECIAL_IF_FIRST.finditer(flat), *SPECIAL_EMPTY.finditer(flat)]]
+    out += [Special(_value(m.group(1)), m.group(2).strip()) for m in SPECIAL_IF_LAST.finditer(flat) if not isinstance(_value(m.group(1)), bool)]
+    seen: set[tuple[str, str]] = set()
+    out = [x for x in out if (repr(x.value), x.when) not in seen and not seen.add((repr(x.value), x.when))]  # type: ignore[func-returns-value]
     return out
 
 

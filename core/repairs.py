@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from core import contracts
-from core.contracts import UNKNOWN, Bound, Contract
+from core.contracts import UNKNOWN, Contract
 from core.models import Finding
 
 FunctionNode = ast.FunctionDef | ast.AsyncFunctionDef
@@ -136,6 +136,23 @@ class Source:
             return any(t.type == tokenize.COMMENT for t in tokenize.generate_tokens(io.StringIO("(" + self.code[a:b] + ")").readline))
         except (tokenize.TokenError, SyntaxError, IndentationError):
             return True
+
+
+ON_PURPOSE = re.compile(r"(?i)\b(?:intentional\w*|on purpose|deliberate\w*|by design)\b")
+
+
+def documentation(src: Source, fn: FunctionNode | None, contract: Contract | None) -> str:
+    """Everything that documents the function: docstring, comment above it, docstring of its class."""
+    if fn is None:
+        return ""
+    out = [contract.doc if contract else ast.get_docstring(fn) or ""]
+    ln = min([fn.lineno, *(d.lineno for d in fn.decorator_list)]) - 1
+    above: list[str] = []
+    while ln > 0 and src.lines[ln - 1].lstrip().startswith("#"):
+        above.insert(0, src.lines[ln - 1].lstrip().lstrip("# "))
+        ln -= 1
+    owner = src.parents.get(fn)
+    return "\n".join([*out, " ".join(above), (ast.get_docstring(owner) or "") if isinstance(owner, ast.ClassDef) else ""]).strip()
 
 
 def overlaps(node: ast.AST, f: Finding) -> bool:
@@ -441,73 +458,132 @@ def repair_sql(src: Source, f: Finding, contract: Contract | None, repo_dir: str
 
 # ---------------- division by zero ----------------
 
-def _documented_zero(c: Contract, param: str, empty: bool) -> tuple[str, str] | None:
-    """(statement, quoted documentation) for the documented empty / zero case."""
-    for probe in ([], "", 0):
-        if empty == (probe == 0 and probe is not False and not isinstance(probe, (list, str))):
-            continue
-        values: dict[str, object] = {p.name: UNKNOWN for p in c.params}
-        values[param] = probe
-        if len(c.params) > 1:                          # the other arguments are ordinary values
-            values.update({p.name: (1 if not empty else UNKNOWN) for p in c.params if p.name != param})
-        b = Bound(c, values, {param})
-        for r in c.raises:
-            if contracts.holds(r.when, b).holds:
-                if r.type == "ZeroDivisionError":
-                    raise Unsafe(f"the documentation of {c.label}() promises ZeroDivisionError for this input")
-                text = f"{param} must not be {'empty' if empty else 'zero'}"
-                return f'raise {r.type}("{text}")', f"{r.type} if {r.when}"
-        for s in c.specials:
-            case = contracts.holds(s.when, b)
-            only = Bound(Contract(c.name, [p for p in c.params if p.name == param]), {param: probe}, {param})
-            if case.holds or (param in s.when or len(c.params) == 1 or empty) and contracts.holds(s.when, only).holds:
-                return f"return {s.value!r}", f"{s.value!r} for \"{s.when}\""
-    return None
+ZERO_CASE = re.compile(r"(?i)\b(?:no|empty|zero|0(?:\.0)?|nothing|nobody|none|without|until|equals?|equal to)\b")
+PURE_CALLS = {"len", "sum", "abs", "max", "min", "float", "int", "round"}
+
+
+def _documented_zero(src: Source, c: Contract, text: str, divisor: str) -> tuple[str, str] | None:
+    """(statement, quoted documentation) for the documented empty / zero case; None when the documentation is silent."""
+    found: dict[str, str] = {}
+    raises, specials = contracts._raises(text), contracts._specials(text)
+    for r in raises:
+        if ZERO_CASE.search(r.when) and not re.search(r"(?i)negative|differ|greater|less|than|between|outside", r.when):
+            if r.type == "ZeroDivisionError":
+                raise Unsafe(f"the documentation of {c.label}() promises ZeroDivisionError for this input")
+            if not _type_known(src, r.type):
+                raise Unsafe(f"the documented exception {r.type} is not defined in this file", ask=False)
+            found[f'raise {r.type}("{_plain_reason(r.when)}")'] = f"{r.type} if {r.when}"
+    for x in specials:
+        if ZERO_CASE.search(x.when):
+            found[f"return {x.value!r}"] = f"{x.value!r} for \"{x.when}\""
+    for m in re.finditer(r"\b([A-Z][A-Z0-9_]{2,})\s+(?:is returned\s+)?(?:if|when)\s+([^.;]+)|returns?\s+([A-Z][A-Z0-9_]{2,})\s+(?:if|when|for)\s+([^.;]+)", re.sub("[`*]", "", text)):
+        name, when = m.group(1) or m.group(3), m.group(2) or m.group(4)
+        if ZERO_CASE.search(when) and _type_known(src, name):
+            found[f"return {name}"] = f"{name} for \"{' '.join(when.split())}\""
+    if not found:
+        return None
+    if len(found) > 1:
+        raise Unsafe("the documentation describes more than one special case; which one applies here is not clear", ask=False)
+    return next(iter(found.items()))
+
+
+def _plain_reason(when: str) -> str:
+    return re.sub(r"[\"\\`*]", "", " ".join(when.split()))[:80]
+
+
+def _guarded(fn: FunctionNode, statement: str) -> bool:
+    """The function already handles a case with exactly this result."""
+    want = ast.unparse(ast.parse(statement).body[0]).split("(")[0]
+    return any(isinstance(n, ast.If) and n.body and isinstance(n.body[-1], (ast.Return, ast.Raise)) and ast.unparse(n.body[-1]).split("(")[0] == want
+               and re.match(r"not |len\(|.* == 0|.* is None", ast.unparse(n.test)) for n in ast.walk(fn))
 
 
 def repair_division(src: Source, f: Finding, contract: Contract | None, trusted: dict[str, object]) -> Analysis:
     fn = src.function_at(f.line)
     if fn is None or contract is None:
         raise Unsafe("the division is not inside a function", ask=False)
-    div = next((n for n in ast.walk(fn) if isinstance(n, (ast.BinOp, ast.AugAssign)) and isinstance(n.op, (ast.Div, ast.FloorDiv, ast.Mod))
-                and overlaps(n, f) and not isinstance(n.right if isinstance(n, ast.BinOp) else n.value, ast.Constant)), None)
-    if div is None:
+    text = documentation(src, fn, contract)
+    bottom = None
+    for n in ast.walk(fn):
+        if isinstance(n, (ast.BinOp, ast.AugAssign)) and isinstance(n.op, (ast.Div, ast.FloorDiv, ast.Mod)) and overlaps(n, f):
+            under = n.right if isinstance(n, ast.BinOp) else n.value
+            if not isinstance(under, ast.Constant) and not (isinstance(n, ast.BinOp) and isinstance(n.left, (ast.Constant, ast.JoinedStr))
+                                                            and isinstance(getattr(n.left, "value", ""), str) and isinstance(n.op, ast.Mod)):
+                bottom = (n, under)
+        elif isinstance(n, ast.Call) and ast.unparse(n.func) == "divmod" and len(n.args) == 2 and overlaps(n, f):
+            bottom = (n, n.args[1])
+    if bottom is None:
         raise Unsafe("no division was found on this line", ask=False)
-    bottom = div.right if isinstance(div, ast.BinOp) else div.value
-    if isinstance(bottom, ast.Name):                    # count = len(xs) ... / count
-        made = [a for a in ast.walk(fn) if isinstance(a, ast.Assign) and len(a.targets) == 1 and isinstance(a.targets[0], ast.Name)
-                and a.targets[0].id == bottom.id]
-        if len(made) == 1 and isinstance(made[0].value, ast.Call):
-            bottom = made[0].value
+    div, under = bottom
+    calls = [ast.unparse(c.func) for c in ast.walk(under) if isinstance(c, ast.Call)]
     params = {p.name for p in contract.params}
-    empty = isinstance(bottom, ast.Call) and isinstance(bottom.func, ast.Name) and bottom.func.id == "len" and len(bottom.args) == 1
-    subject = bottom.args[0] if empty else bottom  # type: ignore[attr-defined]
-    if not isinstance(subject, ast.Name) or subject.id not in params:
-        derived = isinstance(subject, ast.Name)
-        raise Unsafe("the divisor is computed inside the function" if derived else "the divisor is an expression; which input makes "
-                     "it zero, and what the result should be then, is not documented", ask=not _mentions_zero(contract))
-    name = subject.id
-    if any(isinstance(n, ast.Name) and n.id == name and isinstance(n.ctx, ast.Store) for n in ast.walk(fn)):
-        raise Unsafe(f"'{name}' is changed before the division", ask=False)
-    wanted = _documented_zero(contract, name, empty)
-    case = f"an empty '{name}'" if empty else f"{name} = 0"
+    over = {p.name for p in contract.params if re.search(r"Iterator|Generator", p.annotation)}
+    if set(calls) - PURE_CALLS or names_in(under) & over or any(isinstance(n, (ast.GeneratorExp, ast.ListComp, ast.Lambda, ast.Await)) for n in ast.walk(under)):
+        raise Unsafe("the divisor is an expression that should not be evaluated twice", ask=False)
+    shown = src.text(under)
+    if isinstance(under, ast.BinOp) and isinstance(under.op, ast.Sub):
+        test = f"{src.text(under.left)} == {src.text(under.right)}"
+    else:
+        test = f"{shown} == 0"
+    case = f"an empty '{shown[4:-1]}'" if re.fullmatch(r"len\([\w.]+\)", shown) else f"{shown} = 0" if len(shown) < 40 else "a divisor of 0"
+    wanted = _documented_zero(src, contract, text, shown)
     if wanted is None and fn.name in trusted:
         wanted = (f"return {trusted[fn.name]!r}", "an existing test of the repository")
     if wanted is None:
-        raise Unsafe(f"nothing documents what {contract.label}() should do for {case} (0, None, or an error?)")
+        raise Unsafe(f"nothing documents what {contract.label}() should do for {case} (0, None, or an error?)",
+                     ask=not ZERO_HINT.search(text) or _guard_for_documented_case(fn, text))
+    if _guarded(fn, wanted[0]) and names_in(under) - params:
+        raise Unsafe(f"the documented case ({wanted[1]}) is already handled; nothing documents what should happen for {case}")
+    filtered = any(isinstance(a, ast.Assign) and any(isinstance(t, ast.Name) and t.id in names_in(under) for t in a.targets)
+                   and any(c.ifs for c in ast.walk(a.value) if isinstance(c, ast.comprehension)) for a in ast.walk(fn))
+    if filtered and re.search(r"(?i)\bempty\b", wanted[1]):
+        raise Unsafe("the documentation covers empty input, but the list is also filtered or changed before the division", ask=False)
+    if wanted[0] == "return None" and _caller_needs_a_number(src, fn):
+        raise Unsafe("the documentation says None, but a caller in this file calculates with the result or formats it as a number")
+    ann = ast.unparse(fn.returns) if fn.returns else ""
+    if wanted[0] in ("return 0", "return 0.0") and re.fullmatch(r"(?:decimal\.)?Decimal|(?:fractions\.)?Fraction", ann):
+        wanted = (f"return {ann}({'0' if ann.endswith('Fraction') else chr(34) + '0' + chr(34)})", wanted[1])
     stmt = src.statement(div)
-    inner: ast.AST = stmt                              # the guard must run before the division, at the function's own level
+    inner: ast.AST = stmt                              # the guard must run right before the division, outside any loop
     while src.parents[inner] is not fn:
         inner = src.parents[inner]
         if isinstance(inner, (ast.For, ast.While, ast.AsyncFor, ast.FunctionDef, ast.Lambda, ast.ClassDef, ast.AsyncFunctionDef)):
             raise Unsafe("the division runs inside a loop or an inner function", ask=False)
+    if isinstance(stmt, (ast.If, ast.While, ast.For, ast.With)) or any(isinstance(n, (ast.Yield, ast.YieldFrom)) for n in ast.walk(fn)):
+        raise Unsafe("the division is part of a larger statement", ask=False)
+    comprehension = any(isinstance(n, ast.comprehension) and names_in(n.target) & names_in(under) for n in ast.walk(stmt))
+    if comprehension:
+        raise Unsafe("the divisor belongs to a loop", ask=False)
+    if isinstance(div, ast.AST) and any(isinstance(n, (ast.ListComp, ast.DictComp, ast.SetComp, ast.GeneratorExp, ast.JoinedStr)) and div in ast.walk(n) for n in ast.walk(stmt)):
+        raise Unsafe("the division is one part of a larger result", ask=False)
+    plain = names_in(under) <= params | {"len"} and not any(isinstance(n, ast.Name) and n.id in names_in(under) and isinstance(n.ctx, ast.Store) for n in ast.walk(fn))
     first = next(s for s in fn.body if not (isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant)))
-    test = f"len({name}) == 0" if empty else f"{name} == 0"
-    early = first if _safe_first(fn, first, stmt) else inner
-    src.insert_before(early, f"if {test}:\n    {wanted[0]}")  # type: ignore[arg-type]
+    src.insert_before(first if plain and _safe_first(fn, first, stmt) else stmt, f"if {test}:\n    {wanted[0]}")
     return Analysis("repair", f"the division fails for {case}", expected=f"documented: {wanted[1]}",
                     existing="ZeroDivisionError", explanation=f"{case[0].upper() + case[1:]} is handled first as documented "
                     f"({wanted[1]}); the calculation for all other input is unchanged.")
+
+
+ZERO_HINT = re.compile(r"(?i)\b(?:no|empty|zero|0(?:\.0)?|nothing|nobody|without|until)\b")
+
+
+def _guard_for_documented_case(fn: FunctionNode, text: str) -> bool:
+    """The function already returns early for an empty or zero input, so what the documentation says about such a case is
+    taken care of: the case that fails now is another one, which nobody described."""
+    return any(isinstance(n, ast.If) and n.body and isinstance(n.body[-1], (ast.Return, ast.Raise))
+               and re.fullmatch(r"not [\w.]+|len\([\w.]+\) == 0|[\w.]+ (?:==|<=) 0(?:\.0)?", ast.unparse(n.test)) for n in ast.walk(fn))
+
+
+def _caller_needs_a_number(src: Source, fn: FunctionNode) -> bool:
+    """Another function of the file calculates with the result or formats it as a number, so None would only move the crash."""
+    for n in ast.walk(src.tree):
+        if isinstance(n, ast.Call) and ast.unparse(n.func).split(".")[-1] == fn.name:
+            up = src.parents.get(n)
+            if isinstance(up, ast.BinOp) or (isinstance(up, ast.FormattedValue) and up.format_spec is not None) or \
+                    (isinstance(up, ast.Compare) and any(isinstance(o, (ast.Lt, ast.Gt, ast.LtE, ast.GtE)) for o in up.ops)) or \
+                    (isinstance(up, ast.Call) and ast.unparse(up.func) in ("round", "float", "int", "sum", "abs")):
+                return True
+    return False
 
 
 def _safe_first(fn: FunctionNode, first: ast.stmt, stmt: ast.stmt) -> bool:
@@ -517,22 +593,71 @@ def _safe_first(fn: FunctionNode, first: ast.stmt, stmt: ast.stmt) -> bool:
                    for n in ast.walk(s)) and first.lineno <= stmt.lineno
 
 
-def _mentions_zero(c: Contract) -> bool:
-    return bool(re.search(r"(?i)\bempty|zero|\b0\b|no (?:items|values|data|rows|entries)", c.doc))
-
-
 # ---------------- sort direction ----------------
 
-def repair_sort(src: Source, f: Finding) -> Analysis:
+LARGE_FIRST = re.compile(r"(?i)\b(?:highest|most|largest|biggest|newest|latest|greatest|top|most recent)\b[^.;,]{0,30}\bfirst\b|\bdescending\b")
+SMALL_FIRST = re.compile(r"(?i)\b(?:lowest|least|smallest|fewest|oldest|earliest|cheapest|shortest)\b[^.;,]{0,30}\bfirst\b|\bascending\b")
+CHEAP = re.compile(r"(?i)\b(?:cheapest|smallest|lowest|fewest|shortest|least|oldest|earliest)\b")
+DEAR = re.compile(r"(?i)\b(?:highest|largest|biggest|greatest|newest|latest|longest|most)\b")
+
+
+def _wanted_order(src: Source, fn: FunctionNode, contract: Contract | None) -> bool | None:
+    """True = largest first, False = smallest first, None = the documentation does not say or contradicts itself."""
+    text = documentation(src, fn, contract)
+    large, small = bool(LARGE_FIRST.search(text)), bool(SMALL_FIRST.search(text))
+    if large and small:
+        raise Unsafe("the documentation names both orders; which end comes first is not clear")
+    return large if large or small else None
+
+
+def repair_sort(src: Source, f: Finding, contract: Contract | None) -> Analysis:
     from core import static
+    fn = src.function_at(f.line)
+    if fn is None:
+        raise Unsafe("the sort is not inside a function", ask=False)
+    text = documentation(src, fn, contract)
+    if ON_PURPOSE.search(text + " ".join(src.lines[fn.lineno - 1:fn.end_lineno])):
+        raise Unsafe("a comment says the order is intentional")
+    wanted = _wanted_order(src, fn, contract)
+    for call in ast.walk(fn):                          # heapq.nlargest(...) for "the cheapest"
+        if isinstance(call, ast.Call) and overlaps(call, f) and (m := re.fullmatch(r"(?:heapq\.)?(nlargest|nsmallest)", ast.unparse(call.func))):
+            promise = f"{fn.name.replace('_', ' ')} {text}"
+            cheap, dear = bool(CHEAP.search(promise)), bool(DEAR.search(promise))
+            if cheap == dear or cheap == (m.group(1) == "nsmallest"):
+                raise Unsafe("the documentation does not say which end is wanted", ask=not (cheap or dear))
+            src.replace(call.func, src.text(call.func).replace(m.group(1), "nsmallest" if cheap else "nlargest"))
+            return Analysis("repair", "the function takes items from the wrong end", expected="the smallest items" if cheap else "the largest items",
+                            existing=m.group(1), explanation="The items now come from the documented end; key and count are unchanged.")
     hit = next((x for x in static.sort_direction(src.code) if x.line <= f.end_line and f.line <= x.end_line), None)
-    if hit is None:
-        raise Unsafe("neither the name nor the documentation says which end of the order comes first")
-    call = next(c for c in ast.walk(src.tree) if isinstance(c, ast.Call) and isinstance(c.func, ast.Name) and c.func.id == "sorted"
-                and c.lineno == hit.line)
+    calls = [c for c in ast.walk(fn) if isinstance(c, ast.Call) and overlaps(c, f) and (ast.unparse(c.func) == "sorted" or
+             (isinstance(c.func, ast.Attribute) and c.func.attr == "sort"))]
+    if hit is not None:
+        calls = [c for c in calls if c.lineno == hit.line and ast.unparse(c.func) == "sorted"] or calls
+    if not calls:
+        raise Unsafe("no sort was found on this line", ask=False)
+    call = calls[0]
     rev = next((k for k in call.keywords if k.arg == "reverse"), None)
+    key = next((k.value for k in call.keywords if k.arg == "key"), None)
+    if rev is not None and not isinstance(rev.value, ast.Constant):
+        raise Unsafe("the direction is chosen by the caller")
+    if hit is None:
+        if wanted is None:
+            silent = not (contract and contract.doc) or not (CHEAP.search(text) or DEAR.search(text))
+            raise Unsafe("neither the name nor the documentation says which end of the order comes first", ask=silent)
+        negated = key is not None and any(isinstance(n, ast.UnaryOp) and isinstance(n.op, ast.USub) for n in ast.walk(key))
+        descending = bool(rev.value.value if rev else False) != negated  # type: ignore[attr-defined]
+        if descending == wanted:
+            raise Unsafe("the list is already sorted in the documented direction; the finding and the documentation disagree")
+    if key is not None and any(isinstance(n, ast.Tuple) for n in ast.walk(key)):
+        raise Unsafe("the sort uses several keys; turning it around would also turn the order of ties", ask=False)
+    body = "\n".join(src.lines[fn.lineno - 1:fn.end_lineno])
+    if re.search(r"\[::-1\]|reversed\(|\[-\w+:\]|\.reverse\(\)", body):
+        raise Unsafe("the order is changed again later", ask=False)
     if rev is not None:
         src.replace(rev.value, "False" if isinstance(rev.value, ast.Constant) and rev.value.value else "True")
+    elif not call.args and not call.keywords:
+        _, end = src.span(call)
+        src.changes.append((end - 1, end - 1, "reverse=True"))
     else:
         last = max([*call.args, *(k.value for k in call.keywords)], key=lambda n: src.span(n)[1])
         _, end = src.span(last)
@@ -542,8 +667,9 @@ def repair_sort(src: Source, f: Finding) -> Analysis:
             src.changes.append((at, at, f"{line[:len(line) - len(line.lstrip())]}reverse=True,\n"))
         else:
             src.changes.append((end, end, ", reverse=True"))
-    return Analysis("repair", "the list is sorted in the wrong direction before the first items are taken", expected=hit.message.split(" but ")[0],
-                    existing=hit.evidence, explanation="The sort direction now matches the documented promise; key, ties and count are unchanged.")
+    return Analysis("repair", "the list is sorted in the wrong direction", expected=hit.message.split(" but ")[0] if hit else
+                    ("largest first" if wanted else "smallest first"), existing=hit.evidence if hit else "the opposite order",
+                    explanation="The sort direction now matches the documented promise; key, ties and count are unchanged.")
 
 
 # ---------------- unused imports ----------------
@@ -569,6 +695,14 @@ def repair_import(src: Source, f: Finding, filename: str) -> Analysis:
     bound = alias.asname or alias.name.split(".")[0]
     if any(isinstance(n, ast.Name) and n.id == bound for n in ast.walk(src.tree)):
         raise Unsafe(f"'{bound}' is used in the file")
+    for i, line in enumerate(src.lines, 1):            # uses a syntax tree does not show
+        if node.lineno <= i <= (node.end_lineno or node.lineno) or not re.search(rf"\b{re.escape(bound)}\b", line):
+            continue
+        if re.search(rf">>>.*\b{re.escape(bound)}\b|#.*\b{re.escape(bound)}\b", line):
+            raise Unsafe(f"'{bound}' is used or explained in a comment or doctest (line {i})")
+    exported = [n for n in ast.walk(src.tree) if isinstance(n, (ast.Assign, ast.AugAssign, ast.AnnAssign)) and "__all__" in ast.unparse(n).split("=")[0]]
+    if any(isinstance(c, ast.Constant) and c.value == bound for n in exported for c in ast.walk(n)):
+        raise Unsafe(f"'{bound}' is listed in __all__: it is part of the public interface")
     dynamic = {"globals", "locals", "eval", "exec", "vars"} & {c.func.id for c in ast.walk(src.tree) if isinstance(c, ast.Call) and isinstance(c.func, ast.Name)}
     if dynamic:
         raise Unsafe(f"the file looks names up at run time ({', '.join(sorted(dynamic))}), so the import may be used")
@@ -617,7 +751,15 @@ NOT_SECRET_NAME = re.compile(r"(?i)_(?:url|uri|endpoint|name|field|header|type|p
 WORDS_ONLY = re.compile(r"^[A-Za-z]+(?:[_\- ][A-Za-z]+)*$")
 
 
+HARMLESS_COMMENT = re.compile(r"(?i)\b(?:public (?:half|key|part)|not (?:a |really )?secret|local(?:ly)? (?:only|development|dev)|development (?:database|default|only)|"
+                              r"dev[- ]only|docker-?compose|dummy|sample|placeholder|documentation|shipped with)\b")
+
+
 def _not_a_secret(name: str, value: str) -> str:
+    if re.search(r"(?i)(?:^|_)(?:public|pub)(?:_|$)|publicKey", name):
+        return "a public key is not a secret"
+    if re.fullmatch(r"[a-z]+(?:[_-][a-z]+)*[_-]?v?\d*", value) and re.search(r"password|token|secret|auth|key", value):
+        return "the value is a name, not a credential"
     if re.match(r"(?i)^[a-z][a-z0-9+.-]*://[^@]*$", value):
         return "the value is an address, not a credential"
     if NOT_SECRET_NAME.search(name):
@@ -655,6 +797,16 @@ def repair_credential(src: Source, f: Finding, filename: str) -> Analysis:
     value = const.value if isinstance(const.value, str) else const.value.decode(errors="replace")
     if why := _not_a_secret(name, value):
         raise Unsafe(why)
+    owner = src.parents.get(src.statement(const))
+    if isinstance(owner, ast.ClassDef) and any("Enum" in ast.unparse(b) for b in owner.bases):
+        raise Unsafe("the value is the member of an enumeration: a name, not a credential")
+    ln = src.statement(const).lineno - 1
+    about = src.lines[ln].partition("#")[2]
+    while ln > 0 and src.lines[ln - 1].lstrip().startswith("#"):
+        about += " " + src.lines[ln - 1]
+        ln -= 1
+    if HARMLESS_COMMENT.search(about):
+        raise Unsafe("a comment says the value is public or only for local development")
     var = _variable(name)
     new = f'os.environ["{var}"]' + (".encode()" if isinstance(const.value, bytes) else "")
     parent = src.parents[const]
@@ -666,6 +818,12 @@ def repair_credential(src: Source, f: Finding, filename: str) -> Analysis:
         var = str(parent.args[0].value)
         new = f'os.environ["{var}"]'
         src.replace(parent, new)                        # drop the insecure fallback, keep the variable's name
+    elif isinstance(parent, ast.BoolOp):
+        read = parent.values[0]
+        var = str(read.args[0].value)  # type: ignore[attr-defined]
+        new = f'os.environ["{var}"]'
+        src.replace(parent, new)
+        parent = src.parents[parent]
     elif param and fn is not None:
         src.replace(const, "None")
         first = next((s for s in fn.body if not (isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant))), None)
@@ -715,6 +873,10 @@ def _secret_name(src: Source, c: ast.Constant) -> str:
             and re.search(r"(?:^|\.)(?:getenv|environ\.get)$", ast.unparse(p.func)):
         return str(p.args[0].value)
     if isinstance(p, ast.BoolOp) and isinstance(p.op, ast.Or):
+        read = p.values[0]
+        if len(p.values) == 2 and isinstance(read, ast.Call) and re.search(r"(?:^|\.)(?:getenv|environ\.get)$", ast.unparse(read.func)) \
+                and len(read.args) == 1 and isinstance(read.args[0], ast.Constant):
+            return str(read.args[0].value)
         raise Unsafe("the credential is a fallback in an `or` expression", ask=False)
     if isinstance(p, ast.arguments):
         fn = src.parents.get(p)
@@ -839,6 +1001,10 @@ def repair_boundary(src: Source, f: Finding, contract: Contract | None, trusted:
                     src.replace(stop, src.text(stop.left))
                     return Analysis("repair", "the loop runs one step past the end of the list", expected="one step per item", existing="IndexError",
                                     explanation="The loop now stops at the last valid index.")
+    text = documentation(src, fn, contract)
+    _constants_agree(src, fn, text)
+    if fixed := _inclusive(src, fn, f, contract, text):
+        return fixed
     # b) a check that disagrees with the documented limit, or is missing
     reasons = []
     for r in contract.raises:
@@ -863,9 +1029,59 @@ def repair_boundary(src: Source, f: Finding, contract: Contract | None, trusted:
                         explanation=f"The documented check is added before anything changes: {r.type} if {r.when}.")
     if reasons:
         raise Unsafe("the documented limit could not be turned into a check: " + "; ".join(reasons), ask=False)
-    if contract.raises:
-        raise Unsafe("the documented limits are already checked", ask=False)
-    raise Unsafe(f"nothing documents which values {contract.label}() must reject, or how")
+    missing = bool(re.search(r"(?i)never validated|not checked|no check|unchecked|not validated|missing (?:check|validation)", f.title))
+    if contract.raises and missing:
+        raise Unsafe("every limit the documentation names is already checked; another limit is not documented")
+    limits = re.search(r"(?i)\d|\b(?:no|empty|none|inclusive|included|at least|at most|between|never below|exactly|every|all|last|first|both)\b", text)
+    raise Unsafe("the documentation describes the limit in words no standard repair covers" if limits else
+                 f"nothing documents which values {contract.label}() must reject, or how", ask=not limits)
+
+
+def _constants_agree(src: Source, fn: FunctionNode, text: str) -> None:
+    """A documented number and the constant the code checks against must be the same, else one of them is out of date."""
+    documented = {float(x) for m in re.finditer(r"(?:\d+(?:\.\d+)?\s*(?:to|and|-|through)\s*|(?:at most|up to|maximum(?: of)?|limit(?: of)?|more than|over)\s+)(\d+(?:\.\d+)?)", text)
+                  for x in m.groups()}
+    constants = {t.id: contracts.evaluate(n.value) for n in src.tree.body if isinstance(n, ast.Assign) for t in n.targets
+                 if isinstance(t, ast.Name) and t.id.isupper()}
+    for c in _comparisons(fn):
+        for side in (c.left, c.comparators[0]):
+            v = constants.get(side.id) if isinstance(side, ast.Name) else None
+            if isinstance(v, (int, float)) and documented and float(v) not in documented:
+                raise Unsafe(f"the documentation and the constant {side.id} = {v} disagree about the limit")  # type: ignore[attr-defined]
+
+
+def _inclusive(src: Source, fn: FunctionNode, f: Finding, contract: Contract, text: str) -> Analysis | None:
+    """Ranges the documentation calls inclusive, and page numbers that start at 1."""
+    plain = re.sub(r"[`*]", "", text)
+    for n in ast.walk(fn):
+        if isinstance(n, ast.Call) and ast.unparse(n.func) == "range" and len(n.args) == 2 and overlaps(n, f) and isinstance(n.args[1], (ast.Name, ast.Attribute)):
+            end = ast.unparse(n.args[1])
+            if re.search(rf"(?i)\b(?:to|through|and)\s+{re.escape(end)}\s*,?\s*\(?(?:inclusive|included|including)", plain) or \
+                    re.search(rf"(?i)\bthrough\s+{re.escape(end)}\b|\bup to and including\s+{re.escape(end)}\b", plain):
+                _, at = src.span(n.args[1])
+                src.changes.append((at, at, " + 1"))
+                return Analysis("repair", "range() leaves out its end value", expected=f"documented: {end} is included", existing=f"{end} is left out",
+                                explanation=f"The range now includes {end}, as documented.")
+        if isinstance(n, ast.Compare) and len(n.ops) == 2 and overlaps(n, f) and all(isinstance(o, (ast.Lt, ast.LtE)) for o in n.ops):
+            lo, hi = ast.unparse(n.left), ast.unparse(n.comparators[1])
+            if any(isinstance(o, ast.Lt) for o in n.ops) and re.search(
+                    rf"(?i)\b{re.escape(lo)}\s*(?:to|and|-|through)\s*{re.escape(hi)}\b,?\s*\(?(?:both )?(?:inclusive|included)", plain):
+                src.replace(n, f"{src.text(n.left)} <= {src.text(n.comparators[0])} <= {src.text(n.comparators[1])}")
+                return Analysis("repair", "the comparison leaves out the limits", expected=f"documented: {lo} and {hi} are included",
+                                existing=ast.unparse(n), explanation="Both documented limits are now included.")
+        if isinstance(n, ast.Slice) and overlaps(n, f) and isinstance(n.upper, ast.BinOp) and isinstance(n.upper.op, ast.Sub) and isinstance(n.upper.right, ast.Constant) \
+                and n.upper.right.value == 1 and isinstance(n.upper.left, ast.Name) and n.upper.left.id in {p.name for p in contract.params} \
+                and re.search(r"(?i)\bboth (?:ends? |limits? |bounds? )?(?:are )?(?:included|inclusive)|\binclusive\b", plain) \
+                and re.search(r"(?i)(?:begin|start|number|count)\w*\s+(?:at|from|with)\s+1\b|\b1-based", plain):
+            src.replace(n.upper, src.text(n.upper.left))
+            return Analysis("repair", "the slice ends one item early", expected="documented: the end is included", existing="the last item is left out",
+                            explanation="The slice now includes the last documented item.")
+        if isinstance(n, ast.BinOp) and isinstance(n.op, ast.Mult) and overlaps(n, f) and isinstance(n.left, ast.Name) and re.search(r"(?i)^(?:page|page_?(?:no|num|number)|number)$", n.left.id) \
+                and isinstance(n.right, (ast.Name, ast.Attribute)) and re.search(r"(?i)\b(?:first page is(?: page)? 1|(?:numbered|counted|counting|starts?|starting|begins?|beginning)\s+(?:from|at|with)\s+1)\b", plain):
+            src.replace(n.left, f"({n.left.id} - 1)")
+            return Analysis("repair", "page numbers start at 1 but are used as if they started at 0", expected="page 1 starts at the first item",
+                            existing="page 1 skips the first page", explanation="The offset now counts the pages before this one.")
+    return None
 
 
 def _message(cond: str) -> str:
@@ -887,25 +1103,46 @@ def _has_check(fn: FunctionNode, wanted: ast.expr, exc: str) -> bool:
     have = {ast.unparse(x) for n in ast.walk(fn) if isinstance(n, ast.If) and any(isinstance(b, ast.Raise) for b in n.body)
             for x in [n.test, *ast.walk(n.test)] if isinstance(x, ast.expr)}
     parts = wanted.values if isinstance(wanted, ast.BoolOp) else [wanted]
-    return all(ast.unparse(p) in have for p in parts)
+    simple = {" ".join(v) for v in _violations_of(wanted)}
+    return all(ast.unparse(p) in have for p in parts) or (bool(simple) and simple <= have)
+
+
+def _violations_of(wanted: ast.expr) -> list[tuple[str, str, str]]:
+    """The documented rejections as simple comparisons: not 1 <= x <= 5 -> (x, <, 1), (x, >, 5)."""
+    out = []
+    for p in wanted.values if isinstance(wanted, ast.BoolOp) else [wanted]:
+        if isinstance(p, ast.UnaryOp) and isinstance(p.op, ast.Not) and isinstance(p.operand, ast.Compare) and len(p.operand.ops) == 2:
+            x = ast.unparse(p.operand.comparators[0])
+            out += [(x, "<", ast.unparse(p.operand.left)), (x, ">", ast.unparse(p.operand.comparators[1]))]
+        elif isinstance(p, ast.Compare) and len(p.ops) == 1 and type(p.ops[0]) in OPS:
+            out.append((ast.unparse(p.left), OPS[type(p.ops[0])], ast.unparse(p.comparators[0])))
+    return out
 
 
 def _wrong_operator(src: Source, fn: FunctionNode, wanted: ast.expr, exc: str) -> str:
-    """Corrects `if percent >= 100: raise ...` when the documentation says "greater than 100"."""
-    want = {(ast.unparse(c.left), ast.unparse(c.comparators[0])): OPS[type(c.ops[0])] for c in _comparisons(wanted)}
+    """Corrects `if percent >= 100: raise ...` when the documentation says "greater than 100", and adds the side of a
+    documented range that the check forgot."""
+    want = _violations_of(wanted)
     for n in ast.walk(fn):
         if not (isinstance(n, ast.If) and n.body and isinstance(n.body[0], ast.Raise) and n.body[0].exc is not None
                 and exc in ast.unparse(n.body[0].exc)):
             continue
-        for c in _comparisons(n.test):
-            left, right, op = ast.unparse(c.left), ast.unparse(c.comparators[0]), OPS[type(c.ops[0])]
-            good = want.get((left, right))
-            if good and good != op and good[0] == op[0]:
-                old = src.text(c)
+        have = [(ast.unparse(c.left), OPS[type(c.ops[0])], ast.unparse(c.comparators[0]), c) for c in _comparisons(n.test)]
+        for left, op, right, node in have:
+            good = next((o for l, o, r in want if (l, r) == (left, right) and o != op and o[0] == op[0]), "")
+            if good:
+                old = src.text(node)
                 new = re.sub(rf"(?<![<>=!]){re.escape(op)}(?!=)", good, old, count=1)
                 if new != old:
-                    src.replace(c, new)
+                    src.replace(node, new)
                     return f"the code checks {old}"
+        present = {(l, o, r) for l, o, r, _ in have}
+        missing = [w for w in want if w not in present]
+        simple = isinstance(n.test, ast.Compare) or (isinstance(n.test, ast.BoolOp) and isinstance(n.test.op, ast.Or))
+        if simple and len(want) == 2 and len(missing) == 1 and present & set(want):
+            _, end = src.span(n.test)
+            src.changes.append((end, end, f" or {' '.join(missing[0])}"))
+            return f"the code checks only {src.text(n.test)}"
     return ""
 
 
@@ -944,6 +1181,23 @@ def _escapes(expr: ast.AST, tainted: set[str]) -> bool:
 
 
 def repair_resource(src: Source, f: Finding) -> Analysis:
+    """The flagged resource, then every other one the same function opens and leaves open."""
+    out = _close_one(src, f)
+    fn = src.function_at(f.line)
+    code = src.apply()
+    for _ in range(3):
+        step = Source(code)
+        then = next((n for n in ast.walk(step.tree) if fn and isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == fn.name), None)
+        plain = [a for a in ast.walk(then) if isinstance(a, ast.Assign) and isinstance(a.value, ast.Call) and OPENERS.match(ast.unparse(a.value.func))] if then else []
+        if not plain:
+            break
+        _close_one(step, f.model_copy(update={"line": plain[0].lineno, "end_line": plain[0].lineno}))
+        code = step.apply()
+    src.changes = [(0, len(src.code), code)]
+    return out
+
+
+def _close_one(src: Source, f: Finding) -> Analysis:
     opened = [c for c in ast.walk(src.tree) if isinstance(c, ast.Call) and overlaps(c, f) and OPENERS.match(ast.unparse(c.func))]
     if not opened:
         raise Unsafe("the statement that opens the resource was not found on this line", ask=False)
@@ -988,8 +1242,6 @@ def repair_resource(src: Source, f: Finding) -> Analysis:
         if not uses or later:
             raise Unsafe("the resource is used outside the block that opens it", ask=False)
         last = uses[-1]
-        if last + 1 < len(rest) and isinstance(rest[last + 1], ast.Return) and last + 2 == len(rest) and not own_with:
-            last += 0
         body = rest[:last + 1]
         closes = [s for s in body if isinstance(s, ast.Expr) and ast.unparse(s) == f"{name}.close()"]
         end = body[-1].end_lineno or body[-1].lineno
@@ -1043,6 +1295,30 @@ def _multiline_text(src: Source, first: int, last: int) -> bool:
     return any(isinstance(n, (ast.Constant, ast.JoinedStr)) and (n.end_lineno or n.lineno) > n.lineno and first <= n.lineno <= last
                and '"""' in src.text(n) + "" or isinstance(n, (ast.Constant, ast.JoinedStr)) and (n.end_lineno or n.lineno) > n.lineno
                and first <= n.lineno <= last and "'''" in src.text(n) for n in ast.walk(src.tree))
+
+
+# ---------------- mutable default ----------------
+
+def repair_mutable_default(src: Source, f: Finding) -> Analysis:
+    fn = src.function_at(f.line)
+    if fn is None:
+        raise Unsafe("the default was not found", ask=False)
+    pos = [*fn.args.posonlyargs, *fn.args.args]
+    pairs = [*zip(pos[len(pos) - len(fn.args.defaults):], fn.args.defaults), *zip(fn.args.kwonlyargs, fn.args.kw_defaults)]
+    bad = [(a, d) for a, d in pairs if isinstance(d, (ast.List, ast.Dict, ast.Set)) or
+           (isinstance(d, ast.Call) and ast.unparse(d) in ("list()", "dict()", "set()"))]
+    if not bad or re.search(r"(?i)cache|memo", " ".join(a.arg for a, _ in bad)):
+        raise Unsafe("the shared default looks like a cache" if bad else "the default was not found", ask=bool(bad))
+    first = next(s for s in fn.body if not (isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant)))
+    lines = []
+    for a, d in bad:
+        lines.append(f"if {a.arg} is None:\n    {a.arg} = {src.text(d)}")
+        if a.annotation and not re.search(r"None|Optional", src.text(a.annotation)):
+            src.replace(a.annotation, f"{src.text(a.annotation)} | None")
+        src.replace(d, "None")
+    src.insert_before(first, "\n".join(lines))
+    return Analysis("repair", "the default value is created once and shared by all calls", expected="every call gets its own value",
+                    existing="changes made in one call are seen by the next", explanation="The default is now created inside each call.")
 
 
 # ---------------- unsafe yaml ----------------
@@ -1127,7 +1403,7 @@ REPAIRED = ("sql", "divzero", "emptycrash", "sortorder", "unused", "secret", "va
 SECURITY = {"sql": "input can read or change other data", "command": "input can run commands", "eval": "input can run code",
             "path": "input can reach other files", "deserialize": "input can run code while it is loaded", "secret": "the credential is leaked",
             "xss": "input can run script in a browser", "hash": "the hash can be broken"}
-BOUNDARY_TITLE = re.compile(r"(?i)off[- ]by[- ]one|boundary|out of (?:range|bounds)|past the end|never validated|index|limit|sufficient")
+BOUNDARY_TITLE = re.compile(r"(?i)off[- ]by[- ]one|pagination|first page|\bexactly\b|excludes?|boundary|out of (?:range|bounds)|past the end|never validated|index|limit|sufficient")
 
 
 def trusted_results(repo_dir: str | None, code: str, function: str) -> dict[str, object]:
@@ -1178,13 +1454,15 @@ def analyze(finding: Finding, code: str, language: str, filename: str, repo_dir:
         elif cat in ("divzero", "emptycrash"):
             out = repair_division(src, finding, contract, trusted)
         elif cat == "sortorder":
-            out = repair_sort(src, finding)
+            out = repair_sort(src, finding, contract)
         elif cat == "unused" and "import" in finding.title.lower():
             out = repair_import(src, finding, filename)
         elif cat == "secret":
             out = repair_credential(src, finding, filename)
         elif cat == "resource":
             out = repair_resource(src, finding)
+        elif re.search(r"(?i)mutable default", finding.title):
+            out = repair_mutable_default(src, finding)
         elif "yaml" in finding.title.lower():
             out = repair_yaml(src, finding)
         elif cat in ("validation", "balance") or (cat == "other" and BOUNDARY_TITLE.search(f"{finding.title} {finding.message}")):

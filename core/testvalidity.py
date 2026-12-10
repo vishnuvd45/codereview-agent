@@ -275,7 +275,8 @@ class _PythonTest:
 
     def _raises_in(self, body: list[ast.stmt], exc: str) -> list[Expectation]:
         calls = [c for s in body for c in _calls(s) if self.contract_of(c)[0]]
-        b = self.bound(calls[-1]) if calls else None      # earlier calls in the block are setup
+        # the call that ends last: earlier ones are setup, and Cart().add(x) ends after Cart()
+        b = self.bound(max(calls, key=lambda c: (c.end_lineno or 0, c.end_col_offset or 0))) if calls else None
         return [Expectation("raises", b, exc=exc)] if b else []
 
     def _from_assert(self, test: ast.AST) -> list[Expectation]:

@@ -137,7 +137,7 @@ def secret_values(finding: Finding, code: str) -> set[str]:
         return set()
     lines = "\n".join(code.split("\n")[finding.line - 1:finding.end_line])
     named = re.findall(r"password: '(.+)'$", finding.title)
-    values = named or [v for k, v in re.findall(r"""([\w\]"')]*)\s*[:=,(]\s*[rbuf]{0,2}["'`]([^"'`\n]{6,})["'`]""", lines)]
+    values = named or [v for k, v in re.findall(r"""([\w\]"')]*)\s*(?:[:=,(]|\bor\b|\|\||\?\?)\s*[rbuf]{0,2}["'`]([^"'`\n]{6,})["'`]""", lines)]
     return {v for v in values if not re.fullmatch(r"[A-Z][A-Z0-9_]*", v)}
 
 

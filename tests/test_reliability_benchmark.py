@@ -73,3 +73,41 @@ def test_labels_hold_when_run_for_one_family():
     seen = set()
     cases = [c for c in schema.load("test_validity", "dev") if c.family == "python:apply_discount"]
     assert len(cases) == 10 and [e for c in cases for e in check(c, seen)] == []
+
+
+def test_repair_cases_match_their_definitions_and_meet_the_minimum():
+    built = build_cases.repair_cases()
+    for split, cases in built.items():
+        assert schema.path_of("repair", split).read_text(encoding="utf-8") == schema.dump(cases), "run: python -m evals.reliability.build_cases"
+    cases = schema.load("repair")
+    assert len(cases) >= schema.SUITE_MINIMUM["repair"]
+    for split in ("dev", "holdout"):
+        actions = [c.expected["action"] for c in cases if c.split == split]
+        assert actions.count("fix") >= 40 and actions.count("abstain") >= 20
+    assert all(c.trusted_tests and c.reference for c in cases if c.expected["action"] == "fix")
+
+
+def test_repair_scorer_counts_only_proven_and_correct_patches():
+    from evals.reliability.score_repair import apply_edits, metrics_of
+    base = {"diff": "x", "source": "rule", "abstained": False, "hidden_pass": False, "verified_correct": False}
+    rows = [{**base, "eligible": True, "status": "verified", "hidden_pass": True, "verified_correct": True},
+            {**base, "eligible": True, "status": "verified"},                                   # verified but wrong
+            {**base, "eligible": True, "status": "abstained", "abstained": True, "diff": ""},   # a failure, not an abstention to praise
+            {**base, "eligible": False, "status": "abstained", "abstained": True, "diff": ""},
+            {**base, "eligible": False, "status": "verified"}]
+    m = metrics_of([{**r, "should_abstain": not r["eligible"]} for r in rows])
+    assert m["verified_fix_success"] == Ratio(1, 3) and m["correct_abstention"] == Ratio(1, 2)
+    assert m["wrongly_verified"] == Ratio(2, 3) and m["patch_on_abstain_case"] == Ratio(1, 2)
+    from core.repairs import diff_edits
+    for before, after in (("a\nb\nc\n", "x\na\nc\n"), ("a\nb\n", "a\nb\n\nc\n"), ("a\nb\nc\n", "a\n")):
+        assert apply_edits(before, diff_edits(before, after)) == after
+
+
+def test_mandatory_repair_cases_hold():
+    """average_order, find_order, the API key and top_customers, checked with their hidden tests."""
+    from evals.reliability.score_repair import run_case
+    want = {"rp-divzero-average_order": "verified", "rp-divzero-average_undocumented": "abstained", "rp-sql-find_order": "verified",
+            "rp-credentials-api_key": "verified", "rp-sort-top_customers": "verified", "rp-sql-table_name": "abstained"}
+    rows = {c.id: run_case(c) for c in schema.load("repair", "dev") if c.id in want}
+    assert {k: r["status"] for k, r in rows.items()} == want
+    assert all(r["hidden_pass"] for r in rows.values() if r["eligible"])

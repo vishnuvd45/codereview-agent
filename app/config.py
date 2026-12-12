@@ -43,7 +43,8 @@ class Settings:
     unload_on_switch: bool     # unload the previous model before loading another one
     llm_cache: bool            # reuse answers for identical prompts
     fallback_enabled: bool     # fall back to smaller models on memory errors / low RAM
-    min_free_ram_gb_large: float
+    min_free_ram_gb_large: float | None   # None = auto: estimated from the model size and free VRAM
+    min_free_ram_margin_gb: float          # safety margin on top of the estimate (auto mode)
     min_free_vram_mb: int
     review_cache: bool         # reuse a whole review when the same file is reviewed again unchanged
     cache_dir: str
@@ -114,6 +115,13 @@ def _bounded(name: str, default: int, lo: int, hi: int) -> int:
     return max(lo, min(hi, int(_env(name, str(default)))))
 
 
+def _ram_threshold(value: str) -> float | None:
+    """MIN_FREE_RAM_GB_LARGE: a number of GB (fixed threshold, the old behaviour) or "auto" (default)."""
+    if value.strip().lower() in ("", "auto"):
+        return None
+    return max(0.0, min(256.0, float(value)))
+
+
 @lru_cache
 def get_settings() -> Settings:
     default = _env("MODEL_DEFAULT", "qwen2.5-coder:7b")
@@ -146,7 +154,8 @@ def get_settings() -> Settings:
         unload_on_switch=_env("UNLOAD_ON_SWITCH", "true").lower() in ("1", "true", "yes"),
         llm_cache=_env("LLM_CACHE", "true").lower() in ("1", "true", "yes"),
         fallback_enabled=_env("MODEL_FALLBACK", "true").lower() in ("1", "true", "yes"),
-        min_free_ram_gb_large=float(_env("MIN_FREE_RAM_GB_LARGE", "4")),
+        min_free_ram_gb_large=_ram_threshold(_env("MIN_FREE_RAM_GB_LARGE", "auto")),
+        min_free_ram_margin_gb=max(0.0, min(16.0, float(_env("MIN_FREE_RAM_MARGIN_GB", "0.75")))),
         min_free_vram_mb=_bounded("MIN_FREE_VRAM_MB", 300, 0, 100000),
         review_cache=_env("REVIEW_CACHE", "true").lower() in ("1", "true", "yes"),
         cache_dir=_env("CACHE_DIR", "data/cache"),

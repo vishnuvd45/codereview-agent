@@ -23,7 +23,9 @@ def test_routing_defaults_follow_task_complexity(monkeypatch):
     assert routing.resolve("bug", "standard") == t["medium"]
     assert routing.resolve("security", "standard", "normal") == t["medium"]
     assert routing.resolve("security", "standard", "high") == t["large"]
-    assert routing.resolve("tests", "standard") == t["large"]
+    assert routing.resolve("tests", "standard") == t["medium"]     # Phase 5: 3B test writer in standard mode
+    assert routing.resolve("tests", "deep") == t["large"]
+    assert routing.resolve("fix", "standard") == t["large"]
     assert routing.resolve("bug", "deep") == t["large"]
     assert t["large"] not in routing.routing_table("fast", "high").values()
 

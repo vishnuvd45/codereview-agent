@@ -62,6 +62,41 @@ def snapshot(include_ollama: bool = True) -> dict:
     return snap
 
 
+# Auto estimate of the system RAM the large model needs (MIN_FREE_RAM_GB_LARGE=auto). Facts behind the numbers
+# (docs/HARDWARE_PROFILE.md): qwen2.5-coder:7b Q4_K_M is ~4.7 GB of weights; on a 4 GB GPU the part that does not fit
+# in free VRAM is held in system RAM; the runner and the KV cache (8K context, q8_0) need a little more.
+LARGE_MODEL_DEFAULT_GB = 4.7      # used when Ollama does not report the model's size
+VRAM_RESERVE_MB = 400             # display, CUDA context and the KV cache that stay on the GPU
+RUNNER_OVERHEAD_GB = 0.8          # llama runner process, CPU-side KV cache, buffers
+
+
+def ollama_model_sizes() -> dict[str, float]:
+    """Size in GB of every pulled model, from Ollama's /api/tags ({} when Ollama is unreachable)."""
+    try:
+        r = httpx.get(f"{get_settings().ollama_base_url}/api/tags", timeout=3)
+        r.raise_for_status()
+        return {m.get("name", ""): (m.get("size") or 0) / 2**30 for m in r.json().get("models", [])}
+    except (httpx.HTTPError, ValueError):
+        return {}
+
+
+def ram_needed_gb(model: str, vram_free_mb: float | None) -> tuple[float, str]:
+    """(GB of free system RAM the model needs, how it was worked out). A fixed MIN_FREE_RAM_GB_LARGE wins.
+
+    Before this estimate the check asked for a fixed 4 GB. On the 16 GB laptop with Docker Desktop that was almost never
+    free (0.8-3.0 GB in every reported run), so every 7B call fell back to 3B, although only the part of the weights
+    that does not fit in VRAM needs system RAM."""
+    s = get_settings()
+    if s.min_free_ram_gb_large is not None:
+        return s.min_free_ram_gb_large, "MIN_FREE_RAM_GB_LARGE"
+    size = ollama_model_sizes().get(model) or LARGE_MODEL_DEFAULT_GB
+    usable_vram = max(0.0, ((vram_free_mb or 0.0) - VRAM_RESERVE_MB) / 1024) if vram_free_mb is not None else 0.0
+    spill = max(0.0, size - usable_vram)
+    need = round(spill + RUNNER_OVERHEAD_GB + s.min_free_ram_margin_gb, 2)
+    return need, (f"{size:.1f} GB model - {usable_vram:.1f} GB usable VRAM + {RUNNER_OVERHEAD_GB} GB runner "
+                  f"+ {s.min_free_ram_margin_gb} GB margin")
+
+
 def too_tight_for(model: str) -> str | None:
     """Reason to skip the large model right now, or None. Only the large tier is checked."""
     from core import routing
@@ -81,14 +116,16 @@ def too_tight_for(model: str) -> str | None:
             if m["model"] != model:
                 ram_back_gb += max(0, m["size_mb"] - m["vram_mb"]) / 1024
                 vram_back_mb += m["vram_mb"]
+    g = snap["gpu"]
+    vram_avail = g["vram_free_mb"] + vram_back_mb if g else None
     if snap["ram_free_gb"] is not None:
         ram = round(snap["ram_free_gb"] + ram_back_gb, 2)
-        if ram < s.min_free_ram_gb_large:
+        need, how = ram_needed_gb(model, vram_avail)
+        if ram < need:
             freed = f", counting {ram_back_gb:.1f} GB from unloading the current model" if ram_back_gb else ""
-            return f"only {ram} GB RAM free{freed} (needs {s.min_free_ram_gb_large} GB)"
-    g = snap["gpu"]
-    if g and g["vram_free_mb"] + vram_back_mb < s.min_free_vram_mb:
-        return f"only {int(g['vram_free_mb'] + vram_back_mb)} MB VRAM free (another program is using the GPU)"
+            return f"only {ram} GB RAM free{freed} (needs {need:g} GB: {how})"
+    if g and vram_avail < s.min_free_vram_mb:
+        return f"only {int(vram_avail)} MB VRAM free (another program is using the GPU)"
     return None
 
 

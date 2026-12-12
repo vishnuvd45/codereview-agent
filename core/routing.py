@@ -25,8 +25,13 @@ ROLES = ("planner", "single", "bug", "security", "performance", "tests", "critic
 DEFAULT_ROUTES: dict[str, dict[str, str]] = {
     "fast": {"planner": "small", "single": "medium", "bug": "medium", "security": "medium", "performance": "medium",
              "tests": "medium", "critic": "medium", "judge": "small", "fix": "medium"},
+    # standard: the test writer runs on 3B (Phase 5). In every reported laptop run the 7B test writer fell back to 3B
+    # anyway, so the measured standard-mode results already came from 3B; a 7B test writer on a 4 GB GPU spills to
+    # system RAM and writes the longest answer of the review. Generated tests are checked by the deterministic validator
+    # (core/testvalidity.py) whoever writes them. ROUTE_STANDARD_TESTS=large restores 7B; deep mode keeps 7B.
+    # Security keeps "auto" (7B for risky code): security accuracy comes before speed.
     "standard": {"planner": "small", "single": "medium", "bug": "medium", "security": "auto", "performance": "medium",
-                 "tests": "large", "critic": "medium", "judge": "medium", "fix": "large"},
+                 "tests": "medium", "critic": "medium", "judge": "medium", "fix": "large"},
     "deep": {"planner": "small", "single": "large", "bug": "large", "security": "large", "performance": "medium",
              "tests": "large", "critic": "large", "judge": "medium", "fix": "large"},
 }

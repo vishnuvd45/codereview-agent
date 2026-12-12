@@ -127,6 +127,8 @@ def test_large_model_check_counts_memory_freed_by_unloading_the_current_model(mo
     model is unloaded before 7B loads."""
     from app.config import get_settings
     from core import resources
+    monkeypatch.setenv("MIN_FREE_RAM_GB_LARGE", "4")   # the fixed threshold of that run (default is now "auto")
+    get_settings.cache_clear()
     snap = {"ram_free_gb": 2.4, "gpu": {"vram_free_mb": 1600.0}}
     monkeypatch.setattr(resources, "snapshot", lambda include_ollama=True: snap)
     monkeypatch.setattr(resources, "ollama_loaded",
@@ -139,6 +141,7 @@ def test_large_model_check_counts_memory_freed_by_unloading_the_current_model(mo
     assert reason and "counting 1.8 GB from unloading" in reason      # still too tight, and says why
     monkeypatch.setattr(resources, "ollama_loaded", lambda: None)    # Ollama unreachable: no credit, plain check
     assert "only 1.0 GB RAM free (needs" in resources.too_tight_for(big)
+    get_settings.cache_clear()
 
 
 def test_cut_off_answer_is_retried_with_a_larger_output_limit(monkeypatch):

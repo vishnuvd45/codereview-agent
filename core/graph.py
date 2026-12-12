@@ -584,7 +584,7 @@ def _run_review(filename: str, code: str, repo_dir: str | None, emit: Emit | Non
               "msg": " · ".join(f"{r}={m}" for r, m in routes.items() if r in ("planner", "single", "bug", "security",
                                                                               "performance", "tests", "critic", "judge"))
               + f" · max {get_settings().llm_max_concurrency} model call(s) at a time"})
-        ckey = cache.review_key(filename, code, opts.mode, routes, repo_dir)
+        ckey = cache.review_key(filename, code, opts.mode, routes, repo_dir, opts)
         if get_settings().review_cache:
             hit = cache.get_review(ckey)
             obs.count(obs.CACHE, "review", "hit" if hit else "miss")

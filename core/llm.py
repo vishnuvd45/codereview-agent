@@ -79,7 +79,7 @@ MAX_OUTPUT = {"planner": 500, "single": 2000, "bug": 1600, "security": 1600, "pe
 # When Ollama stops an answer at num_predict (done_reason "length") the JSON is cut off; the retry doubles the limit
 # instead of repeating the same request (laptop: the 7B test writer failed twice with "Unterminated string").
 MAX_OUTPUT_RETRY_CAP = 4096
-CACHE_VERSION = "v2"   # bump when prompts/schemas change meaningfully or a cache bug is fixed
+CACHE_VERSION = "v3"   # v3: keys hold model digest, schema, options and pipeline fingerprint (core/cache.py)
 
 
 class ModelGate:
@@ -483,6 +483,14 @@ class RoutedClient:
         self.provider = provider
         self.fallback = fallback   # another provider, used when this one fails (LLM_FALLBACK_PROVIDER)
 
+    def _generation(self, model: str) -> dict:
+        """Generation options that change the answer: part of the cache identity."""
+        from core import routing
+        s = get_settings()
+        large = self.provider == "ollama" and routing.tier_of(model, "ollama") == "large"
+        return {"temperature": 0.1, "max_output": MAX_OUTPUT.get(self.role, 1500),
+                "num_ctx": s.llm_num_ctx_large if large else s.llm_num_ctx}
+
     def _client(self, model: str):
         if model not in self._clients:
             self._clients[model] = self._make(model)
@@ -529,7 +537,9 @@ class RoutedClient:
         s = get_settings()
         # v2: v1 stored the answer of whichever model replied under the REQUESTED model's key, so 3B fallback answers
         # ("no findings") were replayed as 7B answers in 0 s on every later review (laptop, deep mode).
-        key = cache.key(CACHE_VERSION, self.chain[0], schema.__name__, prompt)
+        # Phase 5: the key also holds the provider, the model's digest, the full answer schema, the generation options
+        # and the pipeline's source fingerprint (core/cache.py), so a re-pulled model or a changed schema never replays.
+        key = cache.llm_key(self.provider, self.chain[0], schema, prompt, self._generation(self.chain[0]))
         if s.llm_cache:
             hit = cache.get_llm(key)
             obs.count(obs.CACHE, "llm", "hit" if hit is not None else "miss")

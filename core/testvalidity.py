@@ -135,19 +135,28 @@ def _is_true_literal(node: ast.AST) -> bool:
     return v is not UNKNOWN and bool(v)
 
 
-def _cannot_fail(node: ast.AST) -> bool:
+def _cannot_fail(node: ast.AST, built: dict[str, str] | None = None) -> bool:
     """Assertions that hold for every value: True, `x or True`, `len(x) >= 0`, isinstance(x, object), `x == x`,
-    `x is None or x is not None`."""
+    `x is None or x is not None`. `built` maps names bound to `SomeClass(...)` of the file to the class: such an object
+    is never None and always an instance of its class (`r = RateLimiter(3); assert r is not None`)."""
+    built = built or {}
     if _is_true_literal(node):
+        return True
+    if isinstance(node, ast.Compare) and len(node.ops) == 1 and isinstance(node.left, ast.Name) and node.left.id in built \
+            and isinstance(node.ops[0], (ast.IsNot, ast.NotEq)) and isinstance(node.comparators[0], ast.Constant) \
+            and node.comparators[0].value is None:
+        return True
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "isinstance" and len(node.args) == 2 \
+            and isinstance(node.args[0], ast.Name) and node.args[0].id in built and ast.unparse(node.args[1]) == built[node.args[0].id]:
         return True
     if isinstance(node, ast.BoolOp):
         if isinstance(node.op, ast.And):
-            return all(_cannot_fail(v) for v in node.values)
+            return all(_cannot_fail(v, built) for v in node.values)
         texts = {ast.unparse(v) for v in node.values}
         negated = {ast.unparse(v.operand) for v in node.values if isinstance(v, ast.UnaryOp) and isinstance(v.op, ast.Not)}
         nones = {(ast.unparse(v.left), type(v.ops[0])) for v in node.values if isinstance(v, ast.Compare) and len(v.ops) == 1
                  and isinstance(v.comparators[0], ast.Constant) and v.comparators[0].value is None}
-        return any(_cannot_fail(v) for v in node.values) or bool(texts & negated) or \
+        return any(_cannot_fail(v, built) for v in node.values) or bool(texts & negated) or \
             any((x, ast.Is) in nones and (x, ast.IsNot) in nones for x, _ in nones)
     if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "isinstance" and len(node.args) == 2:
         return ast.unparse(node.args[1]) == "object"
@@ -385,7 +394,12 @@ def _inspect_python(info: TestInfo, fn: ast.FunctionDef | ast.AsyncFunctionDef, 
     elif defined and not names & defined and "target" not in names:
         info.reject("no_target_call", "the test never uses anything from the reviewed file")
     elif asserts and not unittest_style and not raising and not helpers:
-        useful = [a for a in asserts if not _cannot_fail(a.test)]
+        built = {t.id: n.value.func.id for n in ast.walk(fn) if isinstance(n, ast.Assign) and isinstance(n.value, ast.Call)
+                 and isinstance(n.value.func, ast.Name) and n.value.func.id in classes for t in n.targets if isinstance(t, ast.Name)}
+        rebound = [t.id for n in ast.walk(fn) if isinstance(n, (ast.Assign, ast.AugAssign, ast.AnnAssign))
+                   for t in (n.targets if isinstance(n, ast.Assign) else [n.target]) if isinstance(t, ast.Name)]
+        built = {k: v for k, v in built.items() if rebound.count(k) == 1}
+        useful = [a for a in asserts if not _cannot_fail(a.test, built)]
         if not useful:
             info.reject("vacuous", "every assertion is true by itself, so the test can never fail")
         elif all(isinstance(a.test, ast.Compare) and len(a.test.ops) == 1 and isinstance(a.test.ops[0], (ast.Eq, ast.Is))
@@ -843,7 +857,10 @@ def _settle_value(r: TestResult, info: TestInfo, error: str) -> None:
             r.outcome = "invalid_test"
             r.reason = f"the test expects {want_n} items although the call asks for at most {p.name}={n}"
             return
-        if counting and want_n < have_n <= n and not isinstance(actual, str):
+        # fewer than n returned: only when the documentation names no filter ("up to limit products in stock" may
+        # leave fewer items, and then a smaller expected count may be right)
+        if counting and want_n < have_n <= n and not isinstance(actual, str) \
+                and (have_n == n or not testcheck.documented_filter(c.doc)):
             r.outcome = "invalid_test"
             r.reason = (f"the test expects {want_n} item(s) but the call asks for {p.name}={n} and the code returned {have_n}; "
                         "the expected value contradicts the function's own argument")

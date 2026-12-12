@@ -162,6 +162,29 @@ CHECK = re.compile(r"\[check: (?P<call>.+?) == .+ -> left (?P<left>.+), right (?
 COUNT_PARAMS = re.compile(r"(?i)^(n|k|count|limit|top|top_n|topn|num|number|size|how_many|max_items|max_results)$")
 
 
+# words that restrict which items a "top n" function returns ("up to limit products in stock", "the active users");
+# with one of them, fewer than n items can be right, so a smaller expected count is not a contradiction
+FILTERED = re.compile(r"(?i)\b(?:in stock|available|only|that|which|whose|where|with|without|except|excluding|unless|"
+                      r"active|valid|matching|enabled|visible|open|unread|non[- ]\w+|not)\b")
+
+
+def documented_filter(doc: str) -> bool:
+    """Does the documentation say that some items are left out? (unknown documentation counts as yes)"""
+    return not doc or bool(FILTERED.search(doc.strip().split("\n\n")[0]))
+
+
+def _function_doc(code: str, call_src: str) -> str:
+    try:
+        call = ast.parse(call_src.strip(), mode="eval").body
+        tree = ast.parse(code)
+    except SyntaxError:
+        return ""
+    if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name):
+        return ""
+    fn = next((n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == call.func.id), None)
+    return (ast.get_docstring(fn) or "") if fn else ""
+
+
 def _count_arg(code: str, call_src: str) -> int | None:
     """The value of the 'how many items' argument of a call like top(orders, n=3), using the function's default
     when the call leaves it out. None when the function has no such parameter or the value is not a literal."""
@@ -193,7 +216,9 @@ def check_contracts(results: list[TestResult], code: str) -> None:
     """Marks failed list-length expectations that contradict the call's own 'n' argument as invalid tests, before
     the judge sees them. Laptop run 2026-12-09: three tests expected ['Bob'] from top_customers(orders) with n=3
     (default) while 3 customers existed, and the 3B judge called them source bugs. A function asked for n items that
-    returns n (or every item when fewer exist) cannot be wrong about the COUNT; only the content can be."""
+    returns n (or every item when fewer exist) cannot be wrong about the COUNT; only the content can be. Fewer than n
+    counts only when the documentation names no filter: "up to n products in stock" can leave fewer items, and then a
+    smaller expected count may be right."""
     for r in results:
         if r.ok or r.outcome != "inconclusive":
             continue
@@ -208,6 +233,8 @@ def check_contracts(results: list[TestResult], code: str) -> None:
             continue
         n = _count_arg(code, m.group("call"))
         if n is None or len(left) > n or len(right) >= len(left):
+            continue
+        if len(left) < n and documented_filter(_function_doc(code, m.group("call"))):
             continue
         r.outcome = "invalid_test"
         r.reason = (f"the test expects {len(right)} item(s) but the call asks for n={n} and the code returned "

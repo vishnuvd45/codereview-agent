@@ -314,3 +314,78 @@ def test_expected_exception_belongs_to_the_method_not_to_the_constructor():
 def test_special_cases_in_many_phrasings(doc, value, when):
     [c] = extract(f'def f(xs):\n    """Do it.\n\n    {doc}\n    """\n')
     assert (value, when) in [(s.value, s.when) for s in c.specials]
+
+
+# ---------------- session of 2026-12-12: causes found on the retired holdout ----------------
+
+LIMITER = '''class RateLimiter:
+    """Allows at most limit calls per window seconds."""
+
+    def __init__(self, limit, window=60):
+        self.limit, self.window = limit, window
+'''
+
+
+@pytest.mark.parametrize("body", ["r = RateLimiter(3)\n    assert r is not None\n    assert True",
+                                  "r = RateLimiter(3)\n    assert isinstance(r, RateLimiter)",
+                                  "r = RateLimiter(3)\n    assert r != None and True"])
+def test_a_new_object_is_never_none(body):
+    _, infos = inspect(LIMITER, f"def test_x():\n    {body}\n", "python")
+    assert [i.problem for i in infos] == ["vacuous"]
+
+
+@pytest.mark.parametrize("body", ["r = RateLimiter(3)\n    assert r is not None\n    assert r.limit == 3",
+                                  "r = RateLimiter(3)\n    r = None\n    assert r is not None"])
+def test_a_new_object_with_a_real_check_is_not_vacuous(body):
+    _, infos = inspect(LIMITER, f"def test_x():\n    {body}\n", "python")
+    assert [i.problem for i in infos] == [""]
+
+
+SHIPPING = '''def shipping_cost(weight_kg, express=False):
+    """Shipping price in euros: 5 up to 2 kg, 9 above 2 kg. Express doubles the price.
+
+    :param weight_kg: parcel weight, must be positive
+    :raises ValueError: if weight_kg is not positive
+    """
+    if weight_kg <= 0:
+        raise ValueError("weight_kg must be positive")
+    price = 5 if weight_kg <= 2 else 9
+    return price * 2 if express else price
+'''
+
+
+def test_a_false_flag_is_not_a_special_input():
+    """express=False (the default) made every call look like a 'zero' input, so the documented raise condition was
+    never used against the test."""
+    _, infos = inspect(SHIPPING, "def test_x():\n    with pytest.raises(ValueError):\n        shipping_cost(0.5)\n", "python")
+    assert infos[0].problem == "wrong_boundary"
+    _, infos = inspect(SHIPPING, "def test_x():\n    with pytest.raises(ValueError):\n        shipping_cost(0)\n", "python")
+    assert infos[0].problem == ""
+    assert not contracts._special_input(False) and contracts._special_input(0)
+
+
+def test_value_for_a_condition_is_a_documented_result():
+    code = ('class Inventory:\n    def __init__(self):\n        self.stock = {}\n\n'
+            '    def count(self, item) -> int:\n        """Units in stock, 0 for an unknown item."""\n'
+            '        return self.stock.get(item, 0)\n')
+    count = next(c for c in extract(code) if c.name == "count")
+    assert (0, "an unknown item") in [(s.value, s.when) for s in count.specials]
+    tests = "def test_x():\n    with pytest.raises(KeyError):\n        Inventory().count('ghost')\n"
+    assert outcomes(code, tests) == {"test_x": "invalid_test"}
+
+
+def test_fewer_items_than_the_limit_can_be_right():
+    """'up to limit products in stock': the filter may leave fewer than limit items, so expecting fewer is no
+    contradiction of the argument. The top_customers case (the code returned exactly n) stays invalid."""
+    code = ('def best_sellers(products, limit=2):\n    """Return the names of up to limit products in stock, best selling first."""\n'
+            '    available = [p for p in products if p["stock"] >= 0]\n'
+            '    available.sort(key=lambda p: p["sold"], reverse=True)\n    return [p["name"] for p in available[:limit]]\n')
+    tests = 'def test_x():\n    assert best_sellers([{"name": "a", "sold": 3, "stock": 0}]) == []\n'
+    assert outcomes(code, tests) != {"test_x": "invalid_test"}
+
+
+@pytest.mark.parametrize("doc,filtered", [("Return the n customers who spent the most.", False),
+                                          ("Return the names of up to limit products in stock, best selling first.", True),
+                                          ("Return the n most recent active users.", True), ("", True)])
+def test_documented_filter(doc, filtered):
+    assert testcheck.documented_filter(doc) is filtered

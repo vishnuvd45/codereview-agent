@@ -125,6 +125,7 @@ def _raises(doc: str) -> list[Raise]:
 MUST_ELSE = re.compile(r"`?(\w+)`?\s+(?:must|has to|needs to|should) be\s+([^.;]+?)[,;]?\s+(?:otherwise|or else|else)\s+(?:an?\s+|raises?\s+)?`?(\w+(?:Error|Exception))`?")
 SPECIAL_IF_FIRST = re.compile(rf"\b(?:If|When)\s+([^.;]+?),?\s+(?:(?:it|this|the (?:function|method|\w+))\s+)?(?:returns?|gives?|yields?|is reported as|is)\s+({VALUE})(?=[\s.,;]|$)")
 SPECIAL_IF_LAST = re.compile(rf"(?<![\w.-])({VALUE})\s+(?:if\s+|when\s+|(?=until\s))([^.;,)]+)", re.I)
+SPECIAL_FOR = re.compile(rf"(?:,|;|\band)\s+({VALUE})\s+for\s+((?:an?|any|the|every|each)\s+[^.;,)]+)", re.I)   # "Units in stock, 0 for an unknown item"
 SPECIAL_EMPTY = re.compile(rf"(?:^|[.;]\s+)((?:An? empty|No|Zero)\s+\w+)\s+(?:costs?|counts?(?: as)?|means?|has|have|stays?|scores?|is|are)\s+(?:a \w+ of\s+)?({VALUE})(?=[\s.,;]|$)")
 
 
@@ -138,6 +139,7 @@ def _specials(doc: str) -> list[Special]:
             if not isinstance(_value(m.group(1)), bool)]
     out += [Special(_value(m.group(2)), m.group(1).strip()) for m in [*SPECIAL_IF_FIRST.finditer(flat), *SPECIAL_EMPTY.finditer(flat)]]
     out += [Special(_value(m.group(1)), m.group(2).strip()) for m in SPECIAL_IF_LAST.finditer(flat) if not isinstance(_value(m.group(1)), bool)]
+    out += [Special(_value(m.group(1)), m.group(2).strip()) for m in SPECIAL_FOR.finditer(flat) if not isinstance(_value(m.group(1)), bool)]
     seen: set[tuple[str, str]] = set()
     out = [x for x in out if (repr(x.value), x.when) not in seen and not seen.add((repr(x.value), x.when))]  # type: ignore[func-returns-value]
     return out
@@ -754,6 +756,8 @@ def _special_input(v: object) -> bool:
     """Inputs whose handling must be documented to count as documented: None, negative, zero, empty."""
     if v is None or v is UNKNOWN:
         return True
+    if isinstance(v, bool):                 # a False flag is an ordinary value, not "zero"
+        return False
     if isinstance(v, (int, float)):
         return v <= 0
     return isinstance(v, SIZED) and len(v) == 0

@@ -1,11 +1,22 @@
 """Writes cases/{test_validity,repair}/{dev,holdout}.jsonl from the case definitions.   python -m evals.reliability.build_cases"""
-from evals.reliability import families_dev, families_holdout, repair_defs, repair_dev, repair_dev2, repair_holdout
+from evals.reliability import (
+    families_dev,
+    families_holdout,
+    families_holdout2,
+    repair_defs,
+    repair_dev,
+    repair_dev2,
+    repair_holdout,
+)
 from evals.reliability.defs import build
 from evals.reliability.schema import check_set, dump, path_of
 
 
 def all_cases() -> dict[str, list]:
-    return {"dev": build(families_dev.FAMILIES, "dev"), "holdout": build(families_holdout.FAMILIES, "holdout")}
+    # families_holdout was scored repeatedly in sessions 1-2 and retired into dev on 2026-12-12;
+    # families_holdout2 is the fresh holdout written by a separate agent that did not see the validator
+    return {"dev": build(families_dev.FAMILIES + families_holdout.FAMILIES, "dev"),
+            "holdout": build(families_holdout2.FAMILIES, "holdout")}
 
 
 def repair_cases() -> dict[str, list]:

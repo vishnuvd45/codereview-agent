@@ -1,4 +1,4 @@
-"""Holdout split of the test-validity benchmark: other functions, other documentation styles. Written before the
+"""RETIRED HOLDOUT, now part of the dev split (2026-12-12): scored repeatedly in sessions 1-2. Originally: holdout split, other functions, other documentation styles. Written before the
 validator, never used to tune a rule. It only guards against over-fitting; the acceptance holdout is built by the
 independent auditor in Phase 6."""
 from evals.reliability.defs import A, E, Family, N, P, V, X

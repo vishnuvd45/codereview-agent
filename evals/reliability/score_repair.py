@@ -41,7 +41,8 @@ def apply_edits(code: str, edits) -> str:
     return "\n".join(lines) + "\n"
 
 
-def run_case(case: Case) -> dict:
+def run_case(case: Case, use_model: bool = False) -> dict:
+    """One case through the fix path. `use_model`: the fix model may be called (laptop only, evals/reliability/laptop.py)."""
     from core import fixes, policy, testvalidity, verify
     from core.models import Finding
     x = case.expected["finding"]
@@ -59,7 +60,7 @@ def run_case(case: Case) -> dict:
         results, source = run.results, run.tests
         verify.attach_test_evidence([f], results, source, case.code)
     fx = fixes.propose(filename=case.filename, language=case.language, code=case.code, finding=f, tests=results, test_source=source,
-                       repo_dir=None, before_facts=facts, client=None)
+                       repo_dir=None, before_facts=facts, client=_fix_client(case) if use_model else None)
     patched = apply_edits(case.code, fx.edits) if fx.edits else ""
     ok = bool(patched) and bool(case.trusted_tests) and hidden_pass(case, patched)
     eligible = case.expected["action"] == "fix"
@@ -67,6 +68,13 @@ def run_case(case: Case) -> dict:
             "should_abstain": not eligible, "status": fx.status, "abstained": fx.status == "abstained",
             "source": fx.checks[-1].source if fx.checks else "", "hidden_pass": ok, "verified_correct": fx.status == "verified" and ok,
             "reason": (fx.reason or "; ".join(fx.checks[-1].errors if fx.checks else []))[:300], "diff": fx.diff}
+
+
+def _fix_client(case: Case):
+    from core import routing
+    from core.llm import get_client
+    risk = routing.risk_of(case.code)
+    return lambda: get_client("fix", "standard", risk)
 
 
 def metrics_of(rows: list[dict]) -> dict[str, Ratio]:

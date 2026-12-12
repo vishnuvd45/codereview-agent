@@ -7,6 +7,7 @@ Plan and targets: [docs/RELIABILITY_PROGRAM.md](../../docs/RELIABILITY_PROGRAM.m
 | `schema.py` | `Case` (id, suite, language, split, category, family, code, reference, tests, labels, expected, trusted_tests) and the loader |
 | `metrics.py` | the metric formulas; each returns numerator and denominator |
 | `families_dev.py`, `families_holdout.py` | source of the test-validity cases: documented functions, one defect each, labelled tests |
+| `families_holdout2.py` | fresh test-validity holdout (2026-12-12, separate agent); `families_holdout.py` was retired into dev |
 | `build_cases.py` | writes `cases/{test_validity,repair}/{dev,holdout}.jsonl` |
 | `check_labels.py` | proves the labels by running the tests against the hidden reference and the defective code |
 | `score.py` | runs a suite and prints raw counts; `--layer baseline` repeats the v2.1.0 result |

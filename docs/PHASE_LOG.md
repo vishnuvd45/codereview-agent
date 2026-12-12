@@ -394,3 +394,25 @@ and after any patch; the import was moved into a function. No label was changed.
 
 Not measured: everything that needs the Qwen models, latency, RAM, VRAM, Docker. Static benchmark unchanged against
 `84a18bd`: 44/95 planted bugs found, 13 false alarms. Suite: 416 passed, 3 skipped. Expenditure $0.
+
+
+## 2026-12-12 · Phase 1 continued: fresh test-validity holdout (scheduled run, Session 1 prompt)
+
+The Saturday scheduled run carried the stored Session 1 prompt (Phases 0–1), although sessions 1 and 2 had already committed
+Phases 0–2 and session 3 never ran. The container still held session 1's uncommitted draft; it was superseded by origin and
+kept only on a local branch. Work stayed inside the prompt's scope (Phase 1).
+
+Baseline reproduced at `178c68e`: ruff clean, 416 passed / 3 skipped; static-only evals 46% / 79% (unchanged); `check_labels`
+243 cases, 0 problems; test-validity scores identical to session 2's record.
+
+| Change | Commit | Evidence |
+| --- | --- | --- |
+| Local sandbox: generated tests get a private HOME/USERPROFILE (a `rm ~/.env` that passed validation reached the real home; only Go was isolated) | `df61c65` | `test_local_sandbox_hides_the_real_home_folder`; all 9 languages still run |
+| Old holdout retired into dev; fresh holdout (20 families, 139 cases, 9 languages) by a separate agent that did not see the validator | `df791d0` | `check_labels` 0 problems; scored once before any change |
+| Validator: object-not-None vacuous tests; a `False` flag is not a "zero" input; "<value> for a <condition>" documents a result; fewer-than-n count rule only without a documented filter | `6cf217f` | 7 new unit tests; dev trusted 86/88 → 86/87, valid rejected 1 → 0 |
+
+Fresh holdout, before → after: trusted-set validity 40/46 (87.0%) → 40/45 (88.9%); invalid recognised 31/70 → 32/70;
+invalid/ambiguous used as proof 1/83 → 1/83; valid thrown away 2/58 → 2/58. **Target 98% not met on unseen data.**
+Repair suite unchanged (dev 73/94, holdout 30/46). `orders.py` stand-in review: tests 8/8, 3 fixes verified, 1 abstention.
+Suite: 429 passed, 3 skipped. Model-dependent metrics (Qwen test validity, model fixes, latency, RAM/VRAM): not yet measured.
+These are developer measurements, not independent verification.

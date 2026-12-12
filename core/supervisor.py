@@ -24,6 +24,46 @@ SECURITY_SIGNALS = re.compile(
 PERFORMANCE_SIGNALS = re.compile(r"(?m)^\s*(for|while)\b|\.forEach\(|\.map\(|\.filter\(|\bfor\s*\(|"
                                  r"execute\(|query\(|\.find\(|readFile|open\(|sorted\(|\.sort\(")
 MODES = ("fast", "standard", "deep")
+LOOP = re.compile(r"^\s*(?:for|while|foreach|loop|do)\b|\.(?:forEach|map|filter|reduce|each|times)\s*[({]|\bfor\s*\(")
+COSTLY = re.compile(r"execute\(|query\(|\.find\(|\.get\(\s*[\"'`]?https?|fetch\(|requests\.|urlopen|readFile|"
+                    r"open\(|fopen|\.read\(|\.write\(|sorted\(|\.sort\(|\.index\(|\.count\(|\bin\s+\w+\s*\)?\s*:?\s*$|"
+                    r"\.includes\(|\.indexOf\(|\.contains\(|SELECT|INSERT|UPDATE|re\.compile|new\s+RegExp|sleep\(|"
+                    r"\+=\s*(?:str\(|String\(|[\"'`f]|.*\+\s*[\"'`])|\.append\(.*\+|\.copy\(|deepcopy|list\(|\.keys\(\)|\bawait\b|"
+                    r"\.join\(")
+
+
+def performance_reason(code: str) -> str:
+    """Why a performance model call is worth it in standard mode, or "" when it is not (Phase 5).
+
+    The performance agent's findings on a small file are about work repeated inside loops (a query, a file read, a
+    sort, a membership test on a list, string concatenation) or nested loops. A file without such a loop gives the
+    agent nothing to find, and the call costs as much as any other specialist (laptop: 12.2 s generating on orders.py).
+    Indentation decides what is inside a loop; it holds for the formatted code of all nine languages."""
+    lines = code.split("\n")
+    for i, line in enumerate(lines):
+        if not LOOP.search(line) or line.lstrip().startswith(("#", "//", "*")):
+            continue
+        indent = len(line) - len(line.lstrip())
+        body = []
+        for nxt in lines[i + 1:i + 60]:
+            if nxt.strip() and len(nxt) - len(nxt.lstrip()) <= indent and not nxt.strip().startswith(("}", ")", "end")):
+                break
+            body.append(nxt)
+        if len(LOOP.findall(line)) > 1 or len(re.findall(r"\.(?:forEach|map|filter|reduce|some|every|find)\(", line)) > 1:
+            return f"nested loop at line {i + 1}"
+        stripped = line.lstrip()
+        if re.match(r"(?:for|while)\b[^:]*:\s*\S", stripped) and not stripped.startswith(("for (", "for(")):
+            rest = stripped.split(":", 1)[1]           # one-line Python loop: `for x in xs: total += x`
+        elif stripped.startswith(("for", "while", "foreach", "loop", "do")):
+            rest = ""                                  # the loop header itself (`for o in orders:`) is not loop work
+        else:
+            rest = line[LOOP.search(line).end():]      # `.forEach(x => ...)` written on one line
+        for b in [rest] + body:
+            if LOOP.search(b):
+                return f"nested loop at line {i + 1}"
+            if COSTLY.search(b):
+                return f"repeated work inside the loop at line {i + 1}"
+    return ""
 
 
 @dataclass
@@ -59,11 +99,13 @@ def plan(code: str, language: str, mode: str = "standard") -> Plan:
             p.reasons["security"] = "deep mode" if mode == "deep" else "code touches data, input, files, network or secrets"
         else:
             p.reasons["security"] = "skipped: no SQL, shell, files, network, crypto or auth code"
-        if mode == "deep" or PERFORMANCE_SIGNALS.search(code) and lines > 15:
+        perf = performance_reason(code) if PERFORMANCE_SIGNALS.search(code) else ""
+        if mode == "deep" or complexity != "small" and PERFORMANCE_SIGNALS.search(code) or perf:
             p.agents.append("performance")
-            p.reasons["performance"] = "deep mode" if mode == "deep" else "code has loops or I/O"
+            p.reasons["performance"] = ("deep mode" if mode == "deep" else perf or
+                                        f"{complexity} file with loops or I/O")
         else:
-            p.reasons["performance"] = "skipped: no loops or I/O worth checking"
+            p.reasons["performance"] = "skipped: no loop that repeats I/O, queries, sorting or nested work"
         if can_test:
             p.agents += ["tests", "judge"]
             p.reasons["tests"] = f"{language} tests can run in the {sandbox.mode_for(language)} sandbox"

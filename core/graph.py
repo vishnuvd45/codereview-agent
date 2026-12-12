@@ -420,6 +420,15 @@ def critic_node(state: State, config: RunnableConfig) -> dict:
             final = finalize(raw_checked)
             return {"_result": (policy.overall_risk(final), verify.summarize(final, len(rejected), tests), final, []),
                     "_status": "skip", "_note": "verifier only in this mode"}
+        if verifying and raw_checked and all(f.status in ("supported", "confirmed") for f in raw_checked):
+            # Phase 5: the critic may not remove a finding the code supports (finalize restores it), so with every
+            # remaining AI finding supported or confirmed its call could not change the result. Rejected ones are
+            # already gone (deterministic verifier).
+            rejected.extend(raw_rejected)
+            final = finalize(raw_checked)
+            return {"_result": (policy.overall_risk(final), verify.summarize(final, len(rejected), tests), final, []),
+                    "_status": "skip", "_count": f"{len(raw) + len(facts)} → {len(final)}",
+                    "_note": "every AI finding is supported by the code: nothing for the critic to remove"}
         cl = rt.client("critic")
         res = cl.generate(prompts.critic_prompt(filename, state["language"], code, raw, tests, "", state.get("sandbox_mode", "off"),
                                                 facts), CriticResult)

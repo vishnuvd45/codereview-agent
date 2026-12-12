@@ -185,11 +185,15 @@ class OllamaClient:
             "keep_alive": self.keep_alive,
         }
         g = gate()
+        t_wait = time.perf_counter()
         g.acquire(self.model)
+        turn_wait = round(time.perf_counter() - t_wait, 1)   # waiting for this process's turn (one call at a time)
         try:
             if self.unload_on_switch and g.loaded and g.loaded != self.model:
                 self._unload(g.loaded)  # free GPU/RAM before loading a different model
-            return self._call(payload, schema, ctx)
+            result = self._call(payload, schema, ctx)
+            self.stats.set(**{**self.stats.last(), "turn_wait": turn_wait})
+            return result
         finally:
             g.release(self.model)
 

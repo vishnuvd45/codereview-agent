@@ -215,6 +215,8 @@ class Review(BaseModel):
     counts: dict[str, int] = Field(default_factory=dict)
     static_tools: list[str] = Field(default_factory=list)
     profile: dict[str, dict] = Field(default_factory=dict)
+    # where the time went (Phase 5): cold start or warm, model load, generating, waiting for a turn, tools, sandbox
+    phases: dict = Field(default_factory=dict)
     context: list[ContextChunk] = Field(default_factory=list)
     repo: dict = Field(default_factory=dict)   # repository index stats: files, symbols, edges, parsed/cached, denied
     timings: dict[str, float] = Field(default_factory=dict)

@@ -603,6 +603,7 @@ def _run_review(filename: str, code: str, repo_dir: str | None, emit: Emit | Non
                 emit({"type": "log", "tag": "cache", "level": "info",
                       "msg": "same file and settings were reviewed before: returning the cached review (no model calls)"})
                 return review
+    loaded_at_start = resources.ollama_loaded() if client is None else None
     with resources.Monitor() as mon:
         final = _GRAPH.invoke(
             {"filename": filename, "language": language, "code": code, "repo_dir": repo_dir,
@@ -625,6 +626,7 @@ def _run_review(filename: str, code: str, repo_dir: str | None, emit: Emit | Non
                      "answering one request at a time. Set OLLAMA_NUM_PARALLEL=4 and restart Ollama."})
     review.errors = final.get("errors", [])
     review.mode = rt.options.mode
+    review.phases = phases_of(review.profile, review.timings, loaded_at_start, set(routes.values()) if client is None else set())
     review.seconds = round(time.perf_counter() - start, 2)
     review.models = {role: getattr(c, "model", "") for role, c in clients.items()}
     from core.llm import gate
@@ -642,6 +644,28 @@ def _run_review(filename: str, code: str, repo_dir: str | None, emit: Emit | Non
     emit({"type": "log", "tag": "done", "msg": f"{n} comment{'s' if n != 1 else ''} · risk {review.risk} · "
           f"{review.seconds}s · {tokens} tokens", "level": "info"})
     return review
+
+
+TOOL_NODES = ("retrieve", "static", "quality", "sandbox", "fix")
+
+
+def phases_of(profile: dict, timings: dict, loaded_at_start: list | None, models: set[str]) -> dict:
+    """Where the time of one review went (Phase 5 profiling). `model_load_s`, `generating_s` and `ollama_queue_s` come
+    from Ollama's own durations; `turn_wait_s` is the time agents waited for their turn at the one-call-at-a-time gate;
+    tool, sandbox and fix times are the node times (the sandbox and fix nodes include their model calls, listed
+    separately in `profile`). `start` is "cold" when none of the review's models was loaded when it began, "warm" when
+    one was, "unknown" without Ollama information (stub models, hosted providers)."""
+    p = [v or {} for v in profile.values()]
+    loaded = {m.get("model") for m in loaded_at_start or []}
+    start = "unknown" if loaded_at_start is None or not models else ("warm" if loaded & models else "cold")
+    load = sum(x.get("load") or 0 for x in p)
+    model = sum(x.get("model") or 0 for x in p)
+    return {"start": start, "model_calls": sum(1 for x in p if x.get("model_name") and not x.get("cached")),
+            "cached_calls": sum(1 for x in p if x.get("cached")),
+            "model_load_s": round(load, 1), "generating_s": round(max(0.0, model - load), 1),
+            "ollama_queue_s": round(sum(x.get("queued") or 0 for x in p), 1),
+            "turn_wait_s": round(sum(x.get("turn_wait") or 0 for x in p), 1),
+            **{f"{n}_s": round((timings.get(n) or 0) / 1000, 1) for n in TOOL_NODES}}
 
 
 def run_static_review(filename: str, code: str) -> Review:

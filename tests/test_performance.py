@@ -281,3 +281,27 @@ def test_standard_mode_routes_the_test_writer_to_3b_and_keeps_security_on_7b_for
     assert routing.resolve("security", "standard", "high") == t["large"]
     monkeypatch.setenv("ROUTE_STANDARD_TESTS", "large")
     assert routing.resolve("tests", "standard") == t["large"]
+
+
+# ---------------- cold vs warm profiling ----------------
+
+def test_phases_split_cold_and_warm_and_the_kinds_of_time():
+    from core.graph import phases_of
+    profile = {"bug": {"model_name": "m3", "model": 12.0, "load": 2.0, "queued": 0.5, "turn_wait": 0.0},
+               "security": {"model_name": "m3", "model": 8.0, "load": 0.0, "queued": 0.0, "turn_wait": 11.0},
+               "tests": {"model_name": "m3", "cached": True, "model": 0.0}}
+    timings = {"static": 3200, "sandbox": 9100, "fix": 400, "retrieve": 5}
+    cold = phases_of(profile, timings, [], {"m3"})
+    assert cold["start"] == "cold" and cold["model_load_s"] == 2.0 and cold["generating_s"] == 18.0
+    assert cold["turn_wait_s"] == 11.0 and cold["static_s"] == 3.2 and cold["sandbox_s"] == 9.1
+    assert cold["model_calls"] == 2 and cold["cached_calls"] == 1
+    assert phases_of(profile, timings, [{"model": "m3"}], {"m3"})["start"] == "warm"
+    assert phases_of(profile, timings, None, {"m3"})["start"] == "unknown"     # Ollama unreachable / stub models
+
+
+def test_review_carries_its_phases(monkeypatch):
+    from conftest import SAMPLE, FakeLLM
+
+    from core.graph import run_review
+    review = run_review("helpers.py", SAMPLE, client=lambda r: FakeLLM(r, delay=0), options=Options(mode="standard"))
+    assert review.phases["start"] == "unknown" and "static_s" in review.phases and "turn_wait_s" in review.phases

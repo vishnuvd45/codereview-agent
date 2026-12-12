@@ -450,6 +450,10 @@ def _run_local(lang: Lang, steps: list[Step], work: Path, repo_dir, module_name,
     out_dir.mkdir()
     secret = ("GITHUB_", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "AWS_", "AZURE_")
     env = {k: v for k, v in os.environ.items() if not k.startswith(secret)}
+    # generated tests never see the user's real home folder (a `rm ~/.env` that slipped past validation lands in out/)
+    home = out_dir / "home"
+    home.mkdir()
+    env.update({"HOME": str(home), "USERPROFILE": str(home)})
     env.update({k: v.replace("{out}", str(out_dir)) for k, v in lang.env.items()})
     env.update(_safe_env(extra_env))
     env.update({"PYTHONDONTWRITEBYTECODE": "1", "MODULE_NAME": module_name})

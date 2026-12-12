@@ -1,5 +1,6 @@
 """Runs a buggy file + tests through the real sandbox for every supported language.
 A language is skipped when its tools are not installed (CI has all of them)."""
+import os
 import shutil
 
 import pytest
@@ -229,3 +230,15 @@ def test_missing_library_is_marked_as_environment():
         pytest.skip("node not installed")
     results, _ = run_tests("const express = require('express');\n", "test('x', () => {});", language="javascript")
     assert results[0].name == "load file" and "environment problem" in results[0].error
+
+
+def test_local_sandbox_hides_the_real_home_folder():
+    """A generated test that writes to ~ must not reach the user's home folder in local mode."""
+    if mode_for("python") != "local":
+        pytest.skip("python sandbox is not local here")
+    real_home = os.path.expanduser("~")
+    tests = ("import os\n\ndef test_home():\n"
+             f"    assert os.path.expanduser('~') != {real_home!r}\n"
+             "    assert os.environ.get('USERPROFILE') == os.environ['HOME']\n")
+    results, _ = run_tests("def f():\n    return 1\n", tests, language="python")
+    assert {r.name: r.ok for r in results} == {"test_home": True}

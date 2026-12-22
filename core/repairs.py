@@ -1338,6 +1338,10 @@ def repair_yaml(src: Source, f: Finding) -> Analysis:
 
 
 SHELL_SYNTAX = re.compile(r"[|&;<>()$`\\\"'*?\[\]#~=%!{}\n]")
+# not programs but parts of cmd.exe or sh: without a shell they fail with "file not found" (Windows laptop: echo)
+SHELL_BUILTINS = frozenset("""assoc break call cd chdir cls color copy date del dir echo endlocal erase exit for ftype goto if md mkdir
+    mklink move path pause popd prompt pushd rd rem ren rename rmdir set setlocal shift start time title type ver verify vol
+    alias bg command eval exec export fg hash jobs local read readonly return source trap ulimit umask unalias unset wait .""".split())
 RUNNERS = ("subprocess.run", "subprocess.call", "subprocess.check_call", "subprocess.check_output", "subprocess.Popen")
 
 
@@ -1371,6 +1375,9 @@ def repair_command(src: Source, f: Finding) -> Analysis:
     words = [w for w in words if w]
     if not words or not isinstance(words[0][0], str) or len(words[0]) != 1:
         raise Unsafe("the program itself comes from a variable: which programs may run?")
+    if str(words[0][0]).lower() in SHELL_BUILTINS:
+        raise Unsafe(f"'{words[0][0]}' is a command of the shell itself (on Windows or Linux), so it does not run without a shell; "
+                     "use the matching Python function (print, shutil, os, pathlib) instead", ask=False)
     args = []
     for w in words:
         if len(w) == 1:

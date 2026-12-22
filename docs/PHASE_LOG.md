@@ -454,3 +454,7 @@ Measured on the laptop (Docker sandbox, real models): 569 s standard, 898 s and 
 
 The command line now prints where the time went. Benchmarks (dev): test validity 187/246 (was 186), false proof 0/131, repairs 73/94, 0 wrongly
 verified. Not measured yet: the effect on time and results with the real models.
+
+Laptop run of the suite (same evening): 519 passed, 1 failed, 25 skipped. The failure was a real gap: the new shell repair turned
+`echo {x}` into `["echo", x]`, but `echo`, `dir`, `copy`, ... are part of the shell on Windows and not programs. Such commands are no
+longer repaired this way, and a model patch that does it is rejected.

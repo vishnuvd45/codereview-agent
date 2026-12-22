@@ -116,12 +116,25 @@ def test_shell_injection_is_repaired_by_code_and_no_longer_blocked_by_bandit_not
     assert '+    return subprocess.run(["ping", "-c", "1", str(host)], capture_output=True).returncode == 0' in fx.diff
 
 
-def test_the_repaired_command_passes_input_as_one_argument():
-    code = 'import subprocess\n\n\ndef say(text):\n    return subprocess.run(f"echo {text}", shell=True, capture_output=True, text=True).stdout\n'
+def test_the_repaired_command_passes_input_as_one_argument(monkeypatch):
+    import subprocess
+    code = 'import subprocess\n\n\ndef look(host):\n    return subprocess.run(f"nslookup -debug {host}", shell=True, capture_output=True)\n'
     fx = propose(tool("bandit:B602", code), code)
+    assert fx.status == "verified"
+    seen = []
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: seen.append((a, k)))      # nothing is started: same result on every system
     ns = {}
     exec(fixes.apply_patch(code, fx.line, fx.end_line, fx.replacement), ns)  # noqa: S102
-    assert fx.status == "verified" and ns["say"]("a; echo hacked") == "a; echo hacked\n"
+    ns["look"]("a; echo hacked")
+    assert seen == [((["nslookup", "-debug", "a; echo hacked"],), {"capture_output": True})]
+
+
+@pytest.mark.parametrize("command", ["echo {name}", "dir {name}", "DEL {name}", "copy {name} backup", "type {name}", "source {name}"])
+def test_shell_builtins_are_not_turned_into_programs(command):
+    """`echo` is no program on Windows: the repaired file would fail with FileNotFoundError (laptop, 2026-12-22)."""
+    code = f'import subprocess\n\n\ndef run(name):\n    return subprocess.run(f"{command}", shell=True)\n'
+    fx = propose(tool("bandit:B602", code), code)
+    assert fx.status != "verified" and not fx.diff and "shell itself" in fx.reason
 
 
 @pytest.mark.parametrize("command", ["f\"cat {name} | wc -l\"", "f\"grep '{name}' log\"", "f\"{name} --version\"", "f\"ls $HOME/{name}\""])
@@ -268,3 +281,15 @@ def test_whole_review_of_the_sample_with_a_wrong_judge():
     assert page.status == "confirmed" and "test_page_full" in page.evidence and "test_page_last_page" not in page.evidence
     status = {f.line: x.status for x in review.fixes for f in review.findings if f.id == x.finding_id}
     assert (status[16], status[31], status[7]) == ("verified",) * 3 and status[35] == status[12] == "abstained"
+
+
+def test_a_model_patch_that_runs_a_shell_builtin_as_a_program_is_rejected():
+    code = 'import subprocess\n\n\ndef say(name):\n    return subprocess.run(f"echo {name}", shell=True)\n'
+
+    def check(new):
+        return fixes.validate(filename="user_service.py", language="python", code=code, finding=tool("bandit:B602", code), replacement=new,
+                              before_facts=fixes.facts("user_service.py", "python", code), tests_before=[], test_source="", repo_dir=None,
+                              iteration=1, source="fix agent")[0]
+    bad = check('    return subprocess.run(["echo", name])')
+    assert bad.verdict == "failed" and "not a program" in bad.rejected[0]
+    assert check('    return subprocess.run(["whoami", name])').verdict == "verified"

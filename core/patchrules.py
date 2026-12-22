@@ -207,6 +207,8 @@ def violations(before: str, after: str, finding: Finding, language: str, replace
             out += _python_rules(old, new, finding, cat, repo_modules, before)
             if cat == "sql":
                 out += _sql_rules(old, new, finding)
+            if cat == "command":
+                out += _command_rules(new)
     else:
         names = Counter(FOREIGN_DEF.findall(before)) - Counter(FOREIGN_DEF.findall(after))
         if names:
@@ -290,6 +292,20 @@ def _sql_rules(old: ast.Module, new: ast.Module, finding: Finding) -> list[str]:
             if lost:
                 out.append(f"the value {', '.join(sorted(lost))} no longer reaches the query")
     return list(dict.fromkeys(out))
+
+
+def _command_rules(new: ast.Module) -> list[str]:
+    """["echo", text] without a shell: no tool complains, but on Windows there is no program called echo."""
+    from core.repairs import RUNNERS, SHELL_BUILTINS
+    for c in ast.walk(new):
+        if not (isinstance(c, ast.Call) and ast.unparse(c.func) in RUNNERS and c.args and isinstance(c.args[0], (ast.List, ast.Tuple))):
+            continue
+        first = c.args[0].elts[0] if c.args[0].elts else None
+        if isinstance(first, ast.Constant) and str(first.value).lower() in SHELL_BUILTINS \
+                and not any(k.arg == "shell" for k in c.keywords):
+            return [f"'{first.value}' is a command of the shell itself, not a program; without a shell it fails. Use the matching "
+                    "Python function (print, shutil, os, pathlib)"]
+    return []
 
 
 def _foreign_sql_rules(before: str, after: str) -> list[str]:

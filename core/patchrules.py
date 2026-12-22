@@ -205,6 +205,8 @@ def violations(before: str, after: str, finding: Finding, language: str, replace
     if language == "python":
         if old is not None and new is not None:
             out += _python_rules(old, new, finding, cat, repo_modules, before)
+            if cat == "sql":
+                out += _sql_rules(old, new, finding)
     else:
         names = Counter(FOREIGN_DEF.findall(before)) - Counter(FOREIGN_DEF.findall(after))
         if names:
@@ -219,7 +221,87 @@ def violations(before: str, after: str, finding: Finding, language: str, replace
                    "database/sql", "path/filepath", "os/exec", "context", "time", "regexp"}
         if added - builtin:
             out.append("the patch adds a dependency: " + ", ".join(sorted(added - builtin)))
+        if cat == "sql":
+            out += _foreign_sql_rules(before, after)
     return out
+
+
+SQL_RUN = {"execute", "executemany", "executescript", "raw", "read_sql", "read_sql_query", "fetch", "fetchrow", "fetchval", "query"}
+SQL_START = re.compile(r"(?i)\b(?:select\s.+\bfrom|insert\s+into|update\s+\S+\s+set|delete\s+from)\b", re.S)
+# db.query("... WHERE id = ?") with the call closed right after the text: a placeholder without a value
+FOREIGN_UNBOUND = re.compile(r"""(?i)\.(?:query|execute|get|all|run|exec|queryrow)\(\s*(["'`])[^"'`]*\b(?:select|insert|update|delete)\b[^"'`]*(?:=|<|>|\(|,|\blike|\bin)\s*(?:\?|\$\d|%s)[^"'`]*\1\s*\)""")
+
+
+def _placeholders(sql: str) -> int:
+    """Positional placeholders (? or %s) outside quoted SQL literals."""
+    text = re.sub(r"'(?:[^']|'')*'", "''", sql)
+    return len(re.findall(r"(?<!%)%s", text)) or text.count("?")
+
+
+def _sql_rules(old: ast.Module, new: ast.Module, finding: Finding) -> list[str]:
+    """A patch for SQL injection must pass every value as a parameter. Replacing `{order_id}` by `?` silences the tool,
+    but without the parameter the query fails (or, with the value dropped, returns the wrong row), and that patch looked
+    "verified" because the static rule no longer fires. Only statements the patch changed are checked."""
+    out: list[str] = []
+    a, b = _functions(old), _functions(new)
+    pairs = [(fn, b[n]) for n, fn in a.items() if n in b and not isinstance(fn, ast.ClassDef)] + [(old, new)]
+    for fn, then in pairs:
+        if ast.dump(fn) == ast.dump(then):
+            continue
+        known = {ast.dump(n) for n in _own(fn) if isinstance(n, (ast.Call, ast.Assign))}
+        texts: dict[str, list[ast.Assign]] = {}
+        for n in _own(then):
+            if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name):
+                texts.setdefault(n.targets[0].id, []).append(n)
+        inserted = {x.id for n in _own(fn) if getattr(n, "lineno", 0) in range(finding.line, finding.end_line + 1)
+                    and isinstance(n, (ast.JoinedStr, ast.BinOp, ast.Call)) for x in ast.walk(n) if isinstance(x, ast.Name)}
+        for call in _own(then):
+            if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute) and call.func.attr in SQL_RUN and call.args):
+                continue
+            sql, source = call.args[0], None
+            if isinstance(sql, ast.Name) and len(texts.get(sql.id, [])) == 1:
+                source = texts[sql.id][0]
+                sql = source.value
+            if ast.dump(call) in known and (source is None or ast.dump(source) in known):
+                continue                                                  # this statement was not touched
+            words = " ".join(str(c.value) for c in ast.walk(sql) if isinstance(c, ast.Constant) and isinstance(c.value, str))
+            if not SQL_START.search(words):
+                continue
+            if isinstance(sql, ast.JoinedStr):
+                out.append("the SQL text is still an f-string; use a plain string with placeholders and pass the values "
+                           "as a tuple: execute(query, (value,))")
+                continue
+            if not (isinstance(sql, ast.Constant) and isinstance(sql.value, str)):
+                continue                                                  # still built from parts: the static rule decides
+            params = next((k.value for k in call.keywords if k.arg in ("params", "parameters", "args", "vars")), None) or \
+                (call.args[1] if len(call.args) > 1 else None)
+            marks = _placeholders(sql.value)
+            if marks and params is None:
+                out.append(f"the SQL text has {marks} placeholder(s) but {call.func.attr}() gets no values; pass them as a "
+                           "tuple: execute(query, (value,))")
+            elif call.func.attr == "execute" and marks and isinstance(params, (ast.Tuple, ast.List)) and \
+                    not any(isinstance(e, ast.Starred) for e in params.elts) and len(params.elts) != marks:
+                out.append(f"the SQL text has {marks} placeholder(s) but {len(params.elts)} value(s) are passed")
+            elif call.func.attr == "execute" and marks and isinstance(params, ast.Name) and params.id in inserted and params.id not in texts:
+                out.append(f"({params.id}) is not a tuple; write ({params.id},)")
+        if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            args = {n for n, _, _ in _interface(fn)} & inserted
+            lost = args - {n.id for n in _own(then) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
+            if lost:
+                out.append(f"the value {', '.join(sorted(lost))} no longer reaches the query")
+    return list(dict.fromkeys(out))
+
+
+def _foreign_sql_rules(before: str, after: str) -> list[str]:
+    """The same check for other languages, on the lines the patch added."""
+    from core import static
+    added = Counter(after.split("\n")) - Counter(before.split("\n"))
+    for line in added:
+        if static.SQL_KW.search(line) and static.SQL_INTERP.search(line) and not static._sql_text_is_fixed(line):
+            return ["the SQL text is still built from values; use placeholders and pass the values as parameters"]
+        if FOREIGN_UNBOUND.search(line):
+            return ["the SQL text has a placeholder but no value is passed with it"]
+    return []
 
 
 def _module_names(tree: ast.Module) -> set[str]:

@@ -241,6 +241,39 @@ Answer with JSON: {{"checks": [{{"function", "promise", "verdict", "why"}}],
 "findings": [{{"quote", "line", "end_line", "severity", "title", "message", "fix"}}]}}"""
 
 
+SQL_FIX_EXAMPLES = {
+    "python": """WRONG  query = f"SELECT * FROM users WHERE name = {name}"        (value inside the SQL text)
+WRONG  query = f"SELECT * FROM users WHERE name = ?"             (still an f-string, and no value is passed)
+WRONG  db.execute("SELECT * FROM users WHERE name = ?", (name))  (not a tuple: the comma is missing)
+RIGHT  query = "SELECT * FROM users WHERE name = ?"
+       row = db.execute(query, (name,)).fetchone()
+RIGHT  cur.execute("UPDATE items SET qty = ? WHERE sku = ? AND shop = ?", (qty, sku, shop))
+RIGHT  cur.execute("SELECT id FROM users WHERE name LIKE ?", (f"%{text}%",))   (wildcards belong to the value)
+Placeholder: ? for sqlite3; %s (never quoted) for psycopg2 and MySQL.""",
+    "javascript": """WRONG  db.query(`SELECT * FROM users WHERE name = ${name}`)
+RIGHT  db.query("SELECT * FROM users WHERE name = ?", [name])      (mysql, sqlite3)
+RIGHT  db.query("SELECT * FROM users WHERE name = $1", [name])     (pg)""",
+    "java": """WRONG  stmt.executeQuery("SELECT * FROM users WHERE name = '" + name + "'")
+RIGHT  PreparedStatement ps = conn.prepareStatement("SELECT * FROM users WHERE name = ?");
+       ps.setString(1, name);
+       ResultSet rs = ps.executeQuery();""",
+    "go": """WRONG  db.Query(fmt.Sprintf("SELECT id FROM users WHERE name = '%s'", name))
+RIGHT  db.Query("SELECT id FROM users WHERE name = $1", name)      (Postgres; use ? for MySQL and SQLite)""",
+    "php": """WRONG  $db->query("SELECT * FROM users WHERE name = '$name'");
+RIGHT  $st = $db->prepare("SELECT * FROM users WHERE name = ?");
+       $st->execute([$name]);""",
+}
+SQL_FIX_EXAMPLES["typescript"] = SQL_FIX_EXAMPLES["javascript"]
+
+
+def _fix_examples(finding: Finding, language: str) -> str:
+    """Worked examples for the fix a 3B model gets wrong: SQL parameters."""
+    from core.verify import category
+    if (finding.category if finding.category not in ("", "other") else category(finding)) != "sql" or language not in SQL_FIX_EXAMPLES:
+        return ""
+    return f"\nHow to fix SQL injection (examples from other code, do not copy the names):\n{SQL_FIX_EXAMPLES[language]}\n"
+
+
 def fix_prompt(filename: str, language: str, code: str, finding: Finding,
                history: Sequence[tuple[str, FixCheck]] = (), analysis: str = "", tests: str = "") -> str:
     """Fix agent: one minimal replacement for the finding's lines. Earlier failed attempts come back as evidence."""
@@ -265,7 +298,7 @@ Lines {finding.line}-{finding.end_line} now:
 ```
 {original}
 ```
-{tries}
+{_fix_examples(finding, language)}{tries}
 Rules:
 - replacement: the new code for lines {finding.line}-{finding.end_line} ONLY, with the file's exact indentation.
   It may be more or fewer lines. No line numbers, no explanations, no code fences inside it.

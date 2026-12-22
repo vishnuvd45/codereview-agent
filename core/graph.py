@@ -178,7 +178,7 @@ def _sum_stats(calls: Sequence[dict | None]) -> dict | None:
     if not known:
         return None
     out = dict(known[-1])
-    for k in ("wall", "model", "queued", "load", "turn_wait", "prompt_tokens", "output_tokens"):
+    for k in ("wall", "model", "queued", "load", "unload", "turn_wait", "prompt_tokens", "output_tokens"):
         vals = [c[k] for c in known if c.get(k) is not None]
         if vals:
             out[k] = round(sum(vals), 1)
@@ -557,12 +557,16 @@ def fix_node(state: State, config: RunnableConfig) -> dict:
         code, filename, lang = state["code"], state["filename"], state["language"]
         before = fixes.facts(filename, lang, code)
         made = []
+
+        def fix_client(f: Finding) -> LLMClient:
+            need = routing.fix_need(f.severity, f.category)
+            return rt.client(f"fix_{need}" if need else "fix")
         for f in todo:
             if rt.cancelled():
                 raise Cancelled()
             fx = fixes.propose(filename=filename, language=lang, code=code, finding=f, tests=review.tests,
                                test_source=review.test_source, repo_dir=state.get("repo_dir"), before_facts=before,
-                               client=lambda: rt.client("fix"), max_iterations=s.fix_max_iterations,
+                               client=lambda f=f: fix_client(f), max_iterations=s.fix_max_iterations,
                                log_fn=lambda m, lvl: _log(config, "fix", m, lvl))
             made.append(fx)
         review.fixes = made
@@ -605,6 +609,11 @@ def build_graph() -> CompiledStateGraph:
 _GRAPH = None
 
 
+# clients that share an agent role but need another model or priority: name -> (role, mode, need)
+VARIANTS = {"tests_retry": ("tests", "standard", ""),        # the second chance of the test writer: standard mode's model
+            "fix_priority": ("fix", "", "priority"), "fix_minor": ("fix", "", "minor")}
+
+
 def run_review(filename: str, code: str, repo_dir: str | None = None, emit: Emit | None = None,
                cancelled: Callable[[], bool] | None = None, client: Callable[[str], LLMClient] | None = None,
                options: Options | None = None) -> Review:
@@ -633,10 +642,10 @@ def _run_review(filename: str, code: str, repo_dir: str | None, emit: Emit | Non
 
     def get(role: str) -> LLMClient:  # one client per role per run, so usage is counted per role
         if role not in clients:
-            if role == "tests_retry":       # the second chance of the test writer: standard mode's model
-                clients[role] = client("tests") if client else get_client("tests", "standard", rt.risk)
-            else:
-                clients[role] = client(role) if client else get_client(role, opts.mode, rt.risk)
+            base, mode, need = VARIANTS.get(role, (role, "", ""))
+            clients[role] = cl = client(base) if client else get_client(base, mode or opts.mode, rt.risk, need)
+            if isinstance(cl, RoutedClient):
+                cl.on_event = lambda msg, lvl: emit({"type": "log", "tag": "model", "msg": f"{role}: {msg}", "level": lvl})
         return clients[role]
 
     opts = options or Options()
@@ -683,22 +692,23 @@ def _run_review(filename: str, code: str, repo_dir: str | None, emit: Emit | Non
     review.profile = final.get("profile", {})
     queued = sum((p or {}).get("queued") or 0 for p in review.profile.values())
     generating = sum((p or {}).get("model") or 0 for p in review.profile.values())
-    if queued > 20 and queued > generating:
+    limit = get_settings().llm_max_concurrency
+    if limit > 1 and queued > 20 and queued > generating:   # with a limit of 1 a queue inside Ollama has another cause
         emit({"type": "log", "tag": "speed", "level": "warn",
               "msg": f"agents waited {queued:.0f}s in the Ollama queue vs {generating:.0f}s generating: Ollama is "
-                     "answering one request at a time. Set OLLAMA_NUM_PARALLEL=4 and restart Ollama."})
+                     f"answering one request at a time. Run scripts/ollama-env.ps1 -Parallel {limit} and restart Ollama."})
     review.errors = final.get("errors", [])
     review.mode = rt.options.mode
     review.phases = phases_of(review.profile, review.timings, loaded_at_start, set(routes.values()) if client is None else set())
     review.seconds = round(time.perf_counter() - start, 2)
-    review.models = {role: getattr(c, "model", "") for role, c in clients.items()}
+    review.models = {VARIANTS.get(role, (role,))[0]: getattr(c, "model", "") for role, c in clients.items()}
     from core.llm import gate
     review.model_switches = gate().switches if client is None else 0
     fallbacks = [f"{role}: {fb}" for role, c in clients.items() for fb in getattr(c, "fallbacks", [])]
     if fallbacks:
         emit({"type": "log", "tag": "fallback", "level": "warn", "msg": "; ".join(fallbacks)})
         review.errors += [f"fallback {f}" for f in fallbacks]
-    review.usage = {role: _usage_of(c) for role, c in clients.items()}
+    review.usage = _usage_by_role(clients)
     tokens = sum(u["prompt_tokens"] + u["output_tokens"] for u in review.usage.values())
     review.tokens = tokens
     if client is None and get_settings().review_cache and not review.errors:
@@ -725,7 +735,7 @@ def phases_of(profile: dict, timings: dict, loaded_at_start: list | None, models
     model = sum(x.get("model") or 0 for x in p)
     return {"start": start, "model_calls": sum(x.get("calls", 1) for x in p if x.get("model_name") and not x.get("cached")),
             "cached_calls": sum(1 for x in p if x.get("cached")),
-            "model_load_s": round(load, 1), "generating_s": round(max(0.0, model - load), 1),
+            "model_load_s": round(load, 1), "model_unload_s": round(sum(x.get("unload") or 0 for x in p), 1), "generating_s": round(max(0.0, model - load), 1),
             "ollama_queue_s": round(sum(x.get("queued") or 0 for x in p), 1),
             "turn_wait_s": round(sum(x.get("turn_wait") or 0 for x in p), 1),
             **{f"{n}_s": round((timings.get(n) or 0) / 1000, 1) for n in TOOL_NODES}}
@@ -747,6 +757,22 @@ def run_static_review(filename: str, code: str) -> Review:
                           "rejected_by_verifier": 0, "removed_by_critic": 0, "restored": 0, "final": len(findings),
                           "merged_duplicates": max(0, len(found) + len(qfound) - len(findings))},
                   seconds=round(time.perf_counter() - start, 2))
+
+
+def _usage_by_role(clients: dict[str, LLMClient]) -> dict[str, dict]:
+    """Usage per agent role; clients that share a role (VARIANTS) are added up and their models listed."""
+    out: dict[str, dict] = {}
+    for name, c in clients.items():
+        role, u = VARIANTS.get(name, (name,))[0], _usage_of(c)
+        if role not in out:
+            out[role] = u
+            continue
+        have = out[role]
+        for k in ("calls", "prompt_tokens", "output_tokens", "seconds"):
+            have[k] = round(have[k] + u[k], 2)
+        have["model"] = ", ".join(dict.fromkeys(x for x in [*have["model"].split(", "), u["model"]] if x))
+        have["fallbacks"] += u["fallbacks"]
+    return out
 
 
 def _usage_of(c) -> dict:

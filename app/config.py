@@ -37,7 +37,8 @@ class Settings:
     llm_num_ctx: int           # largest context for small/medium models
     llm_num_ctx_large: int     # largest context for the large model (memory heavy on a 4 GB GPU)
     llm_ctx_start: int         # every call starts here and grows only when needed
-    llm_max_concurrency: int   # simultaneous model calls (1 for a 4 GB GPU)
+    llm_max_concurrency: int   # simultaneous model calls: MAX_CONCURRENT_MODELS, or from the GPU's VRAM (4 GB: 1)
+    model_memory_wait: int     # seconds a security or critical fix call may wait for memory before it uses a smaller model
     keep_alive: str            # how long Ollama keeps small/medium models loaded
     keep_alive_large: str      # ... and the large model
     unload_on_switch: bool     # unload the previous model before loading another one
@@ -115,6 +116,15 @@ def _bounded(name: str, default: int, lo: int, hi: int) -> int:
     return max(lo, min(hi, int(_env(name, str(default)))))
 
 
+def _concurrency() -> int:
+    """MAX_CONCURRENT_MODELS (older name: LLM_MAX_CONCURRENCY): a number, or "auto" = decided by the GPU's VRAM."""
+    value = (_env("MAX_CONCURRENT_MODELS") or _env("LLM_MAX_CONCURRENCY") or "auto").strip().lower()
+    if value == "auto":
+        from core.resources import auto_concurrency  # local import: resources reads the settings
+        return auto_concurrency()
+    return max(1, min(8, int(value)))
+
+
 def _ram_threshold(value: str) -> float | None:
     """MIN_FREE_RAM_GB_LARGE: a number of GB (fixed threshold, the old behaviour) or "auto" (default)."""
     if value.strip().lower() in ("", "auto"):
@@ -148,7 +158,8 @@ def get_settings() -> Settings:
         llm_num_ctx=_bounded("LLM_NUM_CTX", 8192, 1024, 32768),
         llm_num_ctx_large=_bounded("LLM_NUM_CTX_LARGE", 8192, 1024, 32768),
         llm_ctx_start=_bounded("LLM_CTX_START", 4096, 1024, 32768),
-        llm_max_concurrency=_bounded("LLM_MAX_CONCURRENCY", 1, 1, 8),
+        llm_max_concurrency=_concurrency(),
+        model_memory_wait=_bounded("MODEL_MEMORY_WAIT", 15, 0, 120),
         keep_alive=_env("OLLAMA_KEEP_ALIVE", "5m"),
         keep_alive_large=_env("OLLAMA_KEEP_ALIVE_LARGE", "2m"),
         unload_on_switch=_env("UNLOAD_ON_SWITCH", "true").lower() in ("1", "true", "yes"),

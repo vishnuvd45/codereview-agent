@@ -61,19 +61,19 @@ def test_loop_and_budget_settings_are_bounded(env):
 
 
 def test_safe_defaults(env, monkeypatch):
-    for k in ("SANDBOX_MODE", "LLM_MAX_CONCURRENCY", "REVIEW_WORKERS", "ALLOW_HOSTED_CODE", "LLM_PROVIDER",
+    for k in ("SANDBOX_MODE", "LLM_MAX_CONCURRENCY", "MAX_CONCURRENT_MODELS", "REVIEW_WORKERS", "ALLOW_HOSTED_CODE", "LLM_PROVIDER",
               "UNLOAD_ON_SWITCH", "SANDBOX_SECCOMP", "GATE_SEVERITY"):
         monkeypatch.delenv(k, raising=False)
     env()
     s = get_settings()
     assert s.sandbox_mode == "docker"              # untrusted code never runs on the host by default
-    assert s.llm_max_concurrency == 1 and s.review_workers == 1 and s.unload_on_switch
+    assert s.llm_max_concurrency == 1 and s.review_workers == 1 and s.unload_on_switch   # no GPU here; 4 GB gives 1 too
     assert s.llm_provider == "ollama" and s.allow_hosted_code is False
     assert s.sandbox_seccomp == "default" and s.gate_severity == "high"
     ps = (ROOT / "scripts/ollama-env.ps1").read_text()
     assert re.search(r'OLLAMA_NUM_PARALLEL\s*=\s*"1"', ps) and re.search(r'OLLAMA_MAX_LOADED_MODELS\s*=\s*"1"', ps)
     example = (ROOT / ".env.example").read_text()
-    assert re.search(r"^LLM_MAX_CONCURRENCY=1\b", example, re.M) and re.search(r"^SANDBOX_MODE=docker\b", example, re.M)
+    assert re.search(r"^MAX_CONCURRENT_MODELS=auto\b", example, re.M) and re.search(r"^SANDBOX_MODE=docker\b", example, re.M)
 
 
 def test_github_bot_only_comments_never_approves_or_merges():

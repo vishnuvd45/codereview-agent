@@ -40,6 +40,33 @@ def gpu() -> dict | None:
         return None
 
 
+@lru_cache
+def vram_total_mb() -> float | None:
+    """Total VRAM of the first GPU, read once (None without an NVIDIA GPU)."""
+    g = gpu()
+    return g["vram_total_mb"] if g else None
+
+
+def auto_concurrency() -> int:
+    """Model calls at the same time when MAX_CONCURRENT_MODELS is not set: over 10 GB of VRAM 3, over 6 GB 2, else 1.
+    On a 4 GB GPU two calls do not fit: each needs its own context, layers move to the CPU and both get slower."""
+    total = vram_total_mb() or 0
+    return 3 if total > 10 * 1024 else 2 if total > 6 * 1024 else 1
+
+
+# VRAM a loaded model takes with an 8K context (weights + KV cache), rounded up
+TIER_VRAM_MB = {"small": 1600, "medium": 2700, "large": 5700}
+
+
+def fit_together(models: set[str]) -> bool:
+    """May these models be in VRAM at the same time? Unknown VRAM: no."""
+    from core import routing
+    total = vram_total_mb()
+    if total is None:
+        return False
+    return sum(TIER_VRAM_MB[routing.tier_of(m)] for m in models) + VRAM_RESERVE_MB <= total
+
+
 def ollama_loaded() -> list[dict] | None:
     try:
         r = httpx.get(f"{get_settings().ollama_base_url}/api/ps", timeout=3)
@@ -127,6 +154,65 @@ def too_tight_for(model: str) -> str | None:
     if g and vram_avail < s.min_free_vram_mb:
         return f"only {int(vram_avail)} MB VRAM free (another program is using the GPU)"
     return None
+
+
+def unload(model: str) -> None:
+    """Asks Ollama to drop a model from memory now."""
+    try:
+        httpx.post(f"{get_settings().ollama_base_url}/api/generate", json={"model": model, "keep_alive": 0}, timeout=30)
+    except httpx.HTTPError:
+        pass
+
+
+def _sleep(seconds: float) -> None:   # replaced in tests
+    time.sleep(seconds)
+
+
+def wait_unloaded(models: set[str], limit: float = 5.0) -> None:
+    """Ollama answers an unload request before the memory is back; wait until the models are gone from /api/ps."""
+    end = time.monotonic() + limit
+    while time.monotonic() < end:
+        loaded = ollama_loaded()
+        if loaded is None or not models & {m["model"] for m in loaded}:
+            return
+        _sleep(0.25)
+
+
+STALL_S = 5.0                # nothing freed for this long: waiting longer will not help
+RETRY_AFTER_S = 300.0        # after a wait that did not help, do not wait again for this long
+_last_failed_wait: float | None = None
+
+
+def make_room(model: str, max_wait: float, keep: set[str] = frozenset()) -> tuple[str | None, list[str], float]:  # type: ignore[assignment]
+    """For a call that should get the large model: unload every other model (`keep` = in use right now), then wait for
+    the memory. Returns (reason it still does not fit or None, models unloaded, seconds spent).
+
+    RAM held by other programs (browser, Docker Desktop) does not come back by waiting, so the wait ends early when
+    nothing more is freed, and one failed wait is not repeated for RETRY_AFTER_S."""
+    global _last_failed_wait
+    start = time.monotonic()
+    if too_tight_for(model) is None:
+        return None, [], 0.0
+    others = [m["model"] for m in ollama_loaded() or [] if m["model"] != model and m["model"] not in keep]
+    for m in others:
+        unload(m)
+    if others:
+        wait_unloaded(set(others))
+    waited_recently = _last_failed_wait is not None and start - _last_failed_wait < RETRY_AFTER_S
+    end = start + (0 if waited_recently else max_wait)
+    reason = too_tight_for(model)
+    best, since = snapshot(include_ollama=False).get("ram_free_gb") or 0.0, time.monotonic()
+    while reason and time.monotonic() < end and time.monotonic() - since < STALL_S:
+        _sleep(0.5)
+        reason = too_tight_for(model)
+        free = snapshot(include_ollama=False).get("ram_free_gb") or 0.0
+        if free > best + 0.1:
+            best, since = free, time.monotonic()
+    if reason and not waited_recently:
+        _last_failed_wait = time.monotonic()
+    elif reason is None:
+        _last_failed_wait = None
+    return reason, others, round(time.monotonic() - start, 1)
 
 
 class Monitor:

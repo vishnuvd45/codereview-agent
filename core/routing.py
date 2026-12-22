@@ -123,14 +123,27 @@ def tier_for(role: str, mode: str = "standard", risk: str = "normal") -> str:
     return choice
 
 
-def resolve(role: str, mode: str = "standard", risk: str = "normal", provider: str | None = None) -> str:
-    """The model name for a role. The same routing table serves every provider; only the tier names differ."""
+PRIORITY_CATEGORIES = ("sql", "command", "eval", "deserialize", "path", "secret", "xss", "hash", "sensitive")
+
+
+def fix_need(severity: str, category: str) -> str:
+    """How much a fix needs the large model: "priority", "" (the routing table decides) or "minor"."""
+    if severity in ("critical", "high") or category in PRIORITY_CATEGORIES:
+        return "priority"
+    return "minor" if severity in ("low", "info") else ""
+
+
+def resolve(role: str, mode: str = "standard", risk: str = "normal", provider: str | None = None, minor: bool = False) -> str:
+    """The model name for a role. The same routing table serves every provider; only the tier names differ.
+    `minor`: the work does not need the large model (low and info fixes), so a large route becomes medium."""
     provider = (provider or primary_provider()).lower()
     if provider == primary_provider():
         explicit = _env("MODEL_FORCE") or _env(f"MODEL_{role.upper()}")  # MODEL_FORCE: one model for every role
         if explicit:
             return explicit
     choice = tier_for(role, mode, risk)
+    if minor and choice == "large" and not _env(f"ROUTE_{mode.upper()}_{role.upper()}"):
+        choice = "medium"
     models = tier_models(provider)
     if choice not in models and provider != primary_provider():
         choice = "medium"  # a model name written for the primary provider does not exist on the fallback

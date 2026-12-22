@@ -13,8 +13,8 @@ if (-not $py) { throw "No Python environment found. Run scripts\setup.ps1 first.
 # Ollama server settings for a 4 GB GPU: one model in memory, one request at a time, smaller KV cache.
 # These apply when this script starts Ollama. If the Ollama tray app is already running, set them once with
 # scripts\ollama-env.ps1 and restart Ollama.
-$env:OLLAMA_MAX_LOADED_MODELS = "1"
-$env:OLLAMA_NUM_PARALLEL = "1"
+if (-not $env:OLLAMA_MAX_LOADED_MODELS) { $env:OLLAMA_MAX_LOADED_MODELS = "1" }   # kept when ollama-env.ps1 -Parallel set it
+if (-not $env:OLLAMA_NUM_PARALLEL) { $env:OLLAMA_NUM_PARALLEL = "1" }
 $env:OLLAMA_FLASH_ATTENTION = "1"
 $env:OLLAMA_KV_CACHE_TYPE = "q8_0"
 

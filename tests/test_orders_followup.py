@@ -406,3 +406,218 @@ def test_correct_test_of_top_customers_is_proof_even_when_the_judge_calls_it_inv
     assert not t.ok and t.outcome == "source_bug"
     f = next(f for f in review.findings if f.rule_id == "rules:sort-direction")
     assert t.name in f.evidence and f.severity == "medium" and f.status == "confirmed"
+
+
+# ---------------- 6. memory: security and critical fixes get 7B, load times in the trace ----------------
+
+SMALL, MID, BIG = "qwen2.5-coder:1.5b", "qwen2.5-coder:3b", "qwen2.5-coder:7b"
+
+
+class FakeOllama:
+    """An Ollama server with memory: loading a model takes RAM, unloading gives it back after `lag` polls."""
+
+    def __init__(self, monkeypatch, other_ram=0.0, vram=None, lag=2, limit=1, think=0.0, loaded=()):
+        import threading
+
+        from core import llm, resources, routing
+        self.free, self.lag, self.think = 4.0 - other_ram, lag, think
+        self.loaded = dict.fromkeys(loaded, 0)          # model -> polls until gone (0 = stays)
+        self.calls, self.log, self.now, self.peak, self.slept = [], [], [], 0, 0.0
+        self.lock = threading.Lock()
+        for k in ("MODEL_FORCE", "MODEL_FIX", "MODEL_SECURITY", "ROUTE_STANDARD_FIX", "ROUTE_DEEP_FIX"):
+            monkeypatch.delenv(k, raising=False)
+        monkeypatch.setattr(llm.httpx, "post", self.post)
+        monkeypatch.setattr(resources, "ollama_loaded", self.ps)
+        monkeypatch.setattr(resources, "_sleep", self.sleep)
+        monkeypatch.setattr(resources, "_last_failed_wait", None)
+        monkeypatch.setattr(resources, "STALL_S", 0.05)
+        monkeypatch.setattr(resources, "vram_total_mb", lambda: vram)
+        monkeypatch.setattr(resources, "ollama_model_sizes", lambda: {})
+        monkeypatch.setattr(resources, "too_tight_for", lambda m: None if routing.tier_of(m) != "large" or m in self.loaded
+                            or self.ram() >= 3.0 else f"only {self.ram():.1f} GB RAM free")
+        monkeypatch.setattr(resources, "snapshot", lambda include_ollama=True: {
+            "ram_free_gb": self.ram(), "gpu": None, "cpu_pct": None, "ram_used_gb": None, "ram_total_gb": None})
+        self.gate = llm.ModelGate(limit, resources.fit_together)
+        monkeypatch.setattr(llm, "_GATE", self.gate)
+
+    def ram(self):
+        return self.free - 2.0 * len(self.loaded)
+
+    def ps(self):
+        for m, left in list(self.loaded.items()):
+            if left == 1:
+                del self.loaded[m]
+            elif left > 1:
+                self.loaded[m] = left - 1
+        return [{"model": m, "size_mb": 0, "vram_mb": 0} for m in self.loaded]
+
+    def sleep(self, s):
+        import time
+        self.slept += s
+        time.sleep(0.005)
+
+    def post(self, url, json=None, timeout=None, **kw):
+        import time
+        model = json["model"]
+        if url.endswith("/api/generate"):
+            self.log.append(("unload", model))
+            if model in self.loaded:
+                self.loaded[model] = self.lag
+
+            class Done:
+                status_code = 200
+            return Done()
+        with self.lock:
+            self.now.append(model)
+            self.peak = max(self.peak, len(self.now))
+            self.calls.append(model)
+            fresh = model not in self.loaded
+            self.loaded[model] = 0
+        time.sleep(self.think)
+        with self.lock:
+            self.now.remove(model)
+        body = {"message": {"content": '{"replacement": "x", "explanation": "", "regression_risk": "low"}'}, "done_reason": "stop",
+                "load_duration": 12.3e9 if fresh else 0, "total_duration": 13e9, "eval_count": 5, "eval_duration": 1e9}
+
+        class Answer:
+            status_code, text = 200, ""
+
+            def json(self):
+                return body
+
+            def raise_for_status(self):
+                pass
+        return Answer()
+
+
+def _ask(client, events=None):
+    client.on_event = lambda m, lvl: (events if events is not None else []).append(m)
+    return client.generate("fix it", FixSuggestion)
+
+
+def test_priority_call_unloads_other_models_and_gets_7b(monkeypatch):
+    from core.llm import get_client
+    o = FakeOllama(monkeypatch, loaded=(MID,))                  # 3B from an earlier run holds the memory
+    events, c = [], get_client("fix", "standard", "high", need="priority")
+    _ask(c, events)
+    assert o.calls == [BIG] and ("unload", MID) in o.log and c.fallbacks == []
+    assert any("made room" in e and MID in e for e in events) and any(f"loaded {BIG} in 12.3s" in e for e in events)
+    assert c.stats.last()["load"] == 12.3 and "unload" in c.stats.last()
+
+
+def test_ordinary_call_does_not_wait(monkeypatch):
+    from core.llm import get_client
+    o = FakeOllama(monkeypatch, loaded=(MID,))
+    c = get_client("fix", "standard", "high")
+    _ask(c)
+    assert o.calls == [MID] and o.log == [] and "only" in c.fallbacks[0]
+
+
+def test_memory_held_by_other_programs_ends_in_the_fallback_after_one_short_wait(monkeypatch):
+    """Laptop: 0.96-2.62 GB free. Waiting cannot free what a browser or Docker holds, so the wait is bounded and not repeated."""
+    from core.llm import get_client
+    o = FakeOllama(monkeypatch, other_ram=2.5)
+    c = get_client("fix", "standard", "high", need="priority")
+    _ask(c)
+    assert o.calls == [MID] and c.fallbacks[0].startswith(f"{BIG} skipped: only") and o.slept > 0
+    before = o.slept
+    _ask(get_client("security", "standard", "high"))
+    assert o.calls == [MID, MID] and o.slept - before <= 0.5     # polls for the 3B unload only, no second wait
+
+
+def test_low_fixes_use_3b_and_security_fixes_7b(monkeypatch):
+    from core import routing
+    from core.llm import get_client
+    for k in ("MODEL_FORCE", "MODEL_FIX", "ROUTE_STANDARD_FIX"):
+        monkeypatch.delenv(k, raising=False)
+    assert [routing.fix_need(*a) for a in (("critical", "sql"), ("high", "other"), ("medium", "hash"), ("medium", "divzero"), ("low", "unused"),
+                                           ("info", "other"))] == ["priority", "priority", "priority", "", "minor", "minor"]
+    assert get_client("fix", need="minor").chain[0] == MID and get_client("fix", need="priority").chain[0] == BIG
+    assert get_client("security", "standard", "high").priority and not get_client("bug").priority
+    monkeypatch.setenv("ROUTE_STANDARD_FIX", "large")
+    assert get_client("fix", need="minor").chain[0] == BIG         # an explicit setting wins
+
+
+# ---------------- 7. parallel model calls by VRAM ----------------
+
+@pytest.mark.parametrize("vram,want", [(None, 1), (4096, 1), (6144, 1), (8188, 2), (10240, 2), (12288, 3), (24576, 3)])
+def test_concurrency_follows_vram(monkeypatch, vram, want):
+    from app.config import get_settings
+    from core import resources
+    monkeypatch.setattr(resources, "vram_total_mb", lambda: vram)
+    for k in ("MAX_CONCURRENT_MODELS", "LLM_MAX_CONCURRENCY"):
+        monkeypatch.delenv(k, raising=False)
+    try:
+        get_settings.cache_clear()
+        assert get_settings().llm_max_concurrency == want
+        monkeypatch.setenv("LLM_MAX_CONCURRENCY", "1")                      # the old name still works
+        get_settings.cache_clear()
+        assert get_settings().llm_max_concurrency == 1
+        monkeypatch.setenv("MAX_CONCURRENT_MODELS", "4")                    # the new one wins
+        get_settings.cache_clear()
+        assert get_settings().llm_max_concurrency == 4
+    finally:
+        monkeypatch.undo()
+        get_settings.cache_clear()
+
+
+def _parallel(monkeypatch, limit, vram, models):
+    import threading
+
+    from core.llm import OllamaClient
+    o = FakeOllama(monkeypatch, limit=limit, vram=vram, think=0.15)
+    threads = [threading.Thread(target=lambda m=m: OllamaClient(model=m).generate("p", FixSuggestion)) for m in models]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(10)
+    assert len(o.calls) == len(models)
+    return o
+
+
+def test_calls_overlap_only_when_the_limit_and_the_vram_allow_it(monkeypatch):
+    assert _parallel(monkeypatch, 1, 4096, [MID] * 4).peak == 1
+    assert _parallel(monkeypatch, 2, 8188, [MID] * 4).peak == 2
+    assert _parallel(monkeypatch, 3, 12288, [MID] * 6).peak == 3
+    assert _parallel(monkeypatch, 2, 8188, [SMALL, MID]).peak == 2          # both fit in 8 GB
+    assert _parallel(monkeypatch, 2, 8188, [BIG, MID]).peak == 1            # 7B + 3B do not
+    assert _parallel(monkeypatch, 2, 12288, [BIG, MID]).peak == 2
+
+
+def test_a_model_in_use_is_never_unloaded(monkeypatch):
+    from core.llm import ModelGate
+    g = ModelGate(2, lambda models: len(models) <= 2)
+    assert g.acquire("a") == [] and g.acquire("b") == []                     # both running
+    g.release("a")
+    assert g.acquire("c") == ["a"]                                           # "b" still answers: only idle "a" goes
+    one = ModelGate(1)
+    one.acquire("a")
+    one.release("a")
+    assert one.acquire("b") == ["a"]                                         # one call at a time: never two models
+
+
+def test_review_branches_run_in_parallel_when_allowed(monkeypatch):
+    """The graph fans out to four model branches; the gate decides how many run at once."""
+    import json as js
+
+    from core import cache, graph
+    peaks = {}
+    for limit, vram in ((1, 4096), (3, 12288)):
+        o = FakeOllama(monkeypatch, limit=limit, vram=vram, think=0.2)
+        real = o.post
+
+        def post(url, json=None, timeout=None, _real=real, **kw):
+            r = _real(url, json=json, timeout=timeout)
+            if url.endswith("/api/chat"):
+                props = json["format"].get("properties", {})
+                answer = {"tests": ""} if "tests" in props else {"purpose": "p", "risk_areas": [], "focus": {}} if "purpose" in props else \
+                    {"risk": "low", "summary": "", "kept": [], "removed": []} if "kept" in props else {"checks": [], "findings": []}
+                body = {**r.json(), "message": {"content": js.dumps(answer)}}
+                r.json = lambda: body
+            return r
+        monkeypatch.setattr("core.llm.httpx.post", post)
+        monkeypatch.setattr(cache, "get_review", lambda k: None)
+        review = graph.run_review("orders.py", ORDERS, options=graph.Options(mode="deep", use_fixes=False))
+        assert review.findings and not [e for e in review.errors if e.startswith(("bug", "security", "performance", "planner"))], review.errors
+        peaks[limit] = o.peak
+    assert peaks[1] == 1 and peaks[3] >= 2

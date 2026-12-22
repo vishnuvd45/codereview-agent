@@ -20,7 +20,7 @@ import re
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Callable, Protocol, TypeVar
+from typing import Callable, Protocol, Sequence, TypeVar
 
 import httpx
 from pydantic import BaseModel, ValidationError
@@ -39,6 +39,10 @@ class LLMError(RuntimeError):
 
 class ResourceError(LLMError):
     """The model could not run for lack of GPU or system memory."""
+
+
+class NoRoomError(ResourceError):
+    """The model was not started: there is not enough free memory for it."""
 
 
 OOM_TEXT = re.compile(r"(?i)out of memory|requires more system memory|unable to allocate|cudaMalloc|CUDA error|"
@@ -83,26 +87,38 @@ CACHE_VERSION = "v3"   # v3: keys hold model digest, schema, options and pipelin
 
 
 class ModelGate:
-    """Limits simultaneous model calls (default 1 for a 4 GB GPU) and groups calls by model.
+    """Limits simultaneous model calls (1 for a 4 GB GPU, more with more VRAM) and groups calls by model.
 
-    When several agents wait, the next call goes to an agent that needs the model that is already loaded,
-    so Ollama does not keep swapping models in and out of memory.
+    When several agents wait, the next call goes to an agent that needs a model that is already loaded, so Ollama does
+    not keep swapping models in and out of memory. With a limit above 1, two calls may run together when they use the same
+    model or when both models fit into VRAM (`fits`).
     """
 
-    def __init__(self, limit: int = 1):
+    def __init__(self, limit: int = 1, fits: Callable[[set[str]], bool] = lambda models: False):
         self.limit = max(1, limit)
-        self.active = 0
+        self.fits = fits
+        self.running: dict[str, int] = {}
         self.loaded: str | None = None
+        self.resident: set[str] = set()          # models this process has loaded and not unloaded
         self._cv = threading.Condition()
         self._waiting: list[tuple[int, str]] = []
         self._seq = 0
         self.switches = 0
 
-    def _next(self) -> tuple[int, str]:
-        same = [t for t in self._waiting if t[1] == self.loaded]
-        return (same or self._waiting)[0]
+    @property
+    def active(self) -> int:
+        return sum(self.running.values())
 
-    def acquire(self, model: str) -> None:
+    def _may_join(self, model: str) -> bool:
+        return not self.running or model in self.running or self.fits({*self.running, model})
+
+    def _next(self) -> tuple[int, str] | None:
+        ready = [t for t in self._waiting if self._may_join(t[1])]
+        same = [t for t in ready if t[1] in self.running or t[1] == self.loaded]
+        return (same or ready or [None])[0]
+
+    def acquire(self, model: str) -> list[str]:
+        """Waits for a turn. Returns the idle models that should be unloaded before this one is used."""
         with self._cv:
             self._seq += 1
             ticket = (self._seq, model)
@@ -110,16 +126,34 @@ class ModelGate:
             while not (self.active < self.limit and self._next() == ticket):
                 self._cv.wait(0.5)
             self._waiting.remove(ticket)
-            self.active += 1
+            self.running[model] = self.running.get(model, 0) + 1
             if self.loaded and self.loaded != model:
                 self.switches += 1
                 from core import observability as obs
                 obs.count(obs.MODEL_SWITCHES)
+            idle = self.resident - set(self.running)
+            stay = set(self.running)
+            drop = []
+            for m in sorted(idle):
+                if self.limit > 1 and self.fits(stay | {m}):
+                    stay.add(m)
+                else:
+                    drop.append(m)
+            self._cv.notify_all()                 # with a limit above 1 the next call may start right away
+            return drop
 
-    def release(self, model: str) -> None:
+    def dropped(self, models: Sequence[str]) -> None:
         with self._cv:
-            self.active -= 1
-            self.loaded = model
+            self.resident -= set(models) - set(self.running)
+
+    def release(self, model: str, loaded: bool = True) -> None:
+        with self._cv:
+            self.running[model] -= 1
+            if not self.running[model]:
+                del self.running[model]
+            if loaded:
+                self.loaded = model
+                self.resident.add(model)
             self._cv.notify_all()
 
 
@@ -129,7 +163,8 @@ _GATE: ModelGate | None = None
 def gate() -> ModelGate:
     global _GATE
     if _GATE is None:
-        _GATE = ModelGate(get_settings().llm_max_concurrency)
+        from core import resources
+        _GATE = ModelGate(get_settings().llm_max_concurrency, resources.fit_together)
     return _GATE
 
 
@@ -158,6 +193,8 @@ class OllamaClient:
     output_cap: int = MAX_OUTPUT_RETRY_CAP   # a cut-off answer is asked again with twice the budget, up to this many tokens
     keep_alive: str = "5m"
     unload_on_switch: bool = True
+    memory_wait: float | None = None         # set for priority calls: make room for this model, wait this long at most
+    on_event: Callable[[str, str], None] | None = None   # (message, level): model load and unload times for the trace
     usage: Usage = field(default_factory=Usage)
     stats: _CallStats = field(default_factory=_CallStats)
 
@@ -169,11 +206,32 @@ class OllamaClient:
             size *= 2
         return min(size, self.num_ctx)
 
-    def _unload(self, model: str) -> None:
-        try:
-            httpx.post(f"{self.base_url}/api/generate", json={"model": model, "keep_alive": 0}, timeout=30)
-        except httpx.HTTPError:
-            pass
+    def _event(self, msg: str, level: str = "info") -> None:
+        log.info("%s", msg)
+        if self.on_event:
+            self.on_event(msg, level)
+
+    def _switch(self, drop: list[str], g: ModelGate) -> float:
+        """Unloads models nobody uses, and for a priority call makes room for this one. Returns the seconds it took."""
+        from core import resources
+        start = time.perf_counter()
+        if drop:
+            for m in drop:
+                resources.unload(m)
+            if self.memory_wait is not None:
+                resources.wait_unloaded(set(drop))
+            g.dropped(drop)
+            self._event(f"unloaded {', '.join(drop)} in {time.perf_counter() - start:.1f}s to load {self.model}")
+        if self.memory_wait is not None:
+            reason, freed, spent = resources.make_room(self.model, self.memory_wait, keep=set(g.running) - {self.model})
+            if freed:
+                g.dropped(freed)
+            if freed or spent >= 0.5:
+                self._event(f"made room for {self.model}: " + (f"unloaded {', '.join(freed)}, " if freed else "")
+                            + f"waited {spent}s, " + (f"still {reason}" if reason else "it fits now"), "warn" if reason else "info")
+            if reason:
+                raise NoRoomError(reason)
+        return round(time.perf_counter() - start, 1)
 
     def generate(self, prompt: str, schema: type[T]) -> T:
         ctx = self._ctx_for(prompt)
@@ -187,16 +245,20 @@ class OllamaClient:
         }
         g = gate()
         t_wait = time.perf_counter()
-        g.acquire(self.model)
-        turn_wait = round(time.perf_counter() - t_wait, 1)   # waiting for this process's turn (one call at a time)
+        drop = g.acquire(self.model)
+        turn_wait = round(time.perf_counter() - t_wait, 1)   # waiting for this process's turn at the gate
+        started = False
         try:
-            if self.unload_on_switch and g.loaded and g.loaded != self.model:
-                self._unload(g.loaded)  # free GPU/RAM before loading a different model
+            switch = self._switch(drop if self.unload_on_switch else [], g)
+            started = True
             result = self._call(payload, schema, ctx)
-            self.stats.set(**{**self.stats.last(), "turn_wait": turn_wait})
+            stats = {**self.stats.last(), "turn_wait": turn_wait, "unload": switch}
+            self.stats.set(**stats)
+            if (stats.get("load") or 0) >= 0.5:
+                self._event(f"loaded {self.model} in {stats['load']}s")
             return result
         finally:
-            g.release(self.model)
+            g.release(self.model, loaded=started)
 
     def _call(self, payload: dict, schema: type[T], ctx: int) -> T:
         last: Exception | None = None
@@ -488,6 +550,8 @@ class RoutedClient:
         self.provider = provider
         self._prompt_for: Callable[[str], str] | None = None
         self._budget: int | None = None
+        self.priority = False      # security and critical fixes: wait for memory instead of taking a smaller model at once
+        self.on_event: Callable[[str, str], None] | None = None
         self.fallback = fallback   # another provider, used when this one fails (LLM_FALLBACK_PROVIDER)
 
     def _generation(self, model: str) -> dict:
@@ -564,7 +628,8 @@ class RoutedClient:
                 except ValidationError:
                     pass
         chain = list(self.chain)
-        if s.fallback_enabled and len(chain) > 1:
+        waits = self.priority and s.unload_on_switch and s.model_memory_wait > 0 and isinstance(self._client(chain[0]), OllamaClient)
+        if s.fallback_enabled and len(chain) > 1 and not waits:   # a priority call checks when it is its turn (make_room)
             reason = resources.too_tight_for(chain[0])
             if reason:
                 self.fallbacks.append(f"{chain[0]} skipped: {reason}")
@@ -576,12 +641,15 @@ class RoutedClient:
             if isinstance(cl, OllamaClient):
                 cl.max_output = self._budget or MAX_OUTPUT.get(self.role, 1500)
                 cl.output_cap = self._budget or MAX_OUTPUT_RETRY_CAP
+                cl.on_event = self.on_event
+                cl.memory_wait = float(s.model_memory_wait) if waits and s.fallback_enabled and model == self.chain[0] and len(chain) > 1 else None
             try:
                 result = cl.generate(self._prompt_for(model) if self._prompt_for and model != self.chain[0] else prompt, schema)
             except ResourceError as e:
                 last = e
-                self.fallbacks.append(f"{model} out of memory")
-                log.warning("%s: %s ran out of memory, trying a smaller model", self.role, model)
+                self.fallbacks.append(f"{model} skipped: {e}" if isinstance(e, NoRoomError) else f"{model} out of memory")
+                log.warning("%s: %s %s, trying a smaller model", self.role, model,
+                            f"has no room ({e})" if isinstance(e, NoRoomError) else "ran out of memory")
                 continue
             self.model = model
             for k in ("calls", "prompt_tokens", "output_tokens"):
@@ -633,22 +701,25 @@ def _make_client(model: str, role: str, provider: str | None = None) -> "LLMClie
     raise LLMError(f"Unknown LLM_PROVIDER '{provider}' (use ollama, openai, anthropic or gemini)")
 
 
-def _routed(role: str, mode: str, risk: str, provider: str) -> RoutedClient:
+def _routed(role: str, mode: str, risk: str, provider: str, need: str = "") -> RoutedClient:
     """One provider's client for a role, using the shared routing table (core/routing.py)."""
     from core import routing
-    model = routing.resolve(role, mode, risk, provider)
+    model = routing.resolve(role, mode, risk, provider, minor=need == "minor")
     chain = routing.fallback_chain(model, provider) if provider == "ollama" else [model]
     return RoutedClient(role, chain, lambda m: _make_client(m, role, provider), provider=provider)
 
 
-def get_client(role: str, mode: str = "standard", risk: str = "normal") -> LLMClient:
+def get_client(role: str, mode: str = "standard", risk: str = "normal", need: str = "") -> LLMClient:
     """A client for one agent role, with hardware-aware model routing and fallback (see core/routing.py).
+    `need`: "priority" (security, critical and high fixes) waits for memory to get the large model; "minor" (low and info
+    fixes) takes the medium model right away. The security agent always has priority.
     With LLM_FALLBACK_PROVIDER set, a second provider takes over when the first one fails."""
     s = get_settings()
-    primary = _routed(role, mode, risk, s.llm_provider)
+    primary = _routed(role, mode, risk, s.llm_provider, need)
+    primary.priority = need == "priority" or role == "security"
     fb = s.llm_fallback_provider
     if fb and fb != s.llm_provider:
-        primary.fallback = _routed(role, mode, risk, fb)
+        primary.fallback = _routed(role, mode, risk, fb, need)
     return primary
 
 

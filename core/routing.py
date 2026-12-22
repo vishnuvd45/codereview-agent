@@ -155,5 +155,14 @@ def tier_of(model: str, provider: str | None = None) -> str:
     return "medium"
 
 
+def next_tier(tier: str) -> str:
+    return {"large": "medium"}.get(tier, "small")
+
+
+def lower_tier(a: str, b: str) -> str:
+    """The smaller of two tiers."""
+    return min(a, b, key=TIERS.index)
+
+
 def routing_table(mode: str, risk: str = "normal", provider: str | None = None) -> dict[str, str]:
     return {role: resolve(role, mode, risk, provider) for role in ROLES}

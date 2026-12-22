@@ -136,16 +136,20 @@ An exception thrown in a test counts as a failure.""",
 }
 
 
-def test_writer_prompt(filename: str, language: str, code: str, plan: Plan | None) -> str:
+def test_writer_prompt(filename: str, language: str, code: str, plan: Plan | None, only: Sequence[str] = (),
+                       count: str = "4 to 6") -> str:
+    """`only`: write tests for these functions (one part of a split request). `count`: how many tests to ask for."""
     from core.contracts import for_prompt
     notes = plan.focus.tests if plan else ""
     facts = for_prompt(code, language)
     facts_block = f"""Facts taken from the signatures and documentation (a test that contradicts them is thrown away):
 {facts}
 """ if facts else ""
+    scope = (f"\nTest ONLY {', '.join(only)}. The other functions are tested separately: write no test for them.\n"
+             if only else "")
     return f"""You are the test writer in a multi-agent code review.
-Write 4 to 6 small tests that check the behaviour this code SHOULD have (what a careful developer intends,
-judging from names, comments, docstrings and context), especially edge cases.
+Write {count} small tests that check the behaviour this code SHOULD have (what a careful developer intends,
+judging from names, comments, docstrings and context), especially edge cases.{scope}
 Planner notes: {notes or "none"}
 
 {file_block(filename, language, code)}

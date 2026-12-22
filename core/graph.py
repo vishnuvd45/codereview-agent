@@ -14,6 +14,7 @@ Every node reports progress through an `emit` callback, which the web UI streams
 import logging
 import operator
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Annotated, Callable, TypedDict
 
@@ -37,12 +38,13 @@ from core import (
     supervisor,
     testcheck,
     testvalidity,
+    testwriter,
     verify,
 )
 from core import observability as obs
 from core.agents import clean_findings
 from core.code_utils import language_of, line_count
-from core.llm import LLMClient, LLMError, get_client, model_for
+from core.llm import LLMClient, LLMError, RoutedClient, get_client, model_for
 from core.models import (
     ContextChunk,
     CriticResult,
@@ -170,6 +172,22 @@ def _stats(client) -> dict | None:
     return stats.last() if stats else None
 
 
+def _sum_stats(calls: Sequence[dict | None]) -> dict | None:
+    """One profile for a node that made several model calls: times and tokens added up, the rest from the last call."""
+    known = [c for c in calls if c]
+    if not known:
+        return None
+    out = dict(known[-1])
+    for k in ("wall", "model", "queued", "load", "turn_wait", "prompt_tokens", "output_tokens"):
+        vals = [c[k] for c in known if c.get(k) is not None]
+        if vals:
+            out[k] = round(sum(vals), 1)
+    if len(known) > 1:
+        out["calls"] = len(known)
+        out["cached"] = all(c.get("cached") for c in known)
+    return out
+
+
 def _log(config: RunnableConfig, tag: str, msg: str, level: str = "info") -> None:
     _rt(config).emit({"type": "log", "tag": tag, "msg": msg, "level": level})
 
@@ -257,11 +275,16 @@ def planner_node(state: State, config: RunnableConfig) -> dict:
                 _log(config, "supervisor", f"{agent}: {why}")
         out = {"selected": sp.agents, "plan": None, "_count": f"{len(sp.agents)} agents"}
         if "planner" in sp.agents:
-            cl = rt.client("planner")
-            out["plan"] = cl.generate(prompts.planner_prompt(state["filename"], state["language"], state["code"],
-                                                             state.get("context")), Plan)
-            _log(config, "planner", out["plan"].purpose)
-            out["_profile"] = _stats(cl)
+            try:
+                cl = rt.client("planner")
+                out["plan"] = cl.generate(prompts.planner_prompt(state["filename"], state["language"], state["code"],
+                                                                 state.get("context")), Plan)
+                _log(config, "planner", out["plan"].purpose)
+                out["_profile"] = _stats(cl)
+            except Exception as e:   # the brief is optional: the chosen agents (security, tests, fix) still run
+                out["errors"] = [f"planner: {str(e)[:300]}"]
+                out["_note"] = "planner model failed; planned without it"
+                _log(config, "planner", f"planner model failed ({str(e)[:150]}); the agents run without its notes", "warn")
         else:
             out["_note"] = f"{sp.mode} mode · planned without a model call"
         return out
@@ -301,12 +324,33 @@ def test_writer_node(state: State, config: RunnableConfig) -> dict:
             return {"test_source": "", "_status": "skip", "_note": sandbox.why_off(lang)}
         if "tests" not in state.get("selected", []):
             return {"test_source": "", "_status": "skip", "_note": "not run in this mode"}
-        cl = rt.client("tests")
-        suite = cl.generate(
-            prompts.test_writer_prompt(state["filename"], lang, state["code"], state.get("plan")), TestSuite)
-        n = sandbox.count_tests(suite.tests, lang)
+        calls: list[dict | None] = []
+
+        def request(role: str, mode: str) -> Callable[[Sequence[str], str], str]:
+            def ask(only: Sequence[str], level: str) -> str:
+                cl = rt.client(role)
+                planned = routing.tier_of(routing.resolve("tests", mode, rt.risk))
+
+                def prompt(actual: str) -> str:
+                    return prompts.test_writer_prompt(state["filename"], lang, state["code"], state.get("plan"), only,
+                                                      testwriter.how_many(len(only), planned, actual))
+                start = planned if level == "full" else routing.next_tier(planned)   # a retry asks for fewer tests
+                if isinstance(cl, RoutedClient):
+                    return cl.generate(prompt(start), TestSuite,
+                                       prompt_for=lambda m: prompt(routing.lower_tier(start, routing.tier_of(m))),
+                                       budget=testwriter.budget(level, lang)).tests
+                return cl.generate(prompt(start), TestSuite).tests
+
+            def timed(only: Sequence[str], level: str) -> str:
+                tests = ask(only, level)
+                calls.append(_stats(rt.client(role)))
+                return tests
+            return timed
+        source = testwriter.write(request("tests", rt.options.mode), request("tests_retry", "standard"), state["code"], lang,
+                                  lambda m, lvl: _log(config, "tests", m, lvl))
+        n = sandbox.count_tests(source, lang)
         _log(config, "tests", f"wrote {n} {lang} tests")
-        return {"test_source": suite.tests, "_count": f"{n} tests", "_profile": _stats(cl)}
+        return {"test_source": source, "_count": f"{n} tests", "_profile": _sum_stats(calls)}
     out = _run(config, "tests", work)
     out.setdefault("test_source", "")
     return out
@@ -573,7 +617,10 @@ def _run_review(filename: str, code: str, repo_dir: str | None, emit: Emit | Non
 
     def get(role: str) -> LLMClient:  # one client per role per run, so usage is counted per role
         if role not in clients:
-            clients[role] = client(role) if client else get_client(role, (options or Options()).mode, rt.risk)
+            if role == "tests_retry":       # the second chance of the test writer: standard mode's model
+                clients[role] = client("tests") if client else get_client("tests", "standard", rt.risk)
+            else:
+                clients[role] = client(role) if client else get_client(role, opts.mode, rt.risk)
         return clients[role]
 
     opts = options or Options()
@@ -660,7 +707,7 @@ def phases_of(profile: dict, timings: dict, loaded_at_start: list | None, models
     start = "unknown" if loaded_at_start is None or not models else ("warm" if loaded & models else "cold")
     load = sum(x.get("load") or 0 for x in p)
     model = sum(x.get("model") or 0 for x in p)
-    return {"start": start, "model_calls": sum(1 for x in p if x.get("model_name") and not x.get("cached")),
+    return {"start": start, "model_calls": sum(x.get("calls", 1) for x in p if x.get("model_name") and not x.get("cached")),
             "cached_calls": sum(1 for x in p if x.get("cached")),
             "model_load_s": round(load, 1), "generating_s": round(max(0.0, model - load), 1),
             "ollama_queue_s": round(sum(x.get("queued") or 0 for x in p), 1),

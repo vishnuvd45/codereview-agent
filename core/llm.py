@@ -155,6 +155,7 @@ class OllamaClient:
     ctx_start: int = 4096        # every call starts here and grows only when the prompt needs more
     retries: int = 2
     max_output: int = 1500
+    output_cap: int = MAX_OUTPUT_RETRY_CAP   # a cut-off answer is asked again with twice the budget, up to this many tokens
     keep_alive: str = "5m"
     unload_on_switch: bool = True
     usage: Usage = field(default_factory=Usage)
@@ -213,13 +214,13 @@ class OllamaClient:
                 data = r.json()
                 if data.get("done_reason") == "length":
                     limit = payload["options"]["num_predict"]
-                    if limit >= MAX_OUTPUT_RETRY_CAP:
+                    if limit >= self.output_cap:
                         # A retry would repeat the identical request. Laptop (deep mode): the 3B test writer was cut
                         # off at 4096 tokens three times (~260 s) while the other agents waited for their turn.
                         raise LLMError(f"{self.model} answer cut off at the {limit}-token cap (the model kept writing; "
                                        "usually repetition). Not retried.")
-                    if limit < MAX_OUTPUT_RETRY_CAP:
-                        payload["options"]["num_predict"] = min(limit * 2, MAX_OUTPUT_RETRY_CAP)
+                    if limit < self.output_cap:
+                        payload["options"]["num_predict"] = min(limit * 2, self.output_cap)
                         payload["options"]["num_ctx"] = min(max(payload["options"]["num_ctx"],
                                                                 ctx + payload["options"]["num_predict"] - limit),
                                                             self.num_ctx)
@@ -485,6 +486,8 @@ class RoutedClient:
         self.stats = _CallStats()
         self.fallbacks: list[str] = []
         self.provider = provider
+        self._prompt_for: Callable[[str], str] | None = None
+        self._budget: int | None = None
         self.fallback = fallback   # another provider, used when this one fails (LLM_FALLBACK_PROVIDER)
 
     def _generation(self, model: str) -> dict:
@@ -492,7 +495,7 @@ class RoutedClient:
         from core import routing
         s = get_settings()
         large = self.provider == "ollama" and routing.tier_of(model, "ollama") == "large"
-        return {"temperature": 0.1, "max_output": MAX_OUTPUT.get(self.role, 1500),
+        return {"temperature": 0.1, "max_output": self._budget or MAX_OUTPUT.get(self.role, 1500),
                 "num_ctx": s.llm_num_ctx_large if large else s.llm_num_ctx}
 
     def _client(self, model: str):
@@ -500,7 +503,12 @@ class RoutedClient:
             self._clients[model] = self._make(model)
         return self._clients[model]
 
-    def generate(self, prompt: str, schema: type[T]) -> T:
+    def generate(self, prompt: str, schema: type[T], prompt_for: Callable[[str], str] | None = None,
+                 budget: int | None = None) -> T:
+        """`prompt_for(model)`: the prompt to use when a smaller model than the planned one has to answer (for example
+        with fewer tests to write). Without it every model gets the same prompt. `budget`: output tokens for this call,
+        a hard limit (a cut-off answer is not asked again with more)."""
+        self._prompt_for, self._budget = prompt_for, budget
         from core import observability as obs
         with obs.span("llm.generate", role=self.role, provider=self.provider, model=self.chain[0],
                       schema=schema.__name__) as sp:
@@ -565,8 +573,11 @@ class RoutedClient:
         last: Exception | None = None
         for model in chain if s.fallback_enabled else chain[:1]:
             cl = self._client(model)
+            if isinstance(cl, OllamaClient):
+                cl.max_output = self._budget or MAX_OUTPUT.get(self.role, 1500)
+                cl.output_cap = self._budget or MAX_OUTPUT_RETRY_CAP
             try:
-                result = cl.generate(prompt, schema)
+                result = cl.generate(self._prompt_for(model) if self._prompt_for and model != self.chain[0] else prompt, schema)
             except ResourceError as e:
                 last = e
                 self.fallbacks.append(f"{model} out of memory")

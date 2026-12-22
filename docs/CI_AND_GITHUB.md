@@ -31,7 +31,7 @@ static-only benchmark stayed at 82% recall / 84% precision / 0 hallucinations.
 | --- | --- | --- |
 | lint | `ruff check .` (rules in `pyproject.toml`) | any lint error |
 | security | `bandit -r app core cli.py -ll -ii` | medium+ severity and confidence |
-| dependencies | `pip-audit -r requirements.txt` | known vulnerable pins |
+| dependencies | `python scripts/audit_deps.py` (pip-audit) | known vulnerabilities; an exception counts only while no fixed version exists |
 | test | `pytest` with Postgres 16 and Redis 7 service containers (`TEST_DATABASE_URL`, `TEST_REDIS_URL`) | any failure |
 | docker | `docker build` + liveness/readiness smoke test | build or probe failure |
 | benchmark | static-only eval (no model) with `--min-recall 0.80 --min-precision 0.80 --max-hallucinations 0` | a regression |

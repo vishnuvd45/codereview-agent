@@ -11,7 +11,7 @@ Goal: accuracy and reliability first, then memory and speed. Fewer, better-place
 | --- | --- |
 | 7B Q4 weights are about 4.7 GB, more than 4 GB VRAM | 7B always spills part of its layers to the CPU, so it is several times slower than 3B. Use it only where it pays off. |
 | 3B Q4 is about 1.9 GB, 1.5B about 1 GB | Both fit fully in VRAM with room for a 4-8K context. |
-| Parallel calls on one small GPU fight for VRAM | One model call at a time (`LLM_MAX_CONCURRENCY=1`). Agents queue; calls for the already-loaded model go first. |
+| Parallel calls on one small GPU fight for VRAM | One model call at a time (`MAX_CONCURRENT_MODELS=auto` gives 1 up to 6 GB of VRAM, 2 above 6 GB, 3 above 10 GB). Agents queue; calls for the already-loaded model go first. |
 | Every model switch reloads weights (seconds for 7B) | Calls are grouped by model; the previous model is unloaded before another loads (`UNLOAD_ON_SWITCH`). |
 | Context size costs VRAM (KV cache) | Start at 4096 tokens, grow only when the prompt needs it, cap at 8192. Large files are compressed to excerpts with original line numbers. |
 
@@ -26,10 +26,10 @@ Defined in `core/routing.py`; every cell can be changed in `.env`.
 | bug | — | 3B | 7B |
 | security | — | 3B, **7B when the code is risky** (SQL, shell, eval, auth, crypto, deserialisation) | 7B |
 | performance | — | 3B | 3B |
-| test writer | — (tests off) | 7B | 7B |
+| test writer (3 functions per request) | — (tests off) | 3B | 7B, second try 3B with fewer tests |
 | test judge | — | 1.5B | 3B |
 | critic | — | 3B | 7B |
-| fix suggestions | 3B | 7B | 7B |
+| fix suggestions | — (fixes off) | 7B; low/info findings 3B | 7B; low/info findings 3B |
 
 Deterministic first: Ruff, Bandit, Semgrep, built-in rules, the verifier, the supervisor and severity policy use no model.
 
@@ -47,6 +47,10 @@ MODEL_FORCE=qwen2.5-coder:3b        # one model for every agent (benchmarks)
   smaller model (7B → 3B → 1.5B). Before using 7B, free RAM (`MIN_FREE_RAM_GB_LARGE`, default 4 GB) and free VRAM
   (`MIN_FREE_VRAM_MB`, default 300 MB) are checked. Every fallback is logged in the trace and listed in the review's
   `errors`, so a degraded review never looks like a normal one. Connection and other errors are not hidden.
+- **Priority for 7B:** the security agent and fixes for critical, high or security findings do not take 3B at once when
+  memory is short: at their turn every other model is unloaded and the call waits up to `MODEL_MEMORY_WAIT` seconds
+  (default 15; it stops after 5 s without progress and does not wait again for 5 minutes). RAM held by a browser or
+  Docker Desktop cannot be freed this way; then 3B answers and the review says so. Load and unload times are in the trace.
 - **Keep-alive:** small/medium stay loaded 5 minutes, 7B 2 minutes (`OLLAMA_KEEP_ALIVE`, `OLLAMA_KEEP_ALIVE_LARGE`).
 - **Caches:** identical prompt + model → stored answer (`LLM_CACHE`). Identical file + mode + models → stored review,
   marked `cached` in the UI (`REVIEW_CACHE`). Delete `data/cache` to clear.
@@ -60,7 +64,7 @@ Run once, then restart Ollama: `scripts\ollama-env.ps1`
 | Variable | Value | Why |
 | --- | --- | --- |
 | `OLLAMA_MAX_LOADED_MODELS` | 1 | never two models in memory |
-| `OLLAMA_NUM_PARALLEL` | 1 | one request per model |
+| `OLLAMA_NUM_PARALLEL` | 1 | one request per model (`ollama-env.ps1 -Parallel 2` on a GPU with more than 6 GB) |
 | `OLLAMA_FLASH_ATTENTION` | 1 | smaller attention memory |
 | `OLLAMA_KV_CACHE_TYPE` | q8_0 | half-size context cache |
 
@@ -89,7 +93,7 @@ These are design expectations, not measurements. Real numbers: `scripts\benchmar
 | 3 | 3B for standard analysis | routing: bug, performance, critic, security (normal risk) |
 | 4 | 7B for complex security, tests, fixes | routing: security (high risk), tests, fix; deep mode |
 | 5 | Deterministic tools before LLMs | `core/static.py`, `core/verify.py`, `core/supervisor.py`, `core/policy.py` |
-| 6 | One LLM request at a time by default | `ModelGate`, `LLM_MAX_CONCURRENCY=1` |
+| 6 | One LLM request at a time by default | `ModelGate`, `MAX_CONCURRENT_MODELS=auto` (1 on a 4 GB GPU) |
 | 7 | Never two large models loaded | `UNLOAD_ON_SWITCH`, `OLLAMA_MAX_LOADED_MODELS=1` (`scripts/ollama-env.ps1`) |
 | 8 | Group tasks by model | `ModelGate` serves waiting calls for the loaded model first |
 | 9 | Configurable keep-alive | `OLLAMA_KEEP_ALIVE`, `OLLAMA_KEEP_ALIVE_LARGE` |

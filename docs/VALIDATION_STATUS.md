@@ -97,6 +97,7 @@ Nothing in the README or the resume entry claims a laptop result that is not in 
 | Static-only benchmark final re-run (v2.0.0) | **measured**: unchanged from Day 3 (45% / 79%; held-out 25% / 62%; v1 82% / 84%) | pending |
 
 | 2026-12-09 fixes: sort-direction rule, test contract check, risk escalation from static facts, unproven-finding settlement, no retry at the output cap, actual model on agent cards | yes (`tests/test_review_quality.py`, 11 tests incl. one end-to-end through the graph and sandbox) | pending (re-run `orders.py` on the laptop) |
+| 2026-12-22 fixes: SQL patch rules, split test requests, fixed tool severities, critic dedup, 7B priority, parallel calls by VRAM | yes (`tests/test_orders_followup.py`, simulated Ollama) | pending (re-run `orders.py`, standard and deep) |
 
 ## How to validate on the laptop
 

@@ -135,7 +135,7 @@ Ollama. This constraint shaped the architecture and is treated as a feature, not
 | Technique | Default | Where |
 | --- | --- | --- |
 | Tiered routing (1.5B → 3B → 7B by task and risk) | on | `core/routing.py` |
-| **One model call at a time**; waiting calls for the already-loaded model go first | `LLM_MAX_CONCURRENCY=1` | `core/llm.py` (`ModelGate`) |
+| **One model call at a time on a 4 GB GPU** (2 above 6 GB of VRAM, 3 above 10 GB); waiting calls for the already-loaded model go first | `MAX_CONCURRENT_MODELS=auto` | `core/llm.py` (`ModelGate`) |
 | One model in memory, one request per model | `OLLAMA_MAX_LOADED_MODELS=1`, `OLLAMA_NUM_PARALLEL=1`, flash attention, q8_0 KV cache | `scripts/ollama-env.ps1` |
 | Unload previous model on switch; per-tier keep-alive | on; 5 min / 2 min for 7B | `core/llm.py` |
 | Context starts at 4096 tokens, grows only when needed (cap 8192); large files compressed with original line numbers | on | `core/llm.py`, `core/compress.py` |
@@ -417,7 +417,7 @@ Threat model and sandbox details: [docs/SECURITY.md](docs/SECURITY.md).
 2. `ruff check .` and `pytest -q` must pass (tests use stand-in models; no Ollama needed).
    `scripts/ui_test_server.py` + `scripts/ui_smoke.py` run a headless-browser check of every dashboard tab.
 3. Behaviour changes need a test; benchmark changes need the numbers re-run — never edited by hand.
-4. Keep the hardware defaults (`LLM_MAX_CONCURRENCY=1`, app-only compose) unless the change is behind a setting.
+4. Keep the hardware defaults (`MAX_CONCURRENT_MODELS=auto`, app-only compose) unless the change is behind a setting.
 5. If `requirements.txt` changes, regenerate `requirements.lock` (`uv pip compile --universal`).
 
 Project structure: `app/` (API, jobs, storage, GitHub), `core/` (pipeline, agents, routing, static, verifier,

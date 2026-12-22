@@ -416,3 +416,23 @@ invalid/ambiguous used as proof 1/83 → 1/83; valid thrown away 2/58 → 2/58. 
 Repair suite unchanged (dev 73/94, holdout 30/46). `orders.py` stand-in review: tests 8/8, 3 fixes verified, 1 abstention.
 Suite: 429 passed, 3 skipped. Model-dependent metrics (Qwen test validity, model fixes, latency, RAM/VRAM): not yet measured.
 These are developer measurements, not independent verification.
+
+
+## 2026-12-22 · Follow-up of three orders.py reviews (two deep, one standard)
+
+The reported numbers match reviews made before the fixes of 2026-12-09/12, so every issue was reproduced on `39b69fd` first.
+
+| # | Reported | State at `39b69fd` | Change (tests: `tests/test_orders_followup.py`) |
+| --- | --- | --- | --- |
+| 1 | SQL fix always fails | repair written by code already right. **Open:** a `?` without a value, a dropped value and `(order_id)` instead of `(order_id,)` were "verified" | `patchrules._sql_rules` rejects them; worked SQL examples in the fix prompt (5 languages) |
+| 2 | Deep mode without tests | retry at the cap already stopped; still zero tests | `core/testwriter.py`: 3 functions per request (Python), second try with the standard-mode writer and a smaller request, fewer tests for a smaller model. Found on the way: a failed planner switched off security, tests and fixes |
+| 3 | Severity changes between runs | reproduced: the critic's rating replaced the rule's | the tool's severity always wins |
+| 4 | Critic adds findings | reproduced (type hints twice) | `verify.dedupe`, `not_reported`: final count can never exceed the raw count; findings only the critic reports are dropped and listed |
+| 5 | Sort bug missed | rule and test proof already there | severity high → medium as requested |
+| 6 | Too many memory fallbacks | RAM estimate already there | 7B priority (unload, bounded wait), low/info fixes on 3B, load times in the trace |
+| 7 | Deep mode slow | ~260 s of the 380 s were three cut-off answers (already fixed) | `MAX_CONCURRENT_MODELS=auto` by VRAM; a 4 GB GPU stays at 1 |
+
+CI: `pip-audit` failed on CVE-2026-137940 (Pillow, no fixed version on PyPI, code not reachable) → `scripts/audit_deps.py`.
+Behaviour change: with sort-direction at medium, this rule alone no longer blocks the quality gate (`GATE_SEVERITY=high`).
+Static benchmark (46% / 79%) and repair benchmark dev split (73/94, 0 wrongly verified) unchanged. Not measured: real models, speed, memory, Docker, the
+PowerShell changes.

@@ -182,3 +182,30 @@ def test_tools_in_an_unactivated_venv_are_found(tmp_path, monkeypatch):
     monkeypatch.setenv("PATH", str(tmp_path / "empty"))
     assert os.path.normcase(tool_path(name)) == os.path.normcase(str(exe))   # Windows may report .EXE
     assert tool_path("definitely-not-a-tool-xyz") is None
+
+
+def _audit(*vulns):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("audit_deps", ROOT / "scripts/audit_deps.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.judge({"dependencies": [{"name": n, "version": "1", "vulns": [{"id": i, "aliases": a, "fix_versions": f}]}
+                                       for n, i, a, f in vulns]})
+
+
+def test_dependency_audit_accepts_only_the_listed_advisory_and_only_without_a_fix():
+    cve = "CVE-2026-137940"
+    assert [len(x) for x in _audit(("pillow", cve, [], []))] == [0, 1]
+    assert [len(x) for x in _audit(("pillow", "GHSA-rr9w-vmjp-9cg9", [cve], []))] == [0, 1]
+    bad, ok = _audit(("pillow", cve, [], ["13.1.0"]))                    # a fix exists: the exception is over
+    assert not ok and "13.1.0" in bad[0] and "ACCEPTED" in bad[0]
+    assert [len(x) for x in _audit(("pillow", "CVE-2027-1", [], []), ("httpx", cve, [], []))] == [2, 0]
+
+
+def test_the_vulnerable_pillow_module_is_not_used():
+    """The reason given for the exception in scripts/audit_deps.py."""
+    import reportlab
+    for root in (ROOT / "app", ROOT / "core", Path(reportlab.__file__).parent):
+        for f in root.rglob("*.py"):
+            assert "ImageMath" not in f.read_text(encoding="utf-8", errors="ignore"), f
+    assert not re.search(r"^\s*(?:from|import) PIL\b", (ROOT / "core/report.py").read_text(encoding="utf-8"), re.M)

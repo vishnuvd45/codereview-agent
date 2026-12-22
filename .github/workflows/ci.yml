@@ -50,7 +50,8 @@ jobs:
           python-version: ${{ env.PYTHON_VERSION }}
       - run: pip install pip-audit
       - name: pip-audit (PyPI advisory database / OSV)
-        run: pip-audit -r requirements.txt
+        # fails on every known vulnerability; exceptions are listed in the script and end when a fix is published
+        run: python scripts/audit_deps.py requirements.txt
 
   test:
     runs-on: ubuntu-latest

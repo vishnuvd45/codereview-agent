@@ -16,7 +16,7 @@ def test_hash_password_single_character():
     assert hash_password('a') == '5d41402abc4b2a76b9719d911017c592'
 
 def test_ping_host_valid_host():
-    host = '127.0.0.1'
+    host = 'no-such-host.invalid'
     assert ping_host(host) is True
 
 def test_load_session_invalid_cookie():
@@ -39,7 +39,7 @@ def test_page_full():
     assert page([1, 2, 3, 4, 5, 6], 1, 3) == [1, 2, 3]
 '''
 WANT = {"test_hash_password_single_character": "invalid_test",      # 5d41... is the MD5 of "hello"
-        "test_ping_host_valid_host": "environment",                 # no network and no ping in the sandbox
+        "test_ping_host_valid_host": "environment",                 # needs a program and the network (.invalid never resolves)
         "test_load_session_invalid_cookie": "ambiguous_spec",
         "test_withdraw_negative_amount": "source_bug",              # "The amount must be positive"
         "test_average_rating_empty_list": "source_bug",

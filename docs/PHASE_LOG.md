@@ -458,3 +458,8 @@ verified. Not measured yet: the effect on time and results with the real models.
 Laptop run of the suite (same evening): 519 passed, 1 failed, 25 skipped. The failure was a real gap: the new shell repair turned
 `echo {x}` into `["echo", x]`, but `echo`, `dir`, `copy`, ... are part of the shell on Windows and not programs. Such commands are no
 longer repaired this way, and a model patch that does it is rejected.
+
+Laptop review of `samples/orders.py` (standard, 110.75 s): all 7 tool-backed findings right, 3 fixes verified, but 4 of the 11 comments were
+useless: two claims the code contradicts, one vague claim, and one finding made only from the judge model's opinion (added earlier the same day).
+Now: such opinions are no finding; claims about a case the function already handles or cannot have are rejected; a wrong average in a
+generated test is the test's fault; unproven claims are not counted as issues and get one line each at the end.

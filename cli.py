@@ -34,10 +34,13 @@ def _name(path: Path, repo: str | None) -> str:
 def _print(review, code: str) -> None:
     lines = code.split("\n")
     fixed = {x.finding_id: x for x in review.fixes}
+    proven = [f for f in review.findings if f.status in gate.VERIFIED]
+    ideas = [f for f in review.findings if f.status not in gate.VERIFIED]
     print(f"\n{C['b']}{review.filename}{C['x']}  risk: {C[review.risk]}{review.risk}{C['x']}  ·  "
-          f"{len(review.findings)} comments (from {review.raw_count} raw)  ·  {review.seconds}s")
+          f"{len(proven)} verified issue{'' if len(proven) == 1 else 's'}"
+          f"{f' + {len(ideas)} unproven' if ideas else ''} (from {review.raw_count} raw)  ·  {review.seconds}s")
     print(review.summary + "\n")
-    for f in review.findings:
+    for f in proven:
         where = f"L{f.line}" if f.line == f.end_line else f"L{f.line}-{f.end_line}"
         print(f"{C[f.severity]}{C['b']}[{f.severity.upper()}]{C['x']} {C['b']}{f.title}{C['x']}  "
               f"{C['dim']}{where} · {f.agent} · {f.status}{C['x']}")
@@ -54,18 +57,25 @@ def _print(review, code: str) -> None:
         elif f.fix:
             print("    idea from the model (not checked):\n" + "\n".join("      " + x for x in f.fix.split("\n")))
         print()
+    if ideas:                                          # one line each: no tool, test or code pattern supports them
+        print(f"{C['dim']}Not proven ({len(ideas)}): claims from the model that nothing confirms. They never block; ignore them or check by hand.")
+        for f in ideas:
+            print(f"  L{f.line} {f.title}: {f.message}")
+        print(C["x"])
     if review.tests:
         passed = sum(t.ok for t in review.tests)
         print(f"Sandbox ({review.sandbox_mode}): {passed}/{len(review.tests)} tests passed")
         for t in review.tests:
             if not t.ok:
                 print(f"  FAIL {t.name} [{t.outcome}]: {t.error}")
-                if t.reason:
+                if t.outcome == "suspected_bug":
+                    print(f"       {C['dim']}not decided: nothing proves whether the code or the test is wrong{C['x']}")
+                elif t.reason:
                     print(f"       {C['dim']}{t.reason}{C['x']}")
     if review.phases:
         p = review.phases
         print(f"{C['dim']}Time: {p.get('start')} start · {p.get('model_calls', 0)} model calls · generating {p.get('generating_s', 0)}s · "
-              f"model load {p.get('model_load_s', 0)}s · waiting for a turn {p.get('turn_wait_s', 0)}s · static {p.get('static_s', 0)}s · "
+              f"loading models {p.get('model_load_s', 0)}s · freeing memory {p.get('model_unload_s', 0)}s · static {p.get('static_s', 0)}s · "
               f"tests {p.get('sandbox_s', 0)}s · fixes {p.get('fix_s', 0)}s{C['x']}")
         slow = sorted(((v.get('model') or 0, n, v) for n, v in (review.profile or {}).items() if v), key=lambda x: -x[0])
         for secs, n, v in slow:

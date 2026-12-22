@@ -59,6 +59,38 @@ def _window(lines: list[str], f: Finding, before: int = 2, after: int = 3) -> st
     return "\n".join(lines[max(0, f.line - 1 - before):min(len(lines), f.end_line + after)])
 
 
+NOT_HANDLED = re.compile(r"(?i)(?:does ?n[o']t|do not|not|never|without|missing|fails? to|lacks?)\b[^.]{0,30}\b(?:handl|check|validat|verif|guard|prevent|reject)")
+GUARD = re.compile(r"\bif\b[^\n]*?\b([A-Za-z_]\w*)\s*(>=?|<=?)\s*(-?\d+(?:\.\d+)?)\b")
+COLLECTION = re.compile(r"\[|\blen\(|\bfor\b|\b(?:sum|max|min|sorted|next|any|all|map|filter|reduce)\(|\.(?:length|size|count|pop|map|filter|forEach|reduce|shift)\b|\{\s*\}")
+
+
+def _already_handled(f: Finding, lines: list[str]) -> str:
+    """The claim says a case is not handled, but the function handles it or cannot have it (laptop 2026-12-22:
+    "does not handle a percentage greater than 100" on the line `if percent > 100:`; "empty list" in a function that has
+    no list). "" when the code does not decide it."""
+    text = f"{f.title}. {f.message}"
+    if not NOT_HANDLED.search(text):
+        return ""
+    owner = next(((a, b) for a, b in _functions("\n".join(lines)).values() if a <= f.line <= b), None)
+    if owner is None:
+        return ""
+    body = lines[owner[0] - 1:owner[1]]
+    for i, line in enumerate(body):
+        for name, op, number in GUARD.findall(line):
+            if not re.search(r"\b(?:raise|throw|return|panic|abort)\b", "\n".join(body[i:i + 3])) or \
+                    not re.search(rf"(?i)\b{re.escape(name)}", text):
+                continue
+            above = re.search(rf"(?i)(?:greater|more|larger|higher|bigger) than {re.escape(number)}\b|(?:exceed\w*|above|over) {re.escape(number)}\b|> ?{re.escape(number)}\b", text)
+            below = re.search(rf"(?i)(?:less|lower|smaller) than {re.escape(number)}\b|below {re.escape(number)}\b|< ?{re.escape(number)}\b", text) or \
+                (float(number) == 0 and re.search(r"(?i)\bnegative\b", text))
+            if (op[0] == ">" and above) or (op[0] == "<" and below):
+                return f"the code already checks this on line {owner[0] + i}: {line.strip()}"
+    if re.search(r"(?i)\bempty (?:list|array|collection)|(?:list|array|collection)\w* (?:is|are) empty", text) \
+            and not COLLECTION.search("\n".join(body[1:])):
+        return "this function does not work with a list"
+    return ""
+
+
 def check(f: Finding, lines: list[str]) -> str | None:
     """None if the claim is supported; otherwise the reason it is rejected."""
     if f.agent.startswith(("Static:", "Quality:")) or f.status == "confirmed":
@@ -72,6 +104,8 @@ def check(f: Finding, lines: list[str]) -> str | None:
     for ident in re.findall(r"`([A-Za-z_][\w.]*)`", f"{f.title} {f.message}"):
         if ident.split(".")[-1] not in "\n".join(lines):
             return f"mentions `{ident}`, which does not exist in the file"
+    if why := _already_handled(f, lines):
+        return why
     cat = category(f)
     if cat == "sql":
         if not SQL_WORDS.search(near):
@@ -242,23 +276,14 @@ def unreported_test_failures(findings: list[Finding], tests: list[TestResult], t
     funcs = _functions(code)
     by_func: dict[str, list[TestResult]] = {}
     for t in tests:
-        if t.ok or t.outcome not in ("source_bug", "suspected_bug") or any(t.name in f.evidence for f in findings):
-            continue
+        if t.ok or t.outcome != "source_bug" or any(t.name in f.evidence for f in findings):
+            continue                          # a model's opinion about a test (suspected_bug) is no finding of its own
         body = _test_body(test_source, t.name)
         called = [n for n in funcs if re.search(rf"\b{re.escape(n)}\s*\(", body)]
         if len(called) == 1:                  # only when it is unambiguous which function the test proves wrong
             by_func.setdefault(called[0], []).append(t)
     out = []
-    for name, all_ts in by_func.items():
-        ts = [t for t in all_ts if t.outcome == "source_bug"]
-        if not ts:                            # nothing but opinions: shown as a question, never as a verified finding
-            t, start = all_ts[0], funcs[name][0]
-            out.append(Finding(
-                agent="Test runner", line=start, end_line=start, severity="low", status="unverified", confidence="low",
-                title=f"{name}() may be wrong: {len(all_ts)} generated test{'s' if len(all_ts) > 1 else ''} disagree{'' if len(all_ts) > 1 else 's'} with it",
-                message=f"{t.name}: {t.error[:200]} ({t.reason}). The test itself may be wrong; check it by hand.",
-                evidence="; ".join(f"{OPINION} {x.name}" for x in all_ts), rule_id="sandbox-test"))
-            continue
+    for name, ts in by_func.items():
         start, end = funcs[name]
         lines = code.split("\n")
         while end > start and not lines[end - 1].strip():   # no trailing blank lines in the fix target
@@ -277,21 +302,21 @@ def unreported_test_failures(findings: list[Finding], tests: list[TestResult], t
 
 def summarize(findings: list[Finding], rejected: int, tests: list[TestResult]) -> str:
     """A summary built only from verified findings, so it can never repeat a rejected claim."""
-    if not findings:
-        text = "No problems found."
+    proven = [f for f in findings if f.status in ("confirmed", "supported")]
+    ideas = len(findings) - len(proven)
+    if not proven:
+        text = "No problems found." if not ideas else "No verified problems found."
     else:
-        counts = {s: sum(f.severity == s for f in findings) for s in ("critical", "high", "medium", "low", "info")}
+        counts = {s: sum(f.severity == s for f in proven) for s in ("critical", "high", "medium", "low", "info")}
         parts = [f"{n} {s}" for s, n in counts.items() if n]
-        top = [f.title for f in findings[:3]]
-        text = f"{len(findings)} issues ({', '.join(parts)}). Most important: " + "; ".join(top) + "."
+        top = [f.title for f in proven[:3]]
+        text = f"{len(proven)} verified issue{'s' if len(proven) != 1 else ''} ({', '.join(parts)}). Most important: " + "; ".join(top) + "."
+    if ideas:
+        text += f" {ideas} more AI claim{'s are' if ideas != 1 else ' is'} not proven."
     bugs = [t for t in tests if t.outcome == "source_bug"]
-    bad = [t for t in tests if t.outcome in ("invalid_test", "ambiguous_spec", "flaky", "inconclusive")]
+    bad = [t for t in tests if t.outcome in ("suspected_bug", "invalid_test", "ambiguous_spec", "flaky", "inconclusive")]
     if bugs:
         text += f" {len(bugs)} generated test{'s' if len(bugs) != 1 else ''} failed because of the code, confirming real bugs."
-    maybe = sum(t.outcome == "suspected_bug" for t in tests)
-    if maybe:
-        text += (f" {maybe} failing test{'s' if maybe != 1 else ''} may show a bug or may be wrong (a model's opinion, not proof): "
-                 "check by hand.")
     if bad:
         text += f" {len(bad)} failing test{'s were' if len(bad) != 1 else ' was'} judged invalid or inconclusive and not used as proof."
     if rejected:

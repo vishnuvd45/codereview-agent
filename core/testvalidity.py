@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import math
 import re
 from dataclasses import dataclass, field
 
@@ -901,6 +902,16 @@ def _settle_value(r: TestResult, info: TestInfo, error: str) -> None:
         r.outcome = "invalid_test"
         r.reason = f"the code returned the correct {algo} value of the input; the expected value in the test is made up"
         return
+    if e.kind == "value" and re.search(r"(?i)(?:^|_)(?:average|avg|mean)(?:_|$)", c.name) and len(e.bound.values) == 1:
+        nums = next(iter(e.bound.values.values()))
+        if isinstance(nums, (list, tuple)) and nums and all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in nums) \
+                and isinstance(actual, (int, float)) and isinstance(want, (int, float)):
+            mean = sum(nums) / len(nums)
+            if math.isclose(actual, mean, rel_tol=1e-9, abs_tol=1e-9) and not math.isclose(want, mean, rel_tol=1e-3, abs_tol=1e-3) \
+                    and not re.search(r"(?i)weight|trim|without|ignor|exclud|only|round|geometric|harmonic|positive", f"{c.name} {c.doc}"):
+                r.outcome = "invalid_test"
+                r.reason = f"the average of {str(list(nums))[:60]} is {mean:g}, which the code returned; the test expects {want}"
+                return
     if e.kind == "value" and isinstance(want, (list, tuple)) and isinstance(actual, (list, tuple)) and (paged := _page_of(e)):
         right, number, size = paged
         shown = f"page {number} with {size} items per page is {str(right)[:80]}"

@@ -503,7 +503,8 @@ def critic_node(state: State, config: RunnableConfig) -> dict:
             _log(config, "verifier", f"rejected '{r.title}': {r.reason[10:]}", "warn")
         for f in restored:
             _log(config, "verifier", f"restored '{f.title}': the critic removed it, but the code supports it", "warn")
-        summary = res.summary if not rejected and not restored and not added and len(final) == len(res.kept) else \
+        summary = res.summary if not rejected and not restored and not added and len(final) == len(res.kept) \
+            and all(f.status != "unverified" for f in final) else \
             verify.summarize(final, len(rejected), tests)
         return {"_result": (policy.overall_risk(final), summary, final, removed),
                 "_count": f"{before(final)} → {len(final)}", "_profile": _stats(cl)}

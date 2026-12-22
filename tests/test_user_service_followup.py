@@ -76,8 +76,7 @@ def suspected():
 def test_a_judge_verdict_never_confirms_a_finding():
     t = suspected()
     assert t.outcome == "suspected_bug" and testcheck.failure_class(t.outcome) == "inconclusive"
-    [f] = verify.unreported_test_failures([], [t], BODY, SRC)
-    assert (f.status, f.severity, f.confidence) == ("unverified", "low", "low") and "may be wrong" in f.title
+    assert verify.unreported_test_failures([], [t], BODY, SRC) == []   # and it is no finding of its own
     ai = Finding(agent="Bug hunter", line=2, end_line=2, severity="medium", title="Wrong label", message="label is wrong", status="unverified")
     done = Finding(agent="Static: ruff", line=2, end_line=2, severity="low", title="label", message="label", status="confirmed", evidence="ruff")
     verify.attach_test_evidence([ai], [t], BODY, SRC)
@@ -85,7 +84,7 @@ def test_a_judge_verdict_never_confirms_a_finding():
     verify.attach_test_evidence([done], [t], BODY, SRC)
     assert done.evidence == "ruff"                                    # nothing is added to a proven finding
     text = verify.summarize([], 0, [t])
-    assert "confirming real bugs" not in text and "opinion" in text
+    assert "confirming real bugs" not in text and "not used as proof" in text
     assert fixes.linked_tests(ai, [t]) == []
 
 
@@ -236,7 +235,7 @@ def test_a_review_of_nothing_does_not_pass(capsys, tmp_path):
 
 
 def test_command_line_shows_verified_patches_and_labels_ideas(capsys):
-    f = [Finding(id=i, agent="Security", line=1, end_line=1, severity="high", title=i, message="m", fix="idea()") for i in ("A", "B", "C")]
+    f = [Finding(id=i, agent="Security", line=1, end_line=1, severity="high", title=i, message="m", fix="idea()", status="confirmed") for i in ("A", "B", "C")]
     f[0].fix = f[1].fix = ""
 
     def fix(i, status, **kw):
@@ -293,3 +292,53 @@ def test_a_model_patch_that_runs_a_shell_builtin_as_a_program_is_rejected():
     bad = check('    return subprocess.run(["echo", name])')
     assert bad.verdict == "failed" and "not a program" in bad.rejected[0]
     assert check('    return subprocess.run(["whoami", name])').verdict == "verified"
+
+
+# ---------------- orders.py, standard mode, 2026-12-22 16:59: 7 right findings and 4 useless ones ----------------
+
+ORDERS = (ROOT / "samples/orders.py").read_text(encoding="utf-8")
+
+
+def _claim(line, title, message):
+    return Finding(agent="Bug hunter", line=line, end_line=line, severity="high", title=title, message=message, status="unverified")
+
+
+def test_claims_that_the_code_contradicts_are_rejected():
+    claims = [_claim(17, "Discount Percentage Greater Than 100", "The function does not handle the case where the discount percentage is greater than 100."),
+              _claim(11, "Empty List Handling", "The function does not handle the case where the orders list is empty.")]
+    kept, removed = verify.verify(claims, ORDERS)
+    assert kept == [] and "already checks this on line 17" in removed[0].reason and "does not work with a list" in removed[1].reason
+
+
+@pytest.mark.parametrize("line,title,message", [
+    (17, "Negative Percentage", "The function does not check for a percent that is negative."),        # really missing
+    (17, "Large discount", "The function does not handle a percent greater than 50."),                # another limit
+    (8, "Empty List Handling", "The function does not handle the case where the list is empty."),     # really missing
+    (22, "Empty List Handling", "The function does not handle the case where the orders list is empty.")])
+def test_claims_that_may_be_right_are_kept(line, title, message):
+    assert len(verify.verify([_claim(line, title, message)], ORDERS)[0]) == 1
+
+
+def test_a_check_that_only_logs_does_not_count_as_handling():
+    code = "def pay(amount):\n    if amount > 100:\n        print(amount)\n    total = amount * 2\n    x = total\n    return x\n"
+    assert len(verify.verify([_claim(2, "Amount above 100", "The function does not reject an amount above 100.")], code)[0]) == 1
+
+
+def test_wrong_arithmetic_in_an_average_test_is_the_tests_fault():
+    tests = "def test_mixed():\n    assert average_order([10, -20, 30]) == 10\n"
+    [r] = testvalidity.run_validated(ORDERS, tests, "python").results
+    assert r.outcome == "invalid_test" and "6.66667" in r.reason
+    broken = ORDERS.replace("sum(totals) / len(totals)", "sum(totals)")
+    [r] = testvalidity.run_validated(broken, tests, "python").results
+    assert r.outcome != "invalid_test"
+
+
+def test_unproven_claims_are_not_counted_as_issues(capsys):
+    fs = [Finding(id="A", agent="Static: rules", line=1, end_line=1, severity="high", title="Real", message="m", status="confirmed"),
+          Finding(id="B", agent="Bug hunter", line=1, end_line=1, severity="medium", title="Guess", message="maybe", status="unverified")]
+    text = verify.summarize(fs, 0, [])
+    assert text.startswith("1 verified issue (1 high).") and "Guess" not in text and "1 more AI claim is not proven" in text
+    assert verify.summarize(fs[1:], 0, []).startswith("No verified problems found.")
+    cli._print(Review(filename="a.py", language="python", risk="high", summary=text, findings=fs, raw_count=2, seconds=1.0), "x = 1\n")
+    out = capsys.readouterr().out
+    assert "1 verified issue + 1 unproven" in out and "[MEDIUM]" not in out and "Not proven (1)" in out and "Guess: maybe" in out

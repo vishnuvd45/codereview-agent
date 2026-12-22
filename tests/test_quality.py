@@ -147,7 +147,7 @@ def test_counts_are_consistent():
     review = run_review("bank_service.py", CODE, client=BadRun)
     c = review.counts
     assert c["final"] == len(review.findings)
-    assert c["total_raw"] == c["static"] + c["ai_raw"]
+    assert c["total_raw"] == c["static"] + c["ai_raw"] + c["from_tests"] >= c["final"]
     assert c["rejected_by_verifier"] == sum(r.reason.startswith("Verifier:") for r in review.removed)
     assert c["total_raw"] - c["rejected_by_verifier"] - c["removed_by_critic"] - c["merged_duplicates"] + c["restored"] == c["final"]
 

@@ -435,6 +435,7 @@ def critic_node(state: State, config: RunnableConfig) -> dict:
         raw_checked, raw_rejected = [f.model_copy() for f in raw], []
     supported = [f for f in raw_checked if f.status in ("supported", "confirmed")] if verifying else []
     restored: list[Finding] = []
+    added: list[RemovedFinding] = []                   # the critic's own inventions, dropped
 
     def finalize(kept: list[Finding]) -> list[Finding]:
         if not verifying:
@@ -447,10 +448,13 @@ def critic_node(state: State, config: RunnableConfig) -> dict:
                 checked.append(f)
                 restored.append(f)
         final = verify.protect(checked, facts, tests, code, state.get("test_source", ""))
-        final, unproven = verify.settle_unproven(policy.apply(final, filename, code), tests,
+        final, unproven = verify.settle_unproven(verify.dedupe(policy.apply(final, filename, code)), tests,
                                                  state.get("test_source", ""), code)
         rejected.extend(unproven)
         return final[:20]
+
+    def before(final: list[Finding]) -> int:
+        return len(raw) + len(facts) + sum(f.rule_id == "sandbox-test" for f in final)
 
     def work():
         rt = _rt(config)
@@ -458,7 +462,7 @@ def critic_node(state: State, config: RunnableConfig) -> dict:
         if not raw and not source_bugs:
             final = finalize([])
             return {"_result": (policy.overall_risk(final), verify.summarize(final, 0, tests), final, []),
-                    "_count": f"0 → {len(final)}", "_status": "done" if "critic" in state.get("selected", []) else "skip"}
+                    "_count": f"{before(final)} → {len(final)}", "_status": "done" if "critic" in state.get("selected", []) else "skip"}
         if "critic" not in state.get("selected", []):
             rejected.extend(raw_rejected)
             final = finalize(raw_checked)
@@ -471,12 +475,18 @@ def critic_node(state: State, config: RunnableConfig) -> dict:
             rejected.extend(raw_rejected)
             final = finalize(raw_checked)
             return {"_result": (policy.overall_risk(final), verify.summarize(final, len(rejected), tests), final, []),
-                    "_status": "skip", "_count": f"{len(raw) + len(facts)} → {len(final)}",
+                    "_status": "skip", "_count": f"{before(final)} → {len(final)}",
                     "_note": "every AI finding is supported by the code: nothing for the critic to remove"}
         cl = rt.client("critic")
         res = cl.generate(prompts.critic_prompt(filename, state["language"], code, raw, tests, "", state.get("sandbox_mode", "off"),
                                                 facts), CriticResult)
-        final = finalize(clean_findings(res.kept, code))
+        kept_by_critic = verify.disown(clean_findings(res.kept, code))
+        if verifying:
+            own = verify.not_reported(kept_by_critic, raw, facts, tests)
+            kept_by_critic = [f for f in kept_by_critic if not any(f is g for g in own)]
+            added.extend(RemovedFinding(agent=verify.CRITIC, title=f.title,
+                                        reason="Verifier: added by the critic; no agent, tool or test reported it") for f in own)
+        final = finalize(kept_by_critic)
         # Tool facts the critic "removed" are put back by finalize/protect; listing them as removed as well showed
         # the same finding in both lists (laptop: unused imports "removed: pure style" yet still in the review).
         final_titles = {f.title.strip().lower() for f in final}
@@ -487,14 +497,16 @@ def critic_node(state: State, config: RunnableConfig) -> dict:
                  + ", ".join(r.title for r in protected)[:200], "info")
         _log(config, "critic", f"{len(raw)} AI findings → {len(res.kept)} kept by critic · {len(rejected)} rejected by "
              f"verifier · {len(restored)} restored · {len(final)} final (with {len(facts)} tool facts)")
+        for r in added:
+            _log(config, "verifier", f"dropped '{r.title}': {r.reason[10:]}", "warn")
         for r in rejected:
             _log(config, "verifier", f"rejected '{r.title}': {r.reason[10:]}", "warn")
         for f in restored:
             _log(config, "verifier", f"restored '{f.title}': the critic removed it, but the code supports it", "warn")
-        summary = res.summary if not rejected and not restored and len(final) == len(res.kept) else \
+        summary = res.summary if not rejected and not restored and not added and len(final) == len(res.kept) else \
             verify.summarize(final, len(rejected), tests)
         return {"_result": (policy.overall_risk(final), summary, final, removed),
-                "_count": f"{len(raw) + len(facts)} → {len(final)}", "_profile": _stats(cl)}
+                "_count": f"{before(final)} → {len(final)}", "_profile": _stats(cl)}
 
     out = _run(config, "critic", work)
     result = out.pop("_result", None)
@@ -504,8 +516,12 @@ def critic_node(state: State, config: RunnableConfig) -> dict:
         result = (policy.overall_risk(final), "The critic failed, so verified raw findings are shown without filtering.", final, [])
     risk, summary, kept, removed = result
     removed = [r if isinstance(r, RemovedFinding) else RemovedFinding(**r) for r in removed]
+    # a failing test that proves a bug nobody reported is a finding of its own, so it belongs to the "before" side too:
+    # the final number can never be higher than the raw one
+    total_raw = before(kept)
+    from_tests = total_raw - len(raw) - len(facts)
     counts = {
-        "static": len(facts), "ai_raw": len(raw), "total_raw": len(raw) + len(facts),
+        "static": len(facts), "ai_raw": len(raw), "from_tests": from_tests, "total_raw": total_raw,
         "rejected_by_verifier": len(rejected), "removed_by_critic": len(removed), "restored": len(restored),
         "final": len(kept),
     }
@@ -513,7 +529,7 @@ def critic_node(state: State, config: RunnableConfig) -> dict:
                                       - counts["removed_by_critic"] + counts["restored"])
     review = Review(
         filename=filename, language=state["language"], risk=risk, summary=summary,
-        findings=kept, removed=removed + rejected, raw_count=len(raw) + len(facts), tests=tests,
+        findings=kept, removed=removed + rejected + added, raw_count=total_raw, tests=tests,
         test_source=state.get("test_source", ""), sandbox_mode=state.get("sandbox_mode", "off"),
         sandbox_log=state.get("sandbox_log", ""), sandbox_stats=state.get("sandbox_stats", {}), context=state.get("context", []), repo=state.get("repo", {}),
         static_tools=state.get("static_tools", []), agents_run=state.get("selected", []), counts=counts,

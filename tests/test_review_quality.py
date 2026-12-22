@@ -48,7 +48,7 @@ def _sort_findings(code):
 
 def test_ascending_sort_in_a_top_function_is_found_with_a_fix():
     [f] = _sort_findings(ORDERS)
-    assert f.line == 27 and f.severity == "high" and f.status == "supported"
+    assert f.line == 27 and f.severity == "medium" and f.status == "supported"
     assert f.fix == "    ranked = sorted(totals.items(), key=lambda kv: kv[1], reverse=True)"
     assert verify.category(f) == "sortorder"
 
@@ -170,7 +170,7 @@ def test_orders_review_end_to_end():
             self.role, self.model, self.usage = role, f"stub-{role}", Usage()
 
         def generate(self, prompt, schema):
-            if schema is SpecialistResult and "Performance" in prompt:
+            if schema is SpecialistResult and "Bug hunter" in prompt:
                 return SpecialistResult(findings=[RawFinding(line=24, end_line=28, severity="medium",
                                                              title="Empty List Handling", message="no empty check")])
             if schema is SpecialistResult:
@@ -182,7 +182,7 @@ def test_orders_review_end_to_end():
                                                   reason="wrong")])
             if schema is CriticResult:
                 return CriticResult(risk="medium", summary="s", kept=[CriticFinding(
-                    agent="Performance", line=24, end_line=28, severity="medium", title="Empty List Handling",
+                    agent="Bug hunter", line=24, end_line=28, severity="medium", title="Empty List Handling",
                     message="no empty check")], removed=[])
             raise AssertionError(schema)
 

@@ -590,7 +590,7 @@ def _sort_direction(funcs: list, lines: list[str]) -> list[Finding]:
                 if 0 <= end < len(src) and src[end] == ")":
                     fix = src[:end] + ", reverse=True" + src[end:]
             order, wanted = ("ascending", "largest") if want_large else ("descending", "smallest")
-            out.append(_f("rules", ln, ln, "high", "Sort order is the opposite of what the function promises",
+            out.append(_f("rules", ln, ln, "medium", "Sort order is the opposite of what the function promises",
                           f"'{fn.name}' promises the {wanted} items ({promise.strip()[:80]!r}) but sorts {order} "
                           f"and keeps the first ones, so it returns the {'smallest' if want_large else 'largest'}.",
                           f"line {ln} sorts {order} (reverse={'True' if descending else 'not set'}); "

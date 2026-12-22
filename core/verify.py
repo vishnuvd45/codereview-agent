@@ -268,6 +268,76 @@ def summarize(findings: list[Finding], rejected: int, tests: list[TestResult]) -
 
 
 TOOL_AGENTS = ("Static:", "Quality:")
+CRITIC = "Critic"
+FILE_WIDE = {"typehint"}      # one finding for the whole file: the line it is reported on says nothing
+
+
+def disown(kept: list[Finding]) -> list[Finding]:
+    """The critic names the agent of every finding it keeps. A tool's name there is a copy, not the tool's own finding,
+    so it gets the critic's name: the verifier checks it like any model claim and its severity cannot pass as the tool's."""
+    for f in kept:
+        if f.agent.startswith(TOOL_AGENTS):
+            f.agent = CRITIC
+    return kept
+
+
+def not_reported(kept: list[Finding], raw: list[Finding], facts: list[Finding], tests: list[TestResult]) -> list[Finding]:
+    """Findings the critic added itself. It judges findings, it does not report new ones: every kept finding must come
+    from its own raw finding, repeat a tool fact, or describe a failing test that proved a bug."""
+    proven = [t.name for t in tests if not t.ok and t.outcome == "source_bug"]
+    free, open_ = list(raw), []
+    for f in kept:
+        source = _covered(f, free)
+        if source is not None:
+            free.remove(source)
+        elif _covered(f, facts) is None and not any(n in f.evidence or n in f.title for n in proven):
+            open_.append(f)
+    added = []
+    for f in open_:                                    # reworded: same place, other words
+        source = next((g for g in free if g.line - 2 <= f.end_line and f.line <= g.end_line + 2), None)
+        if source is not None:
+            free.remove(source)
+        else:
+            added.append(f)
+    return added
+
+
+def dedupe(findings: list[Finding]) -> list[Finding]:
+    """Last step before the result (after policy.apply, which sets category and CWE): one finding per problem.
+
+    Two findings are the same when they have the same category or CWE and the same lines (for a tool and an AI finding,
+    overlapping lines are enough), or when the category describes the whole file. The tool's finding is kept, then the
+    better proven one. Two tool findings are never merged here (static._dedupe did that)."""
+    def rank(f: Finding) -> tuple[int, int]:
+        return (0 if f.agent.startswith(TOOL_AGENTS) else 1, ("confirmed", "supported", "unverified", "rejected").index(f.status))
+
+    out: list[Finding] = []
+    for f in sorted(findings, key=rank):
+        tool = f.agent.startswith(TOOL_AGENTS)
+        names = set(re.findall(r"'([\w.]+)'", f.title))
+        twin = None
+        for g in out:
+            g_tool = g.agent.startswith(TOOL_AGENTS)
+            if tool and g_tool:
+                continue
+            same_kind = (f.category == g.category and f.category != "other") or bool(f.cwe and f.cwe == g.cwe)
+            other = set(re.findall(r"'([\w.]+)'", g.title))
+            if not same_kind or names and other and not names & other:
+                continue
+            same_place = (f.line, f.end_line) == (g.line, g.end_line)
+            overlap = g_tool and g.line <= f.end_line and f.line <= g.end_line
+            if same_place or overlap or f.category in FILE_WIDE:
+                twin = g
+                break
+        if twin is None:
+            out.append(f)
+            continue
+        if f.evidence and f.evidence not in twin.evidence:
+            twin.evidence = f"{twin.evidence}; {f.evidence}" if twin.evidence else f.evidence
+        if f.fix.strip() and not twin.fix.strip() and (f.line, f.end_line) == (twin.line, twin.end_line):
+            twin.fix = f.fix
+    from core.policy import SEV_ORDER
+    return sorted(out, key=lambda f: (SEV_ORDER[f.severity], f.line))
 
 
 def protect(kept: list[Finding], static: list[Finding], tests: list[TestResult], code: str,
@@ -300,10 +370,13 @@ def protect(kept: list[Finding], static: list[Finding], tests: list[TestResult],
                 evidence = match.evidence
             else:
                 evidence = f"{f.evidence}; {match.evidence}"
-            restated = match.title.strip().lower() == f.title.strip().lower()   # copied, not found independently
+            restated = match.title.strip().lower() == f.title.strip().lower() or match.agent == CRITIC   # not found independently
             merged = match.model_copy(update={
                 "line": match.line if wider_ok else f.line, "end_line": match.end_line if wider_ok else f.end_line,
                 "quote": f.quote or match.quote, "status": f.status,
+                # a tool's severity never depends on a model: the same division by zero was HIGH in two laptop runs and
+                # MEDIUM in the third, because the critic's rating replaced the rule's
+                "severity": f.severity,
                 "confidence": f.confidence, "rule_id": f.rule_id, "cwe": f.cwe or match.cwe,
                 "owasp": f.owasp or match.owasp, "evidence": evidence, "agent": f.agent if restated else match.agent,
                 "fix": f.fix or (match.fix if same_span else "")})

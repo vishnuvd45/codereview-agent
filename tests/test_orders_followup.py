@@ -285,3 +285,124 @@ def test_a_failed_planner_does_not_switch_off_the_other_agents():
     review, _, _ = run_with(NoPlanner)
     assert {"security", "tests"} <= set(review.agents_run) and len(review.tests) == 4
     assert any(e.startswith("planner:") for e in review.errors)
+
+
+# ---------------- 3. a tool's severity never depends on the critic ----------------
+
+def critic_run(kept, raw=(), mode="standard", tests=""):
+    """A review of ORDERS where the bug hunter reports `raw` and the critic keeps `kept`."""
+    from core.graph import Options, run_review
+    from core.models import CriticResult, SpecialistResult, TestSuite
+
+    class Critic(WriterStub):
+        def generate(self, prompt, schema):
+            if schema is SpecialistResult and "Bug hunter" in prompt:
+                return SpecialistResult(findings=list(raw))
+            if schema is TestSuite:
+                return TestSuite(tests=tests)
+            if schema is CriticResult:
+                return CriticResult(risk="high", summary="s", kept=list(kept), removed=[])
+            return super().generate(prompt, schema)
+    return run_review("orders.py", ORDERS, client=Critic, options=Options(mode=mode, use_fixes=False))
+
+
+def _raw(line, title, severity="medium", end=None, message="m"):
+    from core.models import RawFinding
+    return RawFinding(line=line, end_line=end or line, severity=severity, title=title, message=message)
+
+
+def _kept(line, title, severity, agent="Bug hunter", end=None, message="m"):
+    from core.models import CriticFinding
+    return CriticFinding(agent=agent, line=line, end_line=end or line, severity=severity, title=title, message=message)
+
+
+DOUBT = _raw(16, "Race condition", message="shared state")       # nothing supports it, so the critic is asked
+
+
+@pytest.mark.parametrize("severity", ["critical", "high", "medium", "low"])
+@pytest.mark.parametrize("agent", ["Bug hunter", "Static: rules"])
+def test_division_by_zero_has_the_same_severity_whatever_the_critic_says(severity, agent):
+    title = "Division by zero on empty input"
+    review = critic_run([_kept(8, title, severity, agent)], raw=[_raw(8, title, severity), DOUBT])
+    [f] = [f for f in review.findings if f.line == 8]
+    assert (f.severity, f.rule_id) == ("medium", "rules:division-by-zero-on-empty-input")
+
+
+def test_the_critic_still_rates_ai_findings():
+    for severity in ("medium", "low"):
+        review = critic_run([_kept(16, "Race condition", severity)], raw=[DOUBT])
+        assert next(f for f in review.findings if f.title == "Race condition").severity == "low"   # medium, lowered: unproven
+    review = critic_run([_kept(16, "Race condition", "high")], raw=[DOUBT])
+    assert next(f for f in review.findings if f.title == "Race condition").severity == "medium"
+
+
+# ---------------- 4. the critic never adds findings ----------------
+
+def test_repeated_type_hint_finding_is_merged_into_the_ruff_one():
+    review = critic_run([_kept(16, "Missing type hints", "low", "Performance"), _kept(16, "Race condition", "medium")],
+                        raw=[_raw(16, "Missing type hints", "low"), DOUBT])
+    hints = [f for f in review.findings if "type hint" in f.title.lower()]
+    assert [(f.agent, f.rule_id) for f in hints] == [("Static: ruff", "ruff:ANN")]
+    assert review.counts["final"] < review.counts["total_raw"]
+
+
+def test_findings_only_the_critic_reports_are_dropped_and_listed():
+    review = critic_run([_kept(16, "Race condition", "medium"), _kept(18, "Rounding error in the price", "high"),
+                         _kept(16, "Percent may be negative", "high")], raw=[DOUBT])
+    titles = [f.title for f in review.findings]
+    assert "Race condition" in titles and "Rounding error in the price" not in titles and "Percent may be negative" not in titles
+    assert {r.title for r in review.removed if "added by the critic" in r.reason} == {"Rounding error in the price", "Percent may be negative"}
+    assert review.counts["final"] <= review.counts["total_raw"] == review.raw_count
+
+
+def test_same_lines_and_same_cwe_are_one_finding_and_the_tool_wins():
+    from core import verify
+
+    def f(agent, line, title, category, cwe="", status="unverified", sev="high", end=None):
+        return Finding(agent=agent, line=line, end_line=end or line, severity=sev, title=title, message="", category=category,
+                       cwe=cwe, status=status, evidence=agent)
+    tool = f("Static: bandit", 12, "Possible SQL injection", "sql", "CWE-89", "confirmed")
+    ai = f("Security", 12, "Query built from input", "other", "CWE-89", end=13)
+    [one] = verify.dedupe([ai, tool])
+    assert one.agent == "Static: bandit" and "Security" in one.evidence
+    different = [f("Bug hunter", 5, "'amount' is never validated", "validation"), f("Bug hunter", 5, "'price' is never validated", "validation"),
+                 f("Bug hunter", 9, "'amount' is never validated", "validation"), f("Bug hunter", 5, "x", "other"), f("Security", 5, "y", "other")]
+    assert len(verify.dedupe(different)) == 5                             # different names, lines or unknown kind: kept
+    secrets = [f("Static: rules", n, "Hardcoded secret", "secret", "CWE-798") for n in (4, 5)]
+    assert len(verify.dedupe(secrets)) == 2
+
+
+# ---------------- 5. top_customers sorts the wrong way ----------------
+
+TOP = 'def {name}(items, n=3):\n    """{doc}"""\n    ranked = sorted(items, key=lambda i: i[1]{extra})\n    return ranked[:n]\n'
+
+
+@pytest.mark.parametrize("word", ["top", "most", "highest", "best", "largest", "maximum"])
+def test_every_promise_word_is_detected_in_name_and_docstring(word):
+    for code in (TOP.format(name=f"{word}_items", doc="Return n items.", extra=""),
+                 TOP.format(name="pick", doc=f"Return the {word} n items.", extra="")):
+        [f] = static.sort_direction(code)
+        assert (f.severity, f.line, f.rule_id) == ("medium", 3, "rules:sort-direction") and "reverse=True" in f.fix
+    assert static.sort_direction(TOP.format(name=f"{word}_items", doc="Return n items.", extra=", reverse=True")) == []
+
+
+def test_correct_test_of_top_customers_is_proof_even_when_the_judge_calls_it_invalid():
+    """In all three laptop runs the judge dismissed the failing tests that showed the bug."""
+    from core.testcheck import Verdict, Verdicts
+    src = ("def test_top_customers_returns_biggest_spenders():\n"
+           "    orders = [{'customer': 'a', 'total': 1}, {'customer': 'b', 'total': 9}, {'customer': 'c', 'total': 5}]\n"
+           "    assert top_customers(orders, n=2) == ['b', 'c']\n")
+
+    class WrongJudge(WriterStub):
+        def tests_for(self, prompt):
+            return src if "top_customers" in self.scope(prompt) else ""
+
+        def generate(self, prompt, schema):
+            if schema is Verdicts:
+                return Verdicts(verdicts=[Verdict(name="test_top_customers_returns_biggest_spenders", verdict="invalid_test", reason="wrong")])
+            return super().generate(prompt, schema)
+    review, _, _ = run_with(WrongJudge)
+    [t] = review.tests
+    assert not t.ok and t.outcome == "source_bug"
+    f = next(f for f in review.findings if f.rule_id == "rules:sort-direction")
+    assert t.name in f.evidence and f.severity == "medium" and f.status == "confirmed"

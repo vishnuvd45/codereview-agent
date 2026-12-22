@@ -20,3 +20,6 @@ flagged).
 ```powershell
 .\.venv\Scripts\python.exe cli.py samples\user_service.py --mode standard --report html --output user_review.html
 ```
+
+`orders.py`: the small file from the web page (hard-coded key, SQL injection, division by zero, wrong sort direction, an
+unused import). `python cli.py samples/orders.py --mode standard`

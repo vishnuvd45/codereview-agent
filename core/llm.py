@@ -41,6 +41,10 @@ class ResourceError(LLMError):
     """The model could not run for lack of GPU or system memory."""
 
 
+class NoAnswerError(LLMError):
+    """The model answered every try with a server error or unusable text. A smaller model may still manage."""
+
+
 class NoRoomError(ResourceError):
     """The model was not started: there is not enough free memory for it."""
 
@@ -262,6 +266,7 @@ class OllamaClient:
 
     def _call(self, payload: dict, schema: type[T], ctx: int) -> T:
         last: Exception | None = None
+        server_errors = 0
         for attempt in range(self.retries + 1):
             if attempt:
                 _count_retry("ollama", self.model)
@@ -272,6 +277,16 @@ class OllamaClient:
                     raise LLMError(f"Model '{self.model}' not found. Run: ollama pull {self.model}")
                 if r.status_code >= 500 and OOM_TEXT.search(r.text):
                     raise ResourceError(f"{self.model} ran out of memory: {r.text[:200]}")
+                if r.status_code >= 500:
+                    # Laptop, deep mode: 7B answered 500 twice after its output budget (and context) had grown, and the
+                    # review went on without a security agent. Ollama's own message says why, so it is kept; the retry
+                    # uses the starting context again, and two failures mean: take the next smaller model.
+                    server_errors += 1
+                    payload["options"]["num_ctx"] = ctx
+                    why = f"Ollama error {r.status_code}: {' '.join(r.text.split())[:200] or 'no message'}"
+                    if server_errors >= 2:
+                        raise NoAnswerError(f"{self.model}: {why}")
+                    raise ValueError(why)
                 r.raise_for_status()
                 data = r.json()
                 if data.get("done_reason") == "length":
@@ -311,7 +326,7 @@ class OllamaClient:
             except (httpx.HTTPError, KeyError, ValueError, ValidationError) as e:   # JSONDecodeError is a ValueError
                 last = e
                 log.warning("%s attempt %d failed: %s", self.model, attempt + 1, str(e)[:200])
-        raise LLMError(f"{self.model} gave no valid answer after {self.retries + 1} tries: {str(last)[:200]}")
+        raise NoAnswerError(f"{self.model} gave no valid answer after {self.retries + 1} tries: {str(last)[:200]}")
 
 
 LOCAL_HOSTS = re.compile(r"^https?://(localhost|127\.\d+\.\d+\.\d+|\[?::1\]?|0\.0\.0\.0|host\.docker\.internal)(:\d+)?(/|$)")
@@ -645,6 +660,11 @@ class RoutedClient:
                 cl.memory_wait = float(s.model_memory_wait) if waits and s.fallback_enabled and model == self.chain[0] and len(chain) > 1 else None
             try:
                 result = cl.generate(self._prompt_for(model) if self._prompt_for and model != self.chain[0] else prompt, schema)
+            except NoAnswerError as e:
+                last = e
+                self.fallbacks.append(f"{model} failed: {str(e)[:160]}")
+                log.warning("%s: %s failed (%s), trying a smaller model", self.role, model, str(e)[:160])
+                continue
             except ResourceError as e:
                 last = e
                 self.fallbacks.append(f"{model} skipped: {e}" if isinstance(e, NoRoomError) else f"{model} out of memory")

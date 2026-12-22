@@ -206,7 +206,7 @@ def _independent_tests(fixed: list[str], before: list[TestResult], finding: Find
     from core import verify
     inside = [n for n, (a, b) in verify._functions(code).items() if a <= finding.line <= b]
     by = {t.name: t for t in before}
-    return [n for n in fixed if by[n].outcome in ("inconclusive", "source_bug") and any(re.search(rf"(?:^|[.\s]){re.escape(i)}\b", by[n].target) for i in inside)]
+    return [n for n in fixed if by[n].outcome in ("inconclusive", "suspected_bug", "source_bug") and any(re.search(rf"(?:^|[.\s]){re.escape(i)}\b", by[n].target) for i in inside)]
 
 
 # ---------------- validation ----------------
@@ -242,6 +242,11 @@ def validate(*, filename: str, language: str, code: str, finding: Finding, repla
         chk.errors += chk.rejected
         return chk, patched
     after_facts = facts(filename, language, patched)
+    from core.verify import category
+    if (finding.category if finding.category not in ("", "other") else category(finding)) == "command":
+        # the right fix (an argument list, no shell) still starts a process, and bandit asks a human to look at every
+        # process start: counted as "new findings", these notes made every shell-injection fix fail
+        after_facts = [f for f in after_facts if f.rule_id not in policy.ADVISORY_RULES or f in before_facts]
     chk.new_findings = [f"L{f.line} {f.title} ({f.rule_id or f.agent})" for f in new_findings(before_facts, after_facts)]
     chk.target_resolved = target_resolved(finding, before_facts, after_facts, patched_region(finding, code, patched))
     env = {name: STAND_IN for name in patchrules.new_env_names(code, patched)}
@@ -326,7 +331,7 @@ def candidates(findings: list[Finding], tests: list[TestResult], limit: int, cod
 
     `limit` caps the findings that may need the fix MODEL. Findings with a fix written by code (a tool's suggestion
     or a standard repair) cost no model call and are added on top, at most `limit` of them; so are findings the agent
-    abstains from, which are reported with the reason. Laptop run 2026-12-09: the sort-direction finding carried a ready
+    abstains from, which are reported with the reason (at most 10). Laptop run 2026-12-09: the sort-direction finding carried a ready
     `reverse=True` fix but was never tried, because three findings that needed the 3B fix model used up the limit."""
     from core.verify import category
     out = []
@@ -344,7 +349,7 @@ def candidates(findings: list[Finding], tests: list[TestResult], limit: int, cod
     asks = [f for f in out if decision[id(f)] == "abstain"]
     free = [f for f in out if f not in asks and (f.fix.strip() or decision[id(f)] == "repair")]
     paid = [f for f in out if f not in asks and f not in free]
-    return paid[:max(0, limit)] + free[:max(0, limit)] + (asks[:max(0, limit)] if limit else [])
+    return paid[:max(0, limit)] + free[:max(0, limit)] + (asks[:10] if limit else [])
 
 
 INJECTION = ("sql", "command", "path")
@@ -487,6 +492,21 @@ def propose(*, filename: str, language: str, code: str, finding: Finding, tests:
         fx.verified_by = (f"failing test now passes: {', '.join(linked)}" if linked and all(n in chk.fixed_tests for n in linked)
                           else chk.proof or "static rule no longer fires") + "; no new findings, no broken tests"
     return fx
+
+
+def settle_suggestions(findings: list[Finding], made: list[Fix]) -> None:
+    """After the fix agent: `finding.fix` is what the terminal, the web page and GitHub show next to a finding. A tried
+    suggestion stays only when it is the verified patch; one that failed its checks is removed (laptop 2026-12-22: a
+    shell-injection "fix" that still used shell=True was printed as the fix)."""
+    by = {f.id: f for f in findings}
+    for fx in made:
+        f = by.get(fx.finding_id)
+        if f is None:
+            continue
+        if fx.status == "abstained" and f.category not in ("deserialize", "hash"):
+            continue                                   # nothing was tried: the idea stays, shown as "not checked"
+        whole = len(fx.edits) == 1 and (fx.edits[0].line, fx.edits[0].end_line) == (f.line, f.end_line)
+        f.fix = fx.edits[0].replacement if fx.status == "verified" and whole else ""
 
 
 def _cover(edits: list[repairs.Edit], src: list[str]) -> tuple[int, int, str]:

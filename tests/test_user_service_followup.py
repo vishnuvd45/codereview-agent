@@ -1,0 +1,270 @@
+"""Follow-up of three laptop reviews of samples/user_service.py (2026-12-22, one standard, two deep). The failing tests
+below are the ones from those runs; the 3B judge had called the wrong ones source bugs."""
+from pathlib import Path
+
+import pytest
+
+import cli
+from core import fixes, policy, static, testcheck, testvalidity, verify
+from core.models import Finding, Fix, FixEdit, RawFinding, Review, TestResult, TestSuite
+
+ROOT = Path(__file__).resolve().parent.parent
+CODE = (ROOT / "samples/user_service.py").read_text(encoding="utf-8")
+TESTS = '''import pytest
+
+def test_hash_password_single_character():
+    assert hash_password('a') == '5d41402abc4b2a76b9719d911017c592'
+
+def test_ping_host_valid_host():
+    host = '127.0.0.1'
+    assert ping_host(host) is True
+
+def test_load_session_invalid_cookie():
+    assert load_session(b'invalid') is None
+
+def test_withdraw_negative_amount():
+    with pytest.raises(ValueError):
+        withdraw(100, -50)
+
+def test_average_rating_empty_list():
+    assert average_rating([]) == 0
+
+def test_page_multiple_pages():
+    assert page([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 2) == [6, 7, 8, 9, 10]
+
+def test_page_last_page():
+    assert page([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 3) == [10]
+
+def test_page_full():
+    assert page([1, 2, 3, 4, 5, 6], 1, 3) == [1, 2, 3]
+'''
+WANT = {"test_hash_password_single_character": "invalid_test",      # 5d41... is the MD5 of "hello"
+        "test_ping_host_valid_host": "environment",                 # no network and no ping in the sandbox
+        "test_load_session_invalid_cookie": "ambiguous_spec",
+        "test_withdraw_negative_amount": "source_bug",              # "The amount must be positive"
+        "test_average_rating_empty_list": "source_bug",
+        "test_page_multiple_pages": "invalid_test",                 # 10 items, 10 per page: page 2 is empty
+        "test_page_last_page": "invalid_test",
+        "test_page_full": "source_bug"}                             # the real bug: every page is one item short
+
+
+def test_the_laptop_tests_get_the_right_outcome_without_a_model():
+    run = testvalidity.run_validated(CODE, TESTS, "python")
+    assert {r.name: r.outcome for r in run.results} == WANT
+
+
+def test_correct_functions_are_not_blamed():
+    good = CODE.replace("start + size - 1", "start + size").replace("if amount > balance", "if amount <= 0 or amount > balance")
+    run = testvalidity.run_validated(good, TESTS, "python")
+    got = {r.name: r.outcome for r in run.results}
+    assert got["test_page_full"] == got["test_withdraw_negative_amount"] == "passed"
+    assert got["test_page_last_page"] == "invalid_test"
+
+
+# ---------------- a model's opinion is not proof ----------------
+
+SRC = "def label(x):\n    return str(x)\n"
+BODY = "def test_label():\n    assert label(1) == 'one'\n"
+
+
+def suspected():
+    t = TestResult(name="test_label", ok=False, error="AssertionError: assert failed", outcome="inconclusive")
+    testcheck.apply_verdicts([t], testcheck.Verdicts(verdicts=[testcheck.Verdict(name="test_label", verdict="source_bug", reason="looks wrong")]))
+    return t
+
+
+def test_a_judge_verdict_never_confirms_a_finding():
+    t = suspected()
+    assert t.outcome == "suspected_bug" and testcheck.failure_class(t.outcome) == "inconclusive"
+    [f] = verify.unreported_test_failures([], [t], BODY, SRC)
+    assert (f.status, f.severity, f.confidence) == ("unverified", "low", "low") and "may be wrong" in f.title
+    ai = Finding(agent="Bug hunter", line=2, end_line=2, severity="medium", title="Wrong label", message="label is wrong", status="unverified")
+    done = Finding(agent="Static: ruff", line=2, end_line=2, severity="low", title="label", message="label", status="confirmed", evidence="ruff")
+    verify.attach_test_evidence([ai], [t], BODY, SRC)
+    assert ai.status == "unverified" and "not a check" in ai.evidence
+    verify.attach_test_evidence([done], [t], BODY, SRC)
+    assert done.evidence == "ruff"                                    # nothing is added to a proven finding
+    text = verify.summarize([], 0, [t])
+    assert "confirming real bugs" not in text and "opinion" in text
+    assert fixes.linked_tests(ai, [t]) == []
+
+
+def test_a_path_claim_needs_a_file_operation_and_a_real_one_is_supported():
+    def claim(line, end=None):
+        return Finding(agent="Bug hunter", line=line, end_line=end or line, severity="high", title="Path Traversal", message="filename is used in the path",
+                       status="unverified")
+    kept, removed = verify.verify([claim(26), claim(35, 36)], CODE)
+    assert [(f.line, f.status) for f in kept] == [(26, "supported")] and "no file" in removed[0].reason
+    safe = CODE.replace("os.path.join(AVATAR_DIR, filename)", "os.path.join(AVATAR_DIR, os.path.basename(filename))")
+    assert verify.verify([claim(26)], safe)[0][0].status == "unverified"
+
+
+# ---------------- fixes ----------------
+
+def tool(rule, code=CODE):
+    return next(f for f in policy.apply(static.analyze("user_service.py", "python", code)[0], "user_service.py", code) if f.rule_id == rule)
+
+
+def propose(finding, code=CODE, client=None):
+    return fixes.propose(filename="user_service.py", language="python", code=code, finding=finding, tests=[], test_source="", repo_dir=None,
+                         before_facts=fixes.facts("user_service.py", "python", code), client=client)
+
+
+def test_shell_injection_is_repaired_by_code_and_no_longer_blocked_by_bandit_notes():
+    fx = propose(tool("bandit:B602"))
+    assert fx.status == "verified" and fx.checks[0].source == "rule"
+    assert '+    return subprocess.run(["ping", "-c", "1", str(host)], capture_output=True).returncode == 0' in fx.diff
+
+
+def test_the_repaired_command_passes_input_as_one_argument():
+    code = 'import subprocess\n\n\ndef say(text):\n    return subprocess.run(f"echo {text}", shell=True, capture_output=True, text=True).stdout\n'
+    fx = propose(tool("bandit:B602", code), code)
+    ns = {}
+    exec(fixes.apply_patch(code, fx.line, fx.end_line, fx.replacement), ns)  # noqa: S102
+    assert fx.status == "verified" and ns["say"]("a; echo hacked") == "a; echo hacked\n"
+
+
+@pytest.mark.parametrize("command", ["f\"cat {name} | wc -l\"", "f\"grep '{name}' log\"", "f\"{name} --version\"", "f\"ls $HOME/{name}\""])
+def test_commands_that_need_a_shell_or_choose_the_program_are_left_alone(command):
+    code = f"import subprocess\n\n\ndef run(name):\n    return subprocess.run({command}, shell=True)\n"
+    fx = propose(tool("bandit:B602", code), code)
+    assert fx.status != "verified" and not fx.diff
+
+
+def test_a_check_in_front_of_shell_true_is_not_a_fix():
+    """The suggestion the laptop printed as the fix."""
+    f = tool("bandit:B602")
+    f.fix = ("    if not host.isnumeric():\n        raise ValueError('Invalid host')\n"
+             "    return subprocess.run(f\"ping -c 1 {host}\", shell=True, capture_output=True).returncode == 0")
+    chk, _ = fixes.validate(filename="user_service.py", language="python", code=CODE, finding=f, replacement=f.fix,
+                            before_facts=fixes.facts("user_service.py", "python", CODE), tests_before=[], test_source="", repo_dir=None,
+                            iteration=1, source="reviewer")
+    assert chk.verdict == "failed"
+
+
+def test_pickle_and_password_hashes_ask_a_person_without_model_calls():
+    def model():
+        raise AssertionError("no model call for a fix that no check could accept")
+    for rule, word in (("bandit:B301", "JSON"), ("bandit:B324", "scrypt")):
+        fx = propose(tool(rule), client=model)
+        assert fx.status == "abstained" and word in fx.reason
+
+
+def test_only_a_verified_patch_stays_as_the_fix_of_a_finding():
+    from app.github_bot import comment_body, place_comments
+
+    def finding(i):
+        return Finding(id=i, agent="Security", line=2, end_line=2, severity="high", title=f"t{i}", message="m", fix="    bad()")
+
+    def fix(i, status):
+        return Fix(id=f"FX-{i}", finding_id=i, finding_title="t", line=2, end_line=2, original="", replacement="    good()", diff="d", status=status,
+                   edits=[FixEdit(line=2, end_line=2, replacement="    good()")])
+    fs = [finding("a"), finding("b"), finding("c")]
+    made = [fix("a", "verified"), fix("b", "failed")]
+    fixes.settle_suggestions(fs, made)
+    assert [f.fix for f in fs] == ["    good()", "", "    bad()"]
+    review = Review(filename="a.py", language="python", risk="high", summary="", findings=fs, fixes=made)
+    inline, _ = place_comments(review, "@@ -1,2 +1,3 @@\n a\n+b\n c")
+    bodies = [c["body"] for c in inline]
+    assert "```suggestion" in bodies[0] and "```suggestion" not in bodies[1] + bodies[2] and "not checked" in bodies[2]
+    assert "```suggestion" not in comment_body(fs[2], True, checked=False)
+
+
+# ---------------- the model server fails ----------------
+
+def _server(monkeypatch, bad_model, status=500, text="llama runner exited"):
+    from core import llm
+    calls = []
+
+    class R:
+        def __init__(self, ok):
+            self.status_code, self.text = (200, "") if ok else (status, text)
+
+        def json(self):
+            return {"message": {"content": '{"tests": "x"}'}, "done_reason": "stop"}
+
+        def raise_for_status(self):
+            pass
+
+    def post(url, json=None, timeout=None, **kw):
+        if url.endswith("/api/chat"):
+            calls.append((json["model"], json["options"]["num_ctx"]))
+        return R(json["model"] != bad_model)
+    monkeypatch.setattr(llm.httpx, "post", post)
+    monkeypatch.setattr("core.resources.too_tight_for", lambda m: None)
+    monkeypatch.setattr(llm, "_GATE", llm.ModelGate(1))
+    return llm, calls
+
+
+def test_a_server_error_falls_back_to_the_smaller_model_instead_of_losing_the_agent(monkeypatch):
+    llm, calls = _server(monkeypatch, "big")
+    c = llm.RoutedClient("security", ["big", "mid"], lambda m: llm.OllamaClient(model=m, unload_on_switch=False))
+    assert c.generate("p", TestSuite).tests == "x" and c.model == "mid"
+    assert [m for m, _ in calls] == ["big", "big", "mid"]             # one retry, then the smaller model
+    assert "Ollama error 500: llama runner exited" in c.fallbacks[0]   # Ollama's own reason is shown
+
+
+def test_without_a_smaller_model_the_error_is_reported(monkeypatch):
+    llm, _ = _server(monkeypatch, "big")
+    with pytest.raises(llm.LLMError, match="llama runner exited"):
+        llm.RoutedClient("security", ["big"], lambda m: llm.OllamaClient(model=m, unload_on_switch=False)).generate("p", TestSuite)
+
+
+# ---------------- command line ----------------
+
+def test_a_review_of_nothing_does_not_pass(capsys, tmp_path):
+    assert cli.main(["review", str(tmp_path / "orders.py")]) == 2      # `python -m cli review file`: printed "Passed" before
+    out = capsys.readouterr()
+    assert "None of these files exist" in out.err and "Passed" not in out.out
+    notes = tmp_path / "notes.txt"
+    notes.write_text("x")
+    assert cli.main([str(notes), str(tmp_path / "gone.py"), "--static-only"]) == 0     # CI: only files it cannot review
+    assert "Nothing to review" in capsys.readouterr().err
+
+
+def test_command_line_shows_verified_patches_and_labels_ideas(capsys):
+    f = [Finding(id=i, agent="Security", line=1, end_line=1, severity="high", title=i, message="m", fix="idea()") for i in ("A", "B", "C")]
+    f[0].fix = f[1].fix = ""
+
+    def fix(i, status, **kw):
+        return Fix(id=f"FX-{i}", finding_id=i, finding_title=i, line=1, end_line=1, original="", replacement="", diff="+good()", status=status, **kw)
+    cli._print(Review(filename="a.py", language="python", risk="high", summary="s", findings=f, seconds=1.0,
+                      fixes=[fix("A", "verified", verified_by="rule"), fix("B", "abstained", reason="ask a person")],
+                      phases={"start": "warm", "model_calls": 3, "generating_s": 9.5, "fix_s": 4.0}), "x = 1\n")
+    out = capsys.readouterr().out
+    assert "VERIFIED (rule)" in out and "+good()" in out and "none (abstained: ask a person)" in out
+    assert "idea from the model (not checked)" in out and "3 model calls" in out and "fixes 4.0s" in out
+
+
+def test_samples_named_in_the_instructions_exist():
+    assert (ROOT / "samples/orders.py").is_file() and "def top_customers" in (ROOT / "samples/orders.py").read_text(encoding="utf-8")
+
+
+def test_whole_review_of_the_sample_with_a_wrong_judge():
+    """End to end with scripted models: a judge that blames the code for everything confirms nothing by itself."""
+    from core.graph import Options, run_review
+    from core.llm import Usage
+    from core.models import SpecialistResult
+
+    class Model:
+        def __init__(self, role):
+            self.role, self.model, self.usage = role, f"stub-{role}", Usage()
+
+        def generate(self, prompt, schema):
+            if schema is SpecialistResult:
+                return SpecialistResult(findings=[RawFinding(line=26, end_line=26, severity="high", title="Path Traversal", message="filename is joined")]
+                                        if "Security" in prompt[:200] else [])
+            if schema is TestSuite:
+                return TestSuite(tests=TESTS if "Test ONLY" not in prompt or "hash_password" in prompt.split("Test ONLY")[1][:120] else "")
+            if schema is testcheck.Verdicts:
+                return testcheck.Verdicts(verdicts=[testcheck.Verdict(name=n, verdict="source_bug", reason="r") for n in WANT])
+            return schema()
+    review = run_review("user_service.py", CODE, client=Model, options=Options(mode="standard"))
+    assert {t.name: t.outcome for t in review.tests} == WANT
+    by = {f.line: f for f in review.findings}
+    assert "failing test" not in by[12].evidence and "failing test" not in by[31].evidence
+    assert (by[26].status, by[26].severity) == ("supported", "high")
+    page = next(f for f in review.findings if f.title.startswith("page()"))
+    assert page.status == "confirmed" and "test_page_full" in page.evidence and "test_page_last_page" not in page.evidence
+    status = {f.line: x.status for x in review.fixes for f in review.findings if f.id == x.finding_id}
+    assert (status[16], status[31], status[7]) == ("verified",) * 3 and status[35] == status[12] == "abstained"

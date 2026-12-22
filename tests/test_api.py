@@ -9,7 +9,7 @@ from fastapi.testclient import TestClient
 import core.graph as graph
 from app import main
 from app.github_bot import place_comments, summary_body
-from core.models import Finding, Review
+from core.models import Finding, Fix, Review
 
 client = TestClient(main.app)
 
@@ -83,10 +83,11 @@ def test_webhook_signature_and_queue(monkeypatch):
 
 
 def test_pr_comment_placement():
-    f1 = Finding(agent="Security", line=3, end_line=4, severity="high", title="t", message="m", fix="x = 1\ny = 2")
+    f1 = Finding(id="F1", agent="Security", line=3, end_line=4, severity="high", title="t", message="m", fix="x = 1\ny = 2")
+    checked = Fix(id="FX1", finding_id="F1", finding_title="t", line=3, end_line=4, original="", replacement="", diff="", status="verified")
     f2 = Finding(agent="Bug hunter", line=4, end_line=6, severity="low", title="u", message="m")
     f3 = Finding(agent="Bug hunter", line=20, end_line=20, severity="medium", title="far", message="m")
-    review = Review(filename="a.py", language="python", risk="high", summary="s", findings=[f1, f2, f3])
+    review = Review(filename="a.py", language="python", risk="high", summary="s", findings=[f1, f2, f3], fixes=[checked])
     patch = "@@ -1,2 +1,5 @@\n a\n b\n+c\n+d\n+e\n"
     inline, other = place_comments(review, patch)
     assert inline[0]["start_line"] == 3 and inline[0]["line"] == 4 and "```suggestion" in inline[0]["body"]

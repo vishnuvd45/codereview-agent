@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import re
 from dataclasses import dataclass, field
 
@@ -691,6 +692,9 @@ ARITY_ERROR = re.compile(r"wrong number of arguments|Too few arguments|Too many 
 MENTIONS_MISSING = re.compile(r"(?i)\b(missing|unknown|not found|does not exist|doesn't exist|absent|not in|no such|not exist)\b")
 
 
+DECODE_ERRORS = ("UnpicklingError", "JSONDecodeError", "UnicodeDecodeError", "BinasciiError", "BadZipFile", "ParserError")
+
+
 def _literal(text: str) -> object:
     try:
         return ast.literal_eval(text)
@@ -709,6 +713,8 @@ def _wrong_input(info: TestInfo, error: str) -> str:
             k = _literal(key.group(1)) if key else UNKNOWN
             if k is not UNKNOWN and any(v is not UNKNOWN and type(v) is type(k) and v == k for v in values.values()):
                 return f"the test passes {k!r}, a key that its own data does not contain; {c.label}() does not document this case"
+        if kind in DECODE_ERRORS and not re.search(r"(?i)invalid|corrupt|malformed|broken|\berrors?\b", c.doc):
+            return f"the input cannot be decoded ({kind}); {c.label}() does not document what happens then"
         if kind in ("TypeError", "AttributeError"):
             for name, v in values.items():
                 ann = next((p.annotation for p in c.params if p.name == name), "")
@@ -760,6 +766,9 @@ def settle(results: list[TestResult], infos: list[TestInfo], code: str) -> None:
             elif any(e.kind == "raises" and d and d.verdict == "undocumented" for e, d in zip(info.expectations, info.decisions)):
                 r.outcome, r.reason = "ambiguous_spec", next(d.reason for d in info.decisions if d and d.verdict == "undocumented")
             continue
+        if NOT_RAISED.search(error) and r.outcome in ("inconclusive", "ambiguous_spec") and (why := _must_be_violated(info)):
+            r.outcome, r.reason = "source_bug", why
+            continue
         if r.outcome != "inconclusive":
             continue
         if m := OTHER_TYPE.search(error):
@@ -779,6 +788,12 @@ def settle(results: list[TestResult], infos: list[TestInfo], code: str) -> None:
                                     f"\"{s.when}\"; the test expects an exception")
         if r.outcome == "inconclusive":
             _settle_value(r, info, error)
+        if r.outcome == "inconclusive" and info.targets and not located:
+            body = "\n".join("\n".join(code.split("\n")[c.line - 1:c.end_line]) for c in {id(e.bound.contract): e.bound.contract
+                             for e in info.expectations}.values())
+            if OUTSIDE.search(body):
+                r.outcome = "environment"
+                r.reason = "the function runs a program or uses the network, which the sandbox does not have"
         if r.outcome == "inconclusive":
             why = next((d.reason for d in info.decisions if d and d.verdict == "undocumented"), "")
             if why:
@@ -815,6 +830,62 @@ def _failed_expectation(info: TestInfo, error: str) -> Expectation | None:
     return info.expectations[0] if len(info.expectations) == 1 else None
 
 
+HEX = re.compile(r"[0-9a-f]{32,128}")
+# the function runs a program or uses the network: neither exists in the sandbox, so a wrong RESULT proves nothing
+OUTSIDE = re.compile(r"\b(?:subprocess\.|os\.(?:system|popen)\(|socket\.|requests\.|urllib|httpx\.|aiohttp|smtplib|paramiko|"
+                     r"child_process|fetch\(|axios|exec\.Command|http\.Get|HttpClient|Net::HTTP|curl_exec|shell_exec)")
+PAGE_NUMBER = re.compile(r"(?i)^(?:page|number|page_?(?:number|num|no|index))$")
+PAGE_SIZE = re.compile(r"(?i)^(?:size|per_page|page_?size|limit)$")
+MUST_BE = r"\b{name}`?\s+(?:must|has to|needs to|should)\s+be\s+(?:an?\s+)?(?P<what>positive|greater than (?:0|zero)|non-?negative|at least (?:0|zero))"
+
+
+def _known_digest(call_values: list[object], actual: object) -> str:
+    """Name of the hash when `actual` really is the digest of one of the arguments."""
+    if not isinstance(actual, str):
+        return ""
+    for v in call_values:
+        data = v.encode() if isinstance(v, str) else v if isinstance(v, bytes) else None
+        if data is None:
+            continue
+        for algo in ("md5", "sha1", "sha224", "sha256", "sha384", "sha512"):
+            if hashlib.new(algo, data, usedforsecurity=False).hexdigest() == actual.lower():
+                return algo
+    return ""
+
+
+def _must_be_violated(info: TestInfo) -> str:
+    """The documentation says "amount must be positive", the test passes -50 and expects an error."""
+    for e in info.expectations:
+        if e.kind != "raises":
+            continue
+        for name, v in e.bound.values.items():
+            m = re.search(MUST_BE.format(name=re.escape(name)), e.bound.contract.doc, re.I)
+            if m and isinstance(v, (int, float)) and not isinstance(v, bool):
+                strict = m.group("what").lower().startswith(("positive", "greater"))
+                if v < 0 or (v == 0 and strict):
+                    return f"{e.bound.contract.label}() documents that {name} must be {m.group('what')}, but accepts {v}"
+    return ""
+
+
+def _page_of(e: Expectation) -> tuple[list, int, int] | None:
+    """(the right page, page number, size) for a documented pagination function: page `number` of `items`, counted from
+    1 or 0 as the documentation says. None when any part of it is not documented or not known."""
+    c, vals = e.bound.contract, e.bound.values
+    start = re.search(r"(?i)(?:start(?:s|ing)?(?: at| from| with)?|first page is|counted from|\bpages? from)\s+([01])\b|\b([01])-based", c.doc)
+    if not start or not re.search(r"(?i)\bpage\b", f"{c.name} {c.doc}") \
+            or testcheck.documented_filter(re.sub(r"(?i)\bwith\b[^.,;]*\b(?:items?|entries|rows|results|elements)\b", "", c.doc)):
+        return None
+    number = [vals.get(p.name) for p in c.params if PAGE_NUMBER.match(p.name)]
+    size = [vals.get(p.name) for p in c.params if PAGE_SIZE.match(p.name)]
+    items = [v for v in vals.values() if isinstance(v, (list, tuple))]
+    if not (len(number) == len(size) == len(items) == 1) or not all(isinstance(x, int) and not isinstance(x, bool) for x in (number[0], size[0])):
+        return None
+    k = number[0] - int(start.group(1) or start.group(2))
+    if k < 0 or size[0] < 1:
+        return None
+    return list(items[0])[k * size[0]:(k + 1) * size[0]], number[0], size[0]
+
+
 LENGTH_PARAM = re.compile(r"(?i)^(length|width|digits)$")
 PAGE_LIKE = re.compile(r"(?i)\b(page|batch|at most|up to|limit)")
 
@@ -826,6 +897,19 @@ def _settle_value(r: TestResult, info: TestInfo, error: str) -> None:
         return
     c = e.bound.contract
     actual, want = _actual_and_expected(error)
+    if isinstance(want, str) and HEX.fullmatch(want.lower()) and (algo := _known_digest(list(e.bound.values.values()), actual)):
+        r.outcome = "invalid_test"
+        r.reason = f"the code returned the correct {algo} value of the input; the expected value in the test is made up"
+        return
+    if e.kind == "value" and isinstance(want, (list, tuple)) and isinstance(actual, (list, tuple)) and (paged := _page_of(e)):
+        right, number, size = paged
+        shown = f"page {number} with {size} items per page is {str(right)[:80]}"
+        if list(want) == right != list(actual):
+            r.outcome, r.reason = "source_bug", f"by the documentation of {c.label}(), {shown}, but the code returned {str(actual)[:80]}"
+            return
+        if list(want) != right:
+            r.outcome, r.reason = "invalid_test", f"by the documentation of {c.label}(), {shown}; the test expects {str(want)[:80]}"
+            return
     if actual is UNKNOWN or want is UNKNOWN:
         if (m := re.search(r"-> left (\w+)\(", error)) and c.returns and m.group(1) != c.returns and e.value is not UNKNOWN \
                 and isinstance(e.value, contracts.TYPE_OK[c.returns]):

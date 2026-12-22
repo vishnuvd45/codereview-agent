@@ -1337,6 +1337,66 @@ def repair_yaml(src: Source, f: Finding) -> Analysis:
                     explanation="safe_load creates only plain data (text, numbers, lists, dicts).")
 
 
+SHELL_SYNTAX = re.compile(r"[|&;<>()$`\\\"'*?\[\]#~=%!{}\n]")
+RUNNERS = ("subprocess.run", "subprocess.call", "subprocess.check_call", "subprocess.check_output", "subprocess.Popen")
+
+
+def repair_command(src: Source, f: Finding) -> Analysis:
+    """subprocess.run(f"ping -c 1 {host}", shell=True) -> subprocess.run(["ping", "-c", "1", str(host)]).
+    Only for a plain command: with pipes, quotes or other shell syntax in the text the shell is really needed."""
+    call = next((c for c in ast.walk(src.tree) if isinstance(c, ast.Call) and overlaps(c, f) and ast.unparse(c.func) in RUNNERS), None)
+    shell = next((k for k in call.keywords if k.arg == "shell"), None) if call else None
+    if call is None or shell is None or not (isinstance(shell.value, ast.Constant) and shell.value.value is True) or not call.args:
+        raise Unsafe("no subprocess call with shell=True on these lines", ask=False)
+    if any(k.arg in (None, "executable") for k in call.keywords) or len(call.args) != 1:
+        raise Unsafe("the call passes options that depend on the shell", ask=False)
+    text = call.args[0]
+    if not isinstance(text, ast.JoinedStr):
+        raise Unsafe("the command is not written as one f-string in the call", ask=False)
+    words: list[list[str | ast.expr]] = [[]]
+    for part in text.values:
+        if isinstance(part, ast.Constant):
+            plain = str(part.value)
+            if SHELL_SYNTAX.search(plain):
+                raise Unsafe("the command uses shell syntax (pipes, quotes, variables); it needs a redesign, not a small patch", ask=False)
+            for i, piece in enumerate(re.split(r"\s+", plain)):
+                if i:
+                    words.append([])
+                if piece:
+                    words[-1].append(piece)
+        elif isinstance(part, ast.FormattedValue) and part.conversion == -1 and part.format_spec is None:
+            words[-1].append(part.value)
+        else:
+            raise Unsafe("a value is formatted in a special way", ask=False)
+    words = [w for w in words if w]
+    if not words or not isinstance(words[0][0], str) or len(words[0]) != 1:
+        raise Unsafe("the program itself comes from a variable: which programs may run?")
+    args = []
+    for w in words:
+        if len(w) == 1:
+            args.append(literal(w[0]) if isinstance(w[0], str) else f"str({src.text(w[0])})")
+        else:
+            args.append(" + ".join(literal(x) if isinstance(x, str) else f"str({src.text(x)})" for x in w))
+    keep = [src.text(k) for k in call.keywords if k is not shell]
+    src.replace(call, f"{src.text(call.func)}({', '.join(['[' + ', '.join(args) + ']', *keep])})")
+    return Analysis("repair", "the command text goes through a shell, so input can add commands", expected="input is one argument of the program",
+                    existing="input is part of the shell command",
+                    explanation="The program and its arguments are passed as a list without a shell. A value that starts with '-' could "
+                                "still be read as an option of the program; check the allowed values if it comes from users.")
+
+
+def needs_decision(src: Source, f: Finding, fn: FunctionNode | None, cat: str) -> str:
+    """Defects whose fix changes stored data: no small patch can be right, and no check can prove one."""
+    if cat == "deserialize" and re.search(r"(?i)pickle|marshal|shelve|dill", "\n".join(src.lines[f.line - 1:f.end_line])):
+        return ("replacing pickle needs another data format (for example JSON) on the writing side too, and data that is already "
+                "stored must be converted")
+    around = " ".join([fn.name if fn else "", *(a.arg for a in fn.args.args if fn)] if fn else []) + " ".join(src.lines[f.line - 1:f.end_line])
+    if cat == "hash" and re.search(r"(?i)passw|passphrase|\bpwd\b", around):
+        return ("a password hash needs a salted, slow algorithm (scrypt, bcrypt or argon2) and a matching check function, and passwords "
+                "that are already stored must be migrated")
+    return ""
+
+
 # ---------------- JavaScript / TypeScript credentials ----------------
 
 JS_SECRET = re.compile(r"""^(?P<head>(?:export\s+)?(?:const|let|var)\s+(?P<name>[A-Za-z_$][\w$]*)\s*(?::\s*string\s*)?=\s*)(?P<value>["'`][^"'`\n]+["'`])(?P<tail>\s*;?[^\n]*)$""")
@@ -1399,7 +1459,7 @@ def defect_gone(f: Finding, before: str, after: str, language: str) -> str:
 
 # ---------------- analysis ----------------
 
-REPAIRED = ("sql", "divzero", "emptycrash", "sortorder", "unused", "secret", "validation", "balance", "resource")
+REPAIRED = ("sql", "command", "divzero", "emptycrash", "sortorder", "unused", "secret", "validation", "balance", "resource")
 SECURITY = {"sql": "input can read or change other data", "command": "input can run commands", "eval": "input can run code",
             "path": "input can reach other files", "deserialize": "input can run code while it is loaded", "secret": "the credential is leaked",
             "xss": "input can run script in a browser", "hash": "the hash can be broken"}
@@ -1449,7 +1509,11 @@ def analyze(finding: Finding, code: str, language: str, filename: str, repo_dir:
     contract = next((c for c in found if fn and c.line == fn.lineno), None)
     try:
         trusted = trusted_results(repo_dir, code, fn.name if fn else "")
-        if cat == "sql":
+        if why := needs_decision(src, finding, fn, cat):
+            raise Unsafe(why)
+        if cat == "command":
+            out = repair_command(src, finding)
+        elif cat == "sql":
             out = repair_sql(src, finding, contract, repo_dir)
         elif cat in ("divzero", "emptycrash"):
             out = repair_division(src, finding, contract, trusted)

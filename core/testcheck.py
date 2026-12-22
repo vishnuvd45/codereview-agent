@@ -14,6 +14,8 @@ After running:
       timeout       the test ran too long
       skipped       the test did not run (an earlier test crashed the runner)
       inconclusive  an assertion failed and nothing proves who is wrong (yet)
+      suspected_bug a model thinks the code is wrong; an opinion, never proof (laptop 2026-12-22: the 3B judge called
+                    six wrong expectations "source bugs", e.g. a made-up MD5 value, and they were reported as confirmed)
   - assertion failures are then judged by a model against the code's names, docstrings and comments.
 A failing AI-written test is never treated as proof of a bug unless its outcome is source_bug.
 """
@@ -287,10 +289,11 @@ def apply_verdicts(results: list[TestResult], verdicts: Verdicts) -> None:
     for v in verdicts.verdicts:
         r = by_name.get(v.name)
         if r and r.outcome == "inconclusive" and v.verdict in ("source_bug", "invalid_test"):
-            r.outcome, r.reason = v.verdict, f"judge: {v.reason}"[:300]
+            r.outcome = "suspected_bug" if v.verdict == "source_bug" else v.verdict
+            r.reason = f"judge: {v.reason}"[:300]
 
 
-FAILURE_CLASS = {"dependency": "environment", "skipped": "inconclusive", "": "inconclusive"}
+FAILURE_CLASS = {"dependency": "environment", "skipped": "inconclusive", "suspected_bug": "inconclusive", "": "inconclusive"}
 
 
 def failure_class(outcome: str) -> str:

@@ -64,15 +64,16 @@ def fingerprint(path: str, f: Finding, code_line: str = "") -> str:
     return hashlib.sha256(key.encode()).hexdigest()[:12]
 
 
-def comment_body(f: Finding, suggestion: bool, fp: str = "") -> str:
+def comment_body(f: Finding, suggestion: bool, fp: str = "", checked: bool = True) -> str:
+    """`checked`: the fix agent verified this replacement. Only then is it a one-click suggestion."""
     tags = " · ".join(x for x in (f.cwe, f.owasp, f"confidence {f.confidence}", f.status) if x)
     parts = [f"{ICON[f.severity]} **{f.title}** · {f.severity} · _{f.agent}_", f"<sub>{tags}</sub>", "", f.message]
     if f.evidence:
         parts += ["", f"**Evidence:** {f.evidence}"]
-    if f.fix and suggestion:
+    if f.fix and suggestion and checked:
         parts += ["", "```suggestion", f.fix, "```"]
     elif f.fix:
-        parts += ["", "**Suggested fix:**", "```", f.fix, "```"]
+        parts += ["", "**Suggested fix:**" if checked else "**Idea (not checked, review before use):**", "```", f.fix, "```"]
     if fp:
         parts.append(f"<!-- cra-fp:{fp} -->")
     return "\n".join(parts)
@@ -83,17 +84,18 @@ def place_comments(review: Review, patch: str, code: str = "") -> tuple[list[dic
     allowed = commentable_lines(patch)
     lines = code.split("\n") if code else []
     inline, other = [], []
+    verified = {x.finding_id for x in review.fixes if x.status == "verified"}
     for f in review.findings:
         span = set(range(f.line, f.end_line + 1))
         fp = fingerprint(review.filename, f, lines[f.line - 1] if 0 < f.line <= len(lines) else "")
         if span <= allowed:  # whole range is in the diff: multi-line comment + one-click suggestion
-            c = {"path": review.filename, "line": f.end_line, "side": "RIGHT", "body": comment_body(f, True, fp)}
+            c = {"path": review.filename, "line": f.end_line, "side": "RIGHT", "body": comment_body(f, True, fp, f.id in verified)}
             if f.end_line > f.line:
                 c.update(start_line=f.line, start_side="RIGHT")
             inline.append(c)
         elif span & allowed:
             inline.append({"path": review.filename, "line": max(span & allowed), "side": "RIGHT",
-                           "body": comment_body(f, False, fp)})
+                           "body": comment_body(f, False, fp, f.id in verified)})
         else:
             other.append(f)
     return inline, other

@@ -459,7 +459,7 @@ def critic_node(state: State, config: RunnableConfig) -> dict:
     def work():
         rt = _rt(config)
         source_bugs = [t for t in tests if t.outcome == "source_bug"]
-        if not raw and not source_bugs:
+        if not raw and not source_bugs:                     # opinions about tests alone do not need the critic
             final = finalize([])
             return {"_result": (policy.overall_risk(final), verify.summarize(final, 0, tests), final, []),
                     "_count": f"{before(final)} → {len(final)}", "_status": "done" if "critic" in state.get("selected", []) else "skip"}
@@ -570,6 +570,7 @@ def fix_node(state: State, config: RunnableConfig) -> dict:
                                log_fn=lambda m, lvl: _log(config, "fix", m, lvl))
             made.append(fx)
         review.fixes = made
+        fixes.settle_suggestions(review.findings, made)
         n_ok = sum(x.status == "verified" for x in made)
         return {"review": review, "_count": f"{n_ok}/{len(made)} verified",
                 "_note": ", ".join(f"{x.id} {x.status}" for x in made)}

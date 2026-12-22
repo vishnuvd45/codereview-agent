@@ -43,6 +43,7 @@ PLACEHOLDER = re.compile(r"""\?|%s|:\w+|\$\d""")
 SENSITIVE_NAMES = re.compile(r"(?i)pass|secret|token|key|ssn|social|credit|card|cvv|email|phone|address|birth|dob|"
                              r"salary|account|iban|auth|session|cookie|credential|private|medical|health")
 SHELL_MARKS = re.compile(r"shell\s*=\s*True|os\.system|subprocess|child_process|exec\(|Runtime|system\(|popen|spawn", re.I)
+FILE_ACCESS = re.compile(r"(?i)\bopen\(|path|file|\bdir|unlink|remove\(|rmtree|send_from|include|require|copy|move|extract")
 STRING_LITERAL = re.compile(r"""["'`][^"'`]{3,}["'`]""")
 
 
@@ -95,12 +96,22 @@ def check(f: Finding, lines: list[str]) -> str | None:
         name = re.search(r"['`\"](\w+)['`\"]", f"{f.title} {f.message}")
         if name and len(re.findall(rf"\b{re.escape(name.group(1))}\b", "\n".join(lines))) > 1:
             return f"'{name.group(1)}' is used elsewhere in the file"
+    elif cat == "path" and not FILE_ACCESS.search(near if f.line == f.end_line else exact):
+        return "no file or path operation on these lines"
     elif cat == "eval" and not re.search(r"\beval\(|\bexec\(|Function\(", near):
         return "no eval/exec on these lines"
     return None
 
 
+def _path_from_input(near: str) -> bool:
+    """A variable joined to a folder or opened directly, with nothing on these lines that cleans it."""
+    if re.search(r"basename|realpath|resolve\(|abspath|commonpath|is_relative_to|secure_filename|normalize", near):
+        return False
+    return bool(re.search(r"(?:path\.join|path\.resolve|filepath\.Join|File\.join|Paths\.get)\([^()\n]*,\s*[a-z_]\w*\s*\)", near))
+
+
 POSITIVE = {
+    "path": _path_from_input,
     "sql": lambda near: bool(SQL_WORDS.search(near) and INTERPOLATION.search(near)),
     "command": lambda near: bool(SHELL_MARKS.search(near)),
     "hash": lambda near: bool(re.search(r"(?i)md5|sha-?1\b", near)),
@@ -189,19 +200,25 @@ def _test_body(test_source: str, name: str) -> str:
     return rest[:nxt.start()] if nxt else rest
 
 
+OPINION = "a model (not a check) blames the code for the failing test"
+
+
 def attach_test_evidence(findings: list[Finding], tests: list[TestResult], test_source: str, code: str) -> None:
     """A failing test without a line number becomes evidence on the finding about the same function and issue."""
     funcs = _functions(code)
     for t in tests:
-        if t.ok or t.outcome != "source_bug":
+        if t.ok or t.outcome not in ("source_bug", "suspected_bug"):
             continue
         if any(t.name in f.evidence for f in findings):
             continue
+        proof = t.outcome == "source_bug"
         body = _test_body(test_source, t.name)
         called = [n for n in funcs if re.search(rf"\b{re.escape(n)}\s*\(", body)]
         words = set(re.findall(r"[a-z]{4,}", (t.name + " " + t.error).lower().replace("_", " ")))
         best, best_score = None, 0
         for f in findings:
+            if not proof and f.status == "confirmed":
+                continue                               # an opinion adds nothing to a finding that is already proven
             inside = any(funcs[n][0] <= f.line <= funcs[n][1] for n in called)
             if not inside:
                 continue
@@ -212,8 +229,10 @@ def attach_test_evidence(findings: list[Finding], tests: list[TestResult], test_
             if score > best_score:
                 best, best_score = f, score
         if best is not None and best_score > 1:
-            best.evidence = (best.evidence + "; " if best.evidence else "") + f"failing test {t.name}: {t.error}"
-            best.status = "confirmed"
+            note = f"failing test {t.name}: {t.error}" if proof else f"{OPINION} {t.name}: {t.error[:200]}"
+            best.evidence = (best.evidence + "; " if best.evidence else "") + note
+            if proof:
+                best.status = "confirmed"
 
 
 def unreported_test_failures(findings: list[Finding], tests: list[TestResult], test_source: str,
@@ -223,14 +242,23 @@ def unreported_test_failures(findings: list[Finding], tests: list[TestResult], t
     funcs = _functions(code)
     by_func: dict[str, list[TestResult]] = {}
     for t in tests:
-        if t.ok or t.outcome != "source_bug" or any(t.name in f.evidence for f in findings):
+        if t.ok or t.outcome not in ("source_bug", "suspected_bug") or any(t.name in f.evidence for f in findings):
             continue
         body = _test_body(test_source, t.name)
         called = [n for n in funcs if re.search(rf"\b{re.escape(n)}\s*\(", body)]
         if len(called) == 1:                  # only when it is unambiguous which function the test proves wrong
             by_func.setdefault(called[0], []).append(t)
     out = []
-    for name, ts in by_func.items():
+    for name, all_ts in by_func.items():
+        ts = [t for t in all_ts if t.outcome == "source_bug"]
+        if not ts:                            # nothing but opinions: shown as a question, never as a verified finding
+            t, start = all_ts[0], funcs[name][0]
+            out.append(Finding(
+                agent="Test runner", line=start, end_line=start, severity="low", status="unverified", confidence="low",
+                title=f"{name}() may be wrong: {len(all_ts)} generated test{'s' if len(all_ts) > 1 else ''} disagree{'' if len(all_ts) > 1 else 's'} with it",
+                message=f"{t.name}: {t.error[:200]} ({t.reason}). The test itself may be wrong; check it by hand.",
+                evidence="; ".join(f"{OPINION} {x.name}" for x in all_ts), rule_id="sandbox-test"))
+            continue
         start, end = funcs[name]
         lines = code.split("\n")
         while end > start and not lines[end - 1].strip():   # no trailing blank lines in the fix target
@@ -260,6 +288,10 @@ def summarize(findings: list[Finding], rejected: int, tests: list[TestResult]) -
     bad = [t for t in tests if t.outcome in ("invalid_test", "ambiguous_spec", "flaky", "inconclusive")]
     if bugs:
         text += f" {len(bugs)} generated test{'s' if len(bugs) != 1 else ''} failed because of the code, confirming real bugs."
+    maybe = sum(t.outcome == "suspected_bug" for t in tests)
+    if maybe:
+        text += (f" {maybe} failing test{'s' if maybe != 1 else ''} may show a bug or may be wrong (a model's opinion, not proof): "
+                 "check by hand.")
     if bad:
         text += f" {len(bad)} failing test{'s were' if len(bad) != 1 else ' was'} judged invalid or inconclusive and not used as proof."
     if rejected:

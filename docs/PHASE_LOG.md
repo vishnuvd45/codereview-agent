@@ -436,3 +436,21 @@ CI: `pip-audit` failed on CVE-2026-137940 (Pillow, no fixed version on PyPI, cod
 Behaviour change: with sort-direction at medium, this rule alone no longer blocks the quality gate (`GATE_SEVERITY=high`).
 Static benchmark (46% / 79%) and repair benchmark dev split (73/94, 0 wrongly verified) unchanged. Not measured: real models, speed, memory, Docker, the
 PowerShell changes.
+
+
+## 2026-12-22 (later) · First laptop runs after the follow-up: samples/user_service.py, standard and deep twice
+
+Measured on the laptop (Docker sandbox, real models): 569 s standard, 898 s and 742 s deep; 500 of 501 executed tests of the suite passed
+(the failing one read the laptop's own `.env`). Scored against `samples/README.md` (9 planted problems, 1 trap): the trap was never flagged.
+
+| Seen | Cause | Change (tests: `tests/test_user_service_followup.py`) |
+| --- | --- | --- |
+| wrong generated tests reported as "confirmed" (made-up MD5 values, page 2 of a one-page list, `ping` in a sandbox without network) | the judge model's guess counted as proof | outcome `suspected_bug`: an opinion, never proof. Digests, documented pagination, "must be positive", undecodable input and outside programs are decided by code |
+| deep run lost the security agent | 7B answered HTTP 500 twice; only out-of-memory texts led to a fallback | one retry, then the next smaller model; Ollama's message is shown |
+| 1/6, 4/7, 4/8 fixes verified | bandit's note on every process start blocked each shell fix; pickle and password hashes have no small fix | code-written shell repair; pickle and password hashes ask a person without model calls |
+| unsafe text printed as "fix:" (still `shell=True`) | the reviewer's idea was shown, not the checked patch; GitHub offered it as a one-click suggestion | only verified patches are fixes; the rest is labelled "not checked" |
+| path traversal claimed for `pickle.loads`, real one "unproven" | no check for path claims | needs a file operation; an unchecked variable in a path is "supported" |
+| `python -m cli review x.py` printed "Passed" with no file | missing files were skipped | exit code 2 when none of the files exists |
+
+The command line now prints where the time went. Benchmarks (dev): test validity 187/246 (was 186), false proof 0/131, repairs 73/94, 0 wrongly
+verified. Not measured yet: the effect on time and results with the real models.

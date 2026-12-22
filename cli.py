@@ -33,6 +33,7 @@ def _name(path: Path, repo: str | None) -> str:
 
 def _print(review, code: str) -> None:
     lines = code.split("\n")
+    fixed = {x.finding_id: x for x in review.fixes}
     print(f"\n{C['b']}{review.filename}{C['x']}  risk: {C[review.risk]}{review.risk}{C['x']}  ·  "
           f"{len(review.findings)} comments (from {review.raw_count} raw)  ·  {review.seconds}s")
     print(review.summary + "\n")
@@ -45,15 +46,32 @@ def _print(review, code: str) -> None:
         print(f"    {f.message}")
         if f.evidence:
             print(f"    evidence: {f.evidence}")
-        if f.fix:
-            print("    fix:\n" + "\n".join("      " + x for x in f.fix.split("\n")))
+        fx = fixed.get(f.id)
+        if fx and fx.status == "verified":
+            print(f"    fix {fx.id}: VERIFIED ({fx.verified_by})\n" + "\n".join("      " + x for x in fx.diff.rstrip().split("\n")))
+        elif fx:
+            print(f"    fix {fx.id}: none ({fx.status}: {fx.reason or 'nothing could prove the patch'})")
+        elif f.fix:
+            print("    idea from the model (not checked):\n" + "\n".join("      " + x for x in f.fix.split("\n")))
         print()
     if review.tests:
         passed = sum(t.ok for t in review.tests)
         print(f"Sandbox ({review.sandbox_mode}): {passed}/{len(review.tests)} tests passed")
         for t in review.tests:
             if not t.ok:
-                print(f"  FAIL {t.name}: {t.error}")
+                print(f"  FAIL {t.name} [{t.outcome}]: {t.error}")
+                if t.reason:
+                    print(f"       {C['dim']}{t.reason}{C['x']}")
+    if review.phases:
+        p = review.phases
+        print(f"{C['dim']}Time: {p.get('start')} start · {p.get('model_calls', 0)} model calls · generating {p.get('generating_s', 0)}s · "
+              f"model load {p.get('model_load_s', 0)}s · waiting for a turn {p.get('turn_wait_s', 0)}s · static {p.get('static_s', 0)}s · "
+              f"tests {p.get('sandbox_s', 0)}s · fixes {p.get('fix_s', 0)}s{C['x']}")
+        slow = sorted(((v.get('model') or 0, n, v) for n, v in (review.profile or {}).items() if v), key=lambda x: -x[0])
+        for secs, n, v in slow:
+            if secs:
+                print(f"{C['dim']}  {n:<12} {secs}s · {v.get('model_name', '')} · {v.get('output_tokens', 0)} tokens · "
+                      f"{v.get('tokens_per_s') or '?'} tokens/s{C['x']}")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -79,6 +97,10 @@ def main(argv: list[str] | None = None) -> int:
     if len(paths) == 1 and missing:
         print(f"File not found: {paths[0]}", file=sys.stderr)
         return 2
+    if missing and len(missing) == len(paths):   # nothing was reviewed, so nothing may "pass"
+        print("None of these files exist: " + ", ".join(map(str, missing)) + "\nUsage: python cli.py path/to/file.py --mode standard",
+              file=sys.stderr)
+        return 2
     paths = [p for p in paths if p.is_file() and is_reviewable(p.name)]
     for p in missing:
         print(f"skipped (not found): {p}", file=sys.stderr)
@@ -97,6 +119,8 @@ def main(argv: list[str] | None = None) -> int:
             extra = e.get("count") or e.get("note") or ""
             print(f"{C['dim']}  {e['node']:<12} {e['status']:<6} {extra}{C['x']}")
 
+    if not paths:
+        print("Nothing to review: no supported source file in the list.", file=sys.stderr)
     reviews, results = [], []
     for path in paths:
         code = path.read_text(encoding="utf-8", errors="replace")

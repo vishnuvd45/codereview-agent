@@ -210,7 +210,7 @@ def critic_prompt(filename: str, language: str, code: str, raw: Sequence[Finding
 Facts from static analysis tools (always true; they are added to the review automatically, so do not
 repeat them, but use them to judge the AI findings): {fact_json}
 Raw findings from the AI specialists: {raw_json}
-Failing sandbox tests ({sandbox_note} sandbox; outcome source_bug = proven bug, invalid_test = the test was wrong, ambiguous_spec = undocumented case): {test_json}
+Failing sandbox tests ({sandbox_note} sandbox; outcome source_bug = proven bug, suspected_bug = only an opinion, invalid_test = the test was wrong, ambiguous_spec = undocumented case): {test_json}
 
 Rules:
 - Check every finding against the code. Keep only findings that are real, specific and correct.

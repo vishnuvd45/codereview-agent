@@ -112,6 +112,7 @@ class TestResult(BaseModel):
     ok: bool
     error: str = ""
     # passed | source_bug | invalid_test | ambiguous_spec | environment | dependency | timeout | flaky | skipped | inconclusive
+    # suspected_bug = only a model says the code is wrong (never used as proof)
     outcome: str = ""
     reason: str = ""
     # structured facts about the test (core/testvalidity.py)

@@ -284,7 +284,7 @@ function renderResults() {
     (byEnd[no] || []).forEach((f) => {
       const old = lines.slice(f.line - 1, f.end_line);
       const fx = f.fix && !f._fixed && !f._stale
-        ? `<div class="fx"><div class="fxh">Suggested fix</div>${old.map((o) => `<div class="o">- ${esc(o)}</div>`).join("")}${f.fix.split("\n").map((a) => `<div class="a">+ ${esc(a)}</div>`).join("")}</div><div><button class="btn" type="button" data-fix="${f._i}">Apply fix</button></div>` : "";
+        ? `<div class="fx"><div class="fxh">${(r.fixes || []).some((x) => x.finding_id === f.id && x.status === "verified") ? "Verified fix" : "Idea from the model (not checked)"}</div>${old.map((o) => `<div class="o">- ${esc(o)}</div>`).join("")}${f.fix.split("\n").map((a) => `<div class="a">+ ${esc(a)}</div>`).join("")}</div><div><button class="btn" type="button" data-fix="${f._i}">Apply fix</button></div>` : "";
       const where = f.line === f.end_line ? `line ${f.line}` : `lines ${f.line}–${f.end_line}`;
       const badges = [`<span class="badge ${esc(f.status)}" title="verification status">${esc(f.status)} · ${esc(f.confidence)} confidence</span>`]
         .concat(f.cwe ? [`<span class="badge" title="weakness id">${esc(f.cwe)}</span>`] : [])

@@ -7,8 +7,15 @@
     python cli.py src/*.py --static-only --report sarif --output results.sarif  # upload to code scanning
     python cli.py app.py --report pdf --output review.pdf                       # json | md | html | sarif | pdf
 
+Review a change instead of whole files (core/pr_reviewer.py):
+
+    python cli.py --diff                              # everything that is not committed yet
+    python cli.py --diff --staged                     # what `git commit` would record now
+    python cli.py --diff HEAD~1                       # since a commit, tag or branch; also main...my-branch
+    python cli.py --pr https://github.com/owner/repo/pull/123    # nothing is posted; private repositories: GITHUB_TOKEN
+
 Exit codes: 0 = quality gate passed, 1 = gate blocked (a VERIFIED finding at or above --fail-on),
-2 = bad input (file not found), 3 = model error. Unverified AI claims never fail the gate.
+2 = bad input (file not found, not a git repository), 3 = model error. Unverified AI claims never fail the gate.
 """
 import argparse
 import json
@@ -17,9 +24,11 @@ from pathlib import Path
 
 from app.config import get_settings
 from core import gate
+from core.change_source import ChangeError, ChangeSet, from_git, from_pull_request
 from core.code_utils import is_reviewable
 from core.graph import Options, run_review, run_static_review
 from core.llm import LLMError
+from core.pr_reviewer import ChangeReview, review_change
 
 C = {"critical": "\033[95m", "high": "\033[91m", "medium": "\033[93m", "low": "\033[96m", "info": "\033[37m",
      "dim": "\033[2m", "b": "\033[1m", "x": "\033[0m"}
@@ -44,18 +53,23 @@ def _print(review, code: str) -> None:
         where = f"L{f.line}" if f.line == f.end_line else f"L{f.line}-{f.end_line}"
         print(f"{C[f.severity]}{C['b']}[{f.severity.upper()}]{C['x']} {C['b']}{f.title}{C['x']}  "
               f"{C['dim']}{where} · {f.agent} · {f.status}{C['x']}")
-        if 0 < f.line <= len(lines):
+        if f.diff and f.severity not in ("low", "info"):
+            colour = {"-": "\033[31m", "+": "\033[32m"}
+            print("\n".join(f"    {colour.get(x[:1], C['dim'])}{x}{C['x']}" for x in f.diff.split("\n")))
+        elif 0 < f.line <= len(lines) and lines[f.line - 1].strip():
             print(f"    {C['dim']}{lines[f.line - 1].strip()}{C['x']}")
         print(f"    {f.message}")
         if f.evidence:
             print(f"    evidence: {f.evidence}")
+        if f.related:
+            print(f"    see also: {', '.join(f.related[:8])}{' ...' if len(f.related) > 8 else ''}")
         fx = fixed.get(f.id)
         if fx and fx.status == "verified":
             print(f"    fix {fx.id}: VERIFIED ({fx.verified_by})\n" + "\n".join("      " + x for x in fx.diff.rstrip().split("\n")))
         elif fx:
             print(f"    fix {fx.id}: none ({fx.status}: {fx.reason or 'nothing could prove the patch'})")
         elif f.fix:
-            print("    idea from the model (not checked):\n" + "\n".join("      " + x for x in f.fix.split("\n")))
+            print(f"    {'suggested line' if f.rule_id else 'idea from the model'} (not checked):\n" + "\n".join("      " + x for x in f.fix.split("\n")))
         print()
     if ideas:                                          # one line each: no tool, test or code pattern supports them
         print(f"{C['dim']}Not proven ({len(ideas)}): claims from the model that nothing confirms. They never block; ignore them or check by hand.")
@@ -84,10 +98,95 @@ def _print(review, code: str) -> None:
                       f"{v.get('tokens_per_s') or '?'} tokens/s{C['x']}")
 
 
+def _print_change(r: ChangeReview) -> None:
+    """A change, grouped by file: findings first, then what was left out and why."""
+    head = f"{r.title} ({r.label})" if r.title else r.label
+    print(f"\n{C['b']}Change: {head}{C['x']}")
+    for f in r.files:
+        if f.review:
+            _print(f.review, "")
+            if f.outside:
+                print(f"{C['dim']}{f.outside} finding(s) on lines this change did not touch are not listed (PR_REVIEW_SCOPE=file lists them).{C['x']}")
+        elif f.error:
+            print(f"\n{C['b']}{f.path}{C['x']}  {C['high']}not reviewed: {f.error}{C['x']}")
+    if r.affected:
+        print(f"\n{C['b']}Broken by this change in files it does not touch{C['x']}")
+        for review in r.affected:
+            _print(review, "")
+    skipped = [f for f in r.files if f.skipped]
+    if skipped:
+        print(f"{C['dim']}Not reviewed: " + ", ".join(f"{f.path} ({f.skipped})" for f in skipped[:12])
+              + (f" and {len(skipped) - 12} more" if len(skipped) > 12 else "") + C["x"])
+    for note in r.notes:
+        print(f"{C['dim']}Note: {note}{C['x']}")
+    done = sum(1 for f in r.files if f.review)
+    listed = r.findings
+    print(f"\n{done} file(s) reviewed · {sum(f.status in gate.VERIFIED for _, f in listed)} verified issue(s)"
+          f" + {sum(f.status not in gate.VERIFIED for _, f in listed)} unproven · {r.seconds}s")
+
+
+def _change_source(args: argparse.Namespace) -> ChangeSet:
+    cs = from_pull_request(args.pr) if args.pr else from_git(args.repo or ".", args.diff or "HEAD", args.staged)
+    if args.files:                                 # only these files or folders of the change
+        wanted = [Path(f).as_posix().rstrip("/") for f in args.files]
+        cs.files = [c for c in cs.files if any(c.path == w or c.path.startswith(w + "/") for w in wanted)]
+    return cs
+
+
+def _review_change(args: argparse.Namespace, threshold: str) -> int:
+    def emit(e: dict) -> None:
+        if args.json:
+            return
+        if e["type"] == "file" and e["status"] != "start":
+            print(f"{C['dim']}  [{e['done']}/{e['total']}] {e['path']} {e['status']} in {e['seconds']}s{C['x']}")
+        elif e["type"] == "node" and e["status"] in ("done", "error") and not args.static_only:
+            print(f"{C['dim']}      {e['file']}: {e['node']} {e['status']} {e.get('count') or ''}{C['x']}")
+        elif e["type"] == "log" and e.get("tag") == "batch":
+            print(f"{C['dim']}  {e['msg']}{C['x']}")
+    try:
+        with _change_source(args) as cs:
+            r = review_change(cs, mode=args.mode, static_only=args.static_only, emit=emit, threshold=threshold)
+    except ChangeError as e:
+        print(str(e), file=sys.stderr)
+        return 2
+    if args.report:
+        _write_report(args, r.reviews, change=r.label)
+    if args.json:
+        print(json.dumps(r.model_dump(), indent=2))
+    elif not r.files:
+        print(f"No changes: {r.label}")
+        for note in r.notes:
+            print(f"Note: {note}")
+    else:
+        _print_change(r)
+        _print_verdict(r.gate)
+    if any(f.error for f in r.files) and not any(f.review for f in r.files):
+        return 3
+    return 1 if r.gate["blocked"] else 0
+
+
+def _write_report(args: argparse.Namespace, reviews: list, change: str = "") -> None:
+    from core import report
+    out = Path(args.output or f"codereview-report.{args.report}")
+    out.write_bytes(report.render(args.report, [report.build(r, source="cli", change=change) for r in reviews]))
+    print(f"report written: {out}", file=sys.stderr)
+
+
+def _print_verdict(verdict: dict) -> None:
+    print(("\033[91m" if verdict["blocked"] else "\033[92m") + gate.describe(verdict) + C["x"])
+    for b in verdict["blocking"]:
+        print(f"  {b['severity']:<8} {b['path']}:{b['line']} {b['title']} ({b['status']}, {b['rule_id']})")
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Multi-agent code review")
-    ap.add_argument("files", nargs="+", help="files to review (unsupported or missing files are skipped in CI mode)")
-    ap.add_argument("--repo", help="repository folder for cross-file context")
+    ap.add_argument("files", nargs="*", help="files to review (unsupported or missing files are skipped in CI mode); "
+                                             "with --diff or --pr: only these files or folders of the change")
+    ap.add_argument("--repo", help="repository folder for cross-file context; with --diff: the repository (default: this folder)")
+    ap.add_argument("--diff", nargs="?", const="HEAD", metavar="REV",
+                    help="review what changed since REV (default HEAD: everything not committed); also main...branch")
+    ap.add_argument("--staged", action="store_true", help="with --diff: only staged changes")
+    ap.add_argument("--pr", metavar="URL", help="review a GitHub pull request (nothing is posted to GitHub)")
     ap.add_argument("--json", action="store_true", help="print the review(s) as JSON")
     ap.add_argument("--mode", choices=["fast", "standard", "deep"], default="standard")
     ap.add_argument("--static-only", action="store_true",
@@ -102,6 +201,14 @@ def main(argv: list[str] | None = None) -> int:
     if threshold not in gate.THRESHOLDS:
         threshold = "high"
 
+    if args.pr and (args.diff or args.staged):
+        print("use --pr or --diff, not both", file=sys.stderr)
+        return 2
+    if args.pr or args.diff or args.staged:
+        return _review_change(args, threshold)
+    if not args.files:
+        print("Nothing to review. Usage: python cli.py path/to/file.py, or python cli.py --diff", file=sys.stderr)
+        return 2
     paths = [Path(f) for f in args.files]
     missing = [p for p in paths if not p.is_file()]
     if len(paths) == 1 and missing:
@@ -148,18 +255,13 @@ def main(argv: list[str] | None = None) -> int:
 
     verdict = gate.combine(results) if results else gate.evaluate([], threshold)
     if args.report:
-        from core import report
-        out = Path(args.output or f"codereview-report.{args.report}")
-        out.write_bytes(report.render(args.report, [report.build(r, source="cli") for r in reviews]))
-        print(f"report written: {out}", file=sys.stderr)
+        _write_report(args, reviews)
     if args.json:
         data = [r.model_dump() for r in reviews]
         print(json.dumps(data[0] if len(data) == 1 and len(args.files) == 1 else
                          {"reviews": data, "gate": verdict}, indent=2))
     else:
-        print(("\033[91m" if verdict["blocked"] else "\033[92m") + gate.describe(verdict) + C["x"])
-        for b in verdict["blocking"]:
-            print(f"  {b['severity']:<8} {b['path']}:{b['line']} {b['title']} ({b['status']}, {b['rule_id']})")
+        _print_verdict(verdict)
     return 1 if verdict["blocked"] else 0
 
 

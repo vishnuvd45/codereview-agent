@@ -70,7 +70,7 @@ class Settings:
     github_app_id: str
     github_private_key: str
     github_webhook_secret: str
-    max_pr_files: int
+    max_pr_files: int          # files of one change that get the AI agents; the rest get static and cross-file checks
     # Storage
     db_path: str
     # Backend (Phase 6)
@@ -187,7 +187,7 @@ def get_settings() -> Settings:
         github_app_id=_env("GITHUB_APP_ID"),
         github_private_key=_private_key(),
         github_webhook_secret=_env("GITHUB_WEBHOOK_SECRET"),
-        max_pr_files=_bounded("MAX_PR_FILES", 5, 1, 50),
+        max_pr_files=_bounded("MAX_PR_FILES", 20, 1, 50),
         db_path=_env("DB_PATH", "data/reviews.db"),
         database_url=_env("DATABASE_URL") or "sqlite:///" + _env("DB_PATH", "data/reviews.db"),
         db_auto_migrate=_flag("DB_AUTO_MIGRATE", True),

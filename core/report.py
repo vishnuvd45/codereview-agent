@@ -40,7 +40,9 @@ def na(v: object, unit: str = "") -> str:
     return "n/a" if v is None or v == "" else f"{v}{unit}"
 
 
-def limitations(r: Review) -> list[str]:
+def limitations(r: Review, change: str = "") -> list[str]:
+    if r.mode == "cross-file":
+        return ["This file was not reviewed as a whole: it is listed because the change breaks it."]
     out = []
     for tool, st in sorted(r.tool_status.items()):
         if st != "ran":
@@ -61,8 +63,11 @@ def limitations(r: Review) -> list[str]:
         out.append(("Model fallback: " + e[len("fallback "):]) if e.startswith("fallback ") else f"Agent error: {e}")
     if (r.resources or {}).get("vram_peak_mb") is None:
         out.append("Peak VRAM not measured (no NVIDIA GPU or nvidia-smi where the review ran).")
-    out.append("Only the submitted file was reviewed; cross-file issues are found only through the repository "
-               "context given to the agents.")
+    if change:
+        out.append(f"Reviewed as part of a change ({change}): findings on lines it did not touch are not listed.")
+    else:
+        out.append("Only the submitted file was reviewed; cross-file issues are found only through the repository "
+                   "context given to the agents.")
     return out
 
 
@@ -89,7 +94,8 @@ def _agents(r: Review) -> list[dict]:
     return rows
 
 
-def build(r: Review, review_id: str = "", source: str = "", created: float | None = None) -> dict:
+def build(r: Review, review_id: str = "", source: str = "", created: float | None = None,
+          change: str = "") -> dict:
     findings = [f.model_dump() for f in r.findings]
     for f in findings:
         f["area"] = area(f)
@@ -133,7 +139,7 @@ def build(r: Review, review_id: str = "", source: str = "", created: float | Non
                       "vram_peak_mb": res.get("vram_peak_mb"), "vram_total_mb": res.get("vram_total_mb"),
                       "gpu_name": res.get("gpu_name")},
         "tool_status": dict(r.tool_status),
-        "limitations": limitations(r),
+        "limitations": limitations(r, change),
     }
 
 

@@ -104,6 +104,9 @@ class Finding(BaseModel):
     cwe: str = ""
     owasp: str = ""
     quote: str = ""
+    # only in reviews of a change (core/pr_reviewer.py)
+    diff: str = ""                                       # the change around the finding: lines with "-", "+" or " " in front
+    related: list[str] = Field(default_factory=list)     # other places of the same problem, "path:line"
 
 
 class TestResult(BaseModel):

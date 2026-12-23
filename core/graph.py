@@ -44,6 +44,7 @@ from core import (
 from core import observability as obs
 from core.agents import clean_findings
 from core.code_utils import language_of, line_count
+from core.diff_parser import ChangeContext
 from core.llm import LLMClient, LLMError, RoutedClient, get_client, model_for
 from core.models import (
     ContextChunk,
@@ -94,6 +95,7 @@ class State(TypedDict, total=False):
     language: str
     code: str
     repo_dir: str | None
+    change: ChangeContext | None     # the diff of this file, when a change is reviewed and not just a file
     context: list[ContextChunk]
     repo: dict
     plan: Plan | None
@@ -303,9 +305,9 @@ def make_specialist(kind: str) -> Callable[[State, RunnableConfig], dict]:
             if kind not in state.get("selected", []):
                 return {"_status": "skip", "_note": "not needed for this file (supervisor)"}
             combined = rt.options.mode == "fast" and kind == "bug"
-            p = (prompts.single_agent_prompt(state["filename"], state["language"], state["code"]) if combined else
+            p = (prompts.single_agent_prompt(state["filename"], state["language"], state["code"], state.get("change")) if combined else
                  prompts.specialist_prompt(kind, state["filename"], state["language"], state["code"],
-                                           state.get("plan"), state.get("context")))
+                                           state.get("plan"), state.get("context"), state.get("change")))
             cl = rt.client("single" if combined else kind)
             res = cl.generate(p, SpecialistResult)
             found = clean_findings(res.findings, state["code"], agent="Reviewer" if combined else name)
@@ -551,7 +553,9 @@ def fix_node(state: State, config: RunnableConfig) -> dict:
         if "fix" not in state.get("selected", []) or not rt.options.use_fixes:
             return {"_status": "skip", "_note": "not run in this mode"}
         s = get_settings()
-        todo = fixes.candidates(review.findings, review.tests, s.fix_max_findings, state["code"], state["filename"],
+        change = state.get("change")               # a review of a change does not spend fix time on code it did not touch
+        wanted = [f for f in review.findings if change is None or change.in_scope(f.line, f.end_line)]
+        todo = fixes.candidates(wanted, review.tests, s.fix_max_findings, state["code"], state["filename"],
                                 state["language"], state.get("repo_dir"))
         if not todo:
             return {"_status": "skip", "_note": "no verified finding with a local fix"}
@@ -618,12 +622,13 @@ VARIANTS = {"tests_retry": ("tests", "standard", ""),        # the second chance
 
 def run_review(filename: str, code: str, repo_dir: str | None = None, emit: Emit | None = None,
                cancelled: Callable[[], bool] | None = None, client: Callable[[str], LLMClient] | None = None,
-               options: Options | None = None) -> Review:
-    """The single pipeline entry point. Traced as one `review` span with one child span per agent; metrics are
+               options: Options | None = None, change: ChangeContext | None = None) -> Review:
+    """The single pipeline entry point. `change`: the diff of the file, when a change is reviewed (core/pr_reviewer.py);
+    without it the whole file is reviewed. Traced as one `review` span with one child span per agent; metrics are
     recorded when it returns (core/observability.py)."""
     opts = options or Options()
     with obs.span("review", mode=opts.mode, language=language_of(filename), lines=line_count(code)) as sp:
-        review = _run_review(filename, code, repo_dir, emit, cancelled, client, opts)
+        review = _run_review(filename, code, repo_dir, emit, cancelled, client, opts, change)
         sp.set_attribute("findings", len(review.findings))
         sp.set_attribute("tokens", review.tokens)
         sp.set_attribute("cached", review.cached)
@@ -634,7 +639,7 @@ def run_review(filename: str, code: str, repo_dir: str | None = None, emit: Emit
 
 def _run_review(filename: str, code: str, repo_dir: str | None, emit: Emit | None,
                 cancelled: Callable[[], bool] | None, client: Callable[[str], LLMClient] | None,
-                options: Options) -> Review:
+                options: Options, change: ChangeContext | None = None) -> Review:
     global _GRAPH
     if _GRAPH is None:
         _GRAPH = build_graph()
@@ -668,6 +673,8 @@ def _run_review(filename: str, code: str, repo_dir: str | None, emit: Emit | Non
                                                                               "performance", "tests", "critic", "judge"))
               + f" · max {get_settings().llm_max_concurrency} model call(s) at a time"})
         ckey = cache.review_key(filename, code, opts.mode, routes, repo_dir, opts)
+        if change is not None:
+            ckey = cache.key(ckey, change.digest())
         if get_settings().review_cache:
             hit = cache.get_review(ckey)
             obs.count(obs.CACHE, "review", "hit" if hit else "miss")
@@ -680,7 +687,7 @@ def _run_review(filename: str, code: str, repo_dir: str | None, emit: Emit | Non
     loaded_at_start = resources.ollama_loaded() if client is None else None
     with resources.Monitor() as mon:
         final = _GRAPH.invoke(
-            {"filename": filename, "language": language, "code": code, "repo_dir": repo_dir,
+            {"filename": filename, "language": language, "code": code, "repo_dir": repo_dir, "change": change,
              "findings": [], "errors": [], "timings": {}, "profile": {}, "static_findings": [],
              "quality_findings": [], "tool_status": {}},
             config={"configurable": {"runtime": rt}, "max_concurrency": 4},

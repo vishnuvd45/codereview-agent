@@ -1,0 +1,409 @@
+"""Reviews a whole change: every changed file through the normal pipeline, plus what only shows across files.
+
+    change (core/change_source.py) -> leave out ignored, generated and binary files -> review the changed files in batches
+    (core/graph.run_review, unchanged) -> cross-file checks (core/cross_file.py) -> keep what the change caused ->
+    merge duplicates between files -> quality gate
+
+- Each file gets its diff next to the full content, and a line about functions other changed files renamed or altered.
+- Findings on lines the change did not touch are counted, not listed (PR_REVIEW_SCOPE=changed; "file" lists them).
+- The first MAX_PR_FILES files, riskiest first, get the AI agents. The others get the static tools and the cross-file
+  checks, and the result says so: a large change is never half-reviewed in silence.
+- A file that the change breaks without touching it appears under `affected`.
+The command line, the GitHub App and the MCP server all use `review_change`.
+"""
+from __future__ import annotations
+
+import logging
+import os
+import re
+import time
+import uuid
+from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+from pydantic import BaseModel, Field
+
+from app.config import get_settings
+from core import cross_file, gate, ignore, policy, repo_index, routing, verify
+from core.change_source import ChangeSet, safe_read
+from core.code_utils import REVIEWABLE, language_of
+from core.diff_parser import ChangeContext, FileChange, numbered_hunks
+from core.graph import Cancelled, Options, run_review, run_static_review
+from core.models import Finding, RemovedFinding, Review
+
+log = logging.getLogger(__name__)
+Emit = Callable[[dict], None]
+SKIP_DIRS = repo_index.SKIP_DIRS
+
+
+class FileResult(BaseModel):
+    """One changed file and what became of it."""
+    path: str
+    old_path: str = ""
+    status: str = "modified"
+    additions: int = 0
+    deletions: int = 0
+    review: Review | None = None
+    outside: int = 0                               # findings on lines the change did not touch (not listed)
+    skipped: str = ""                              # why it was not reviewed
+    error: str = ""
+
+
+class ChangeReview(BaseModel):
+    """The review of a whole change."""
+    id: str
+    label: str
+    url: str = ""
+    title: str = ""
+    base: str = ""
+    head: str = ""
+    mode: str = "standard"
+    files: list[FileResult] = Field(default_factory=list)
+    affected: list[Review] = Field(default_factory=list)   # files outside the change that it breaks
+    notes: list[str] = Field(default_factory=list)
+    gate: dict = Field(default_factory=dict)
+    seconds: float = 0.0
+    tokens: int = 0
+
+    @property
+    def reviews(self) -> list[Review]:
+        """Everything with findings, grouped by file: changed files first, then files that the change breaks."""
+        return [f.review for f in self.files if f.review] + self.affected
+
+    @property
+    def findings(self) -> list[tuple[str, Finding]]:
+        return [(r.filename, f) for r in self.reviews for f in r.findings]
+
+
+class FileJob(BaseModel):
+    """What `review_file` gets: enough to run the pipeline for one file here, in the job queue, or in a test."""
+    model_config = {"arbitrary_types_allowed": True}
+    path: str
+    code: str
+    repo_dir: str | None = None
+    change: ChangeContext | None = None
+    mode: str = "standard"
+    static_only: bool = False
+    partial: bool = False                          # only the part of the file that the diff shows is known
+
+
+ReviewFile = Callable[[FileJob, Emit], Review]
+
+
+def review_here(job: FileJob, emit: Emit, cancelled: Callable[[], bool] | None = None) -> Review:
+    """Runs the pipeline for one file in this process."""
+    if job.static_only:
+        return run_static_review(job.path, job.code)
+    # half a file cannot be linted, tested or patched: the tools would report the missing half
+    options = Options(mode=job.mode, use_static=False, use_tests=False, use_fixes=False, use_rag=False) if job.partial else Options(mode=job.mode)
+    return run_review(job.path, job.code, repo_dir=job.repo_dir, emit=emit, cancelled=cancelled, options=options, change=job.change)
+
+
+# ---------------- choosing files ----------------
+
+def why_skipped(change: FileChange, rules: ignore.IgnoreRules, code: str | None) -> str:
+    """The reason a changed file is not reviewed, "" when it is."""
+    pattern = rules.match(change.path)
+    if change.status == "deleted":
+        return "deleted (other files are checked for uses of it)"
+    if change.status == "unmerged":
+        return "has unresolved merge conflicts"
+    if change.binary:
+        return "binary file"
+    if pattern:
+        return f"ignored ({pattern})"
+    if repo_index.is_denied(change.path):
+        return "may hold secrets: its content is never sent to a model"
+    if change.path.rsplit(".", 1)[-1].lower() not in REVIEWABLE or "." not in change.path.rsplit("/", 1)[-1]:
+        return "not source code"
+    if not change.hunks:
+        return "renamed without changes" if change.status in ("renamed", "copied") else "no content change"
+    if code is not None and ignore.is_generated(code):
+        return "generated file"
+    if code is None and change.additions == 0:
+        return "only removed lines, and the rest of the file is not available"
+    return ""
+
+
+def partial_code(change: FileChange) -> str:
+    """The lines of the "after" side that the diff shows, at their real line numbers; unknown lines are empty."""
+    known = {x.new: x.text for h in change.hunks for x in h.lines if x.new}
+    return "\n".join(known.get(n, "") for n in range(1, max(known, default=0) + 1)) + "\n"
+
+
+def _spans(path: str, code: str) -> list[tuple[int, int]]:
+    return [(s.start, s.end) for s in repo_index.parse_file(path, code).symbols if s.kind != "class"]
+
+
+def scope_of(change: FileChange, code: str) -> tuple[tuple[int, int], ...]:
+    """Line ranges a review of this change is about: the changed lines, and the whole function where code was only
+    removed (deleting a check creates a bug at a line that did not change)."""
+    touched = sorted(change.touched)
+    only_removed = [n for n in touched if n not in change.added]
+    spans = [s for s in _spans(change.path, code) if any(s[0] <= n <= s[1] for n in only_removed)]
+    runs: list[list[int]] = []
+    for n in touched:
+        if runs and n == runs[-1][1] + 1:
+            runs[-1][1] = n
+        else:
+            runs.append([n, n])
+    return tuple([(a, b) for a, b in runs] + spans)
+
+
+def context_for(change: FileChange, code: str, elsewhere: str, whole_file: bool) -> ChangeContext:
+    return ChangeContext(numbered_hunks(change), elsewhere, frozenset(change.added), () if whole_file else scope_of(change, code))
+
+
+def dependency_files(root: str) -> dict[str, str]:
+    """Files that declare packages, by path inside the repository."""
+    out: dict[str, str] = {}
+    base = Path(root)
+    for folder, dirs, names in os.walk(root):
+        dirs[:] = [d for d in dirs if d not in SKIP_DIRS and not d.startswith(".")]
+        for n in names:
+            rel = (Path(folder) / n).relative_to(base).as_posix()
+            if (n == "package.json" or cross_file.PY_MANIFEST.search(rel)) and len(out) < 100:
+                text = safe_read(root, rel)
+                if text is not None:
+                    out[rel] = text
+    return out
+
+
+# ---------------- after the per-file reviews ----------------
+
+def _in_changed_function(f: Finding, change: FileChange, code: str) -> bool:
+    return any(a <= f.line <= b and any(a <= n <= b for n in change.touched) for a, b in _spans(change.path, code))
+
+
+def keep_changed(review: Review, change: FileChange, context: ChangeContext, code: str) -> tuple[Review, int]:
+    """Only findings the change is responsible for. A failing test counts for the whole function it tests."""
+    kept = [f for f in review.findings if context.in_scope(f.line, f.end_line)
+            or (f.rule_id == "sandbox-test" and _in_changed_function(f, change, code))]
+    left_out = len(review.findings) - len(kept)
+    if not left_out:
+        return review, 0
+    ids = {f.id for f in kept}
+    return review.model_copy(update={
+        "findings": kept, "fixes": [x for x in review.fixes if x.finding_id in ids], "risk": policy.overall_risk(kept),
+        "summary": verify.summarize(kept, 0, review.tests), "counts": {**review.counts, "final": len(kept), "outside_change": left_out}}), left_out
+
+
+NAMES = re.compile(r"[`'\"]([A-Za-z_]\w*)(?:\(\))?[`'\"]|\b([A-Za-z_]\w*_\w+|[a-z]+[A-Z]\w*)\b")
+CALLERS = re.compile(r"(?i)\bcallers?\b|\bcall sites?\b|breaking change|\bother (files|modules|code|parts)\b|existing (code|usages?|calls)")
+UNKNOWN = re.compile(r"(?i)undefined|not defined|does not exist|doesn't exist|not imported|cannot be found|missing import|unresolved")
+
+
+def _named(f: Finding) -> set[str]:
+    return {a or b for a, b in NAMES.findall(f"{f.title} {f.message}")}
+
+
+def settle_across_files(results: list[FileResult], located: list[cross_file.Located], index: repo_index.RepoIndex | None,
+                        notes: dict[str, str]) -> None:
+    """Critic step for the whole change. An unproven claim about OTHER files is something the cross-file checks can
+    decide: it is replaced by their finding, or rejected when the repository contradicts it. The same claim about the same
+    code in several files becomes one finding that lists the other places."""
+    seen: dict[tuple[str, str], tuple[str, Finding]] = {}
+    for res in results:
+        r = res.review
+        if r is None:
+            continue
+        mine = [x.finding for x in located if x.path == res.path]
+        caused = [x.finding for x in located if any(p.split(":")[0] == res.path for p in x.finding.related)]
+        kept: list[Finding] = []
+        for f in r.findings:
+            reason = ""
+            if f.status not in gate.VERIFIED:
+                same = next((x for x in mine if abs(x.line - f.line) <= 1 and _named(x) & _named(f)), None)
+                there = next((x for x in caused if CALLERS.search(f"{f.title} {f.message}") and _named(x) & _named(f)), None)
+                if same or there:
+                    reason = f"the cross-file check reports it with proof: {(same or there or f).title}"
+                elif index is not None and UNKNOWN.search(f.title + " " + f.message) and (home := _defined_in(f, res.path, index)):
+                    reason = f"checked in the repository: {home}"
+                elif index is not None and CALLERS.search(f.title) and not caused and language_of(res.path) == "python" \
+                        and "." not in notes.get(res.path, "").replace("=...", ""):
+                    reason = "checked in the repository: no call breaks because of this change"
+                key = (f.title.lower().strip(), " ".join(f.quote.split()))
+                if not reason and key[1]:
+                    if key in seen and seen[key][0] != res.path:
+                        seen[key][1].related.append(f"{res.path}:{f.line}")
+                        reason = f"same problem as in {seen[key][0]}, listed there"
+                    else:
+                        seen.setdefault(key, (res.path, f))
+            if reason:
+                r.removed.append(RemovedFinding(agent=f.agent, title=f.title, reason=f"Verifier: {reason}"))
+            else:
+                kept.append(f)
+        if len(kept) != len(r.findings):
+            r.findings = kept
+            r.risk, r.summary = policy.overall_risk(kept), verify.summarize(kept, 0, r.tests)
+
+
+def _defined_in(f: Finding, path: str, index: repo_index.RepoIndex) -> str:
+    """Where a name that a claim calls undefined really comes from."""
+    fi = index.files.get(path)
+    for name in _named(f) if fi else ():
+        for imp in fi.imports if fi else ():
+            if name not in imp["names"]:
+                continue
+            home = index.module_file(imp["module"], path, imp.get("level", 0))
+            if home and any(s.name == imp["names"][name] for s in index.files[home].symbols):
+                return f"`{name}` is imported from {home} and defined there"
+    return ""
+
+
+def add_located(results: list[FileResult], located: Sequence[cross_file.Located], changes: dict[str, FileChange],
+                rules: ignore.IgnoreRules) -> list[Review]:
+    """Puts cross-file findings into the review of the file they are in. Returns reviews for files outside the change."""
+    affected: dict[str, Review] = {}
+    by_path = {r.path: r for r in results}
+    for x in located:
+        if rules.match(x.path):
+            continue
+        f = x.finding
+        f.id = policy.finding_id(x.path, f)
+        change = changes.get(x.path)
+        f.diff = change.around(f.line, f.end_line) if change else ""
+        if not f.diff:                             # the line itself did not change: show the change that breaks it
+            for place in f.related:
+                where, _, line = place.partition(":")
+                if where in changes and line.isdigit():
+                    f.diff = changes[where].around(int(line), int(line))
+                    break
+        res = by_path.get(x.path)
+        if res is not None and res.review is not None:
+            target = res.review
+        else:
+            what = "" if res is not None else "Not part of the change, but broken by it. "
+            target = affected.setdefault(x.path, Review(filename=x.path, language=language_of(x.path), risk="info", summary=what,
+                                                        mode="cross-file", agents_run=["cross-file"]))
+        target.findings.append(f)
+        target.raw_count += 1
+    for r in [*affected.values(), *(res.review for res in results if res.review)]:
+        if any(f.agent == cross_file.AGENT for f in r.findings):
+            r.findings.sort(key=lambda f: (policy.SEV_ORDER[f.severity], f.line))
+            prefix = r.summary if r.mode == "cross-file" else ""
+            r.risk, r.summary = policy.overall_risk(r.findings), prefix + verify.summarize(r.findings, 0, r.tests)
+    return list(affected.values())
+
+
+# ---------------- the review ----------------
+
+def parallel_files(total: int) -> int:
+    """Files reviewed at the same time (PR_PARALLEL_FILES). auto: 2 with a local model, because the model gate still runs
+    one call at a time and the tools and tests of the next file use the wait; 4 with a hosted provider."""
+    value = os.getenv("PR_PARALLEL_FILES", "auto").strip().lower() or "auto"
+    from core.llm import is_hosted
+    n = int(value) if value.isdigit() else (4 if is_hosted(get_settings().llm_provider) else 2)
+    return max(1, min(8, n, total or 1))
+
+
+def batch_size() -> int:
+    value = os.getenv("PR_BATCH_SIZE", "10").strip()
+    return max(1, min(50, int(value))) if value.isdigit() else 10
+
+
+def review_change(cs: ChangeSet, *, mode: str = "standard", static_only: bool = False, emit: Emit | None = None,
+                  cancelled: Callable[[], bool] | None = None, review_file: ReviewFile | None = None, threshold: str | None = None,
+                  max_files: int | None = None, scope: str | None = None, ignore_patterns: Sequence[str] = ()) -> ChangeReview:
+    """Reviews every changed file and the effects between files.
+
+    `review_file`: how one file is reviewed (default: here; the GitHub App uses the job queue). `max_files`: files that get
+    the AI agents (default MAX_PR_FILES). `scope`: "changed" or "file" (default PR_REVIEW_SCOPE)."""
+    s = get_settings()
+    start = time.perf_counter()
+    emit = emit or (lambda e: None)
+    stop = cancelled or (lambda: False)
+    run_one = review_file or (lambda job, em: review_here(job, em, cancelled))
+    threshold = threshold or s.gate_severity
+    whole_file = (scope or s.pr_review_scope) == "file"
+    limit = s.max_pr_files if max_files is None else max_files
+    rules = ignore.IgnoreRules(cs.ignore_text, ignore_patterns)
+    out = ChangeReview(id=uuid.uuid4().hex[:12], label=cs.label, url=cs.url, title=cs.title, base=cs.base, head=cs.head,
+                       mode="static" if static_only else mode, notes=list(cs.notes))
+    changes = {c.path: c for c in cs.files}
+    index = repo_index.build(cs.root) if cs.root else None
+    if index and index.stats.get("skipped"):
+        out.notes.append(f"Large repository: cross-file checks and context use the first {repo_index.MAX_FILES} source files.")
+    notes = cross_file.describe_changes(cs.files, cs.read, cs.before)
+
+    jobs: list[tuple[FileResult, FileJob]] = []
+    for c in cs.files:
+        res = FileResult(path=c.path, old_path=c.old_path if c.old_path != c.path else "", status=c.status,
+                         additions=c.additions, deletions=c.deletions)
+        out.files.append(res)
+        code = cs.read(c.path) if c.status not in ("deleted", "unmerged") and not c.binary else None
+        res.skipped = why_skipped(c, rules, code)
+        if res.skipped:
+            continue
+        partial = code is None
+        code = partial_code(c) if code is None else code
+        if not code.strip():
+            res.skipped = "empty file"
+            continue
+        if partial and static_only:
+            res.skipped = "only part of the file is in the diff, and static tools need all of it"
+            continue
+        uses = {h.partition("::")[0] for _, h in index.callees_of(c.path)} if index else set()
+        if index:
+            fi = index.files.get(c.path)
+            uses |= {m for i in (fi.imports if fi else []) if (m := index.module_file(i["module"], c.path, i.get("level", 0)))}
+        elsewhere = "\n".join(f"- {p}: {t}" for p, t in notes.items() if p != c.path and (p in uses or p not in (index.files if index else {})))
+        jobs.append((res, FileJob(path=c.path, code=code, repo_dir=cs.root, mode=mode, static_only=static_only, partial=partial,
+                                  change=context_for(c, code, elsewhere[:1200], whole_file))))
+        if partial:
+            out.notes.append(f"{c.path}: only the part shown in the diff was reviewed (no static tools, tests or fixes), because the "
+                             "full file is not available.")
+    # riskiest files first; the rest of a very large change still gets every check that needs no model
+    jobs.sort(key=lambda j: (routing.risk_of(j[1].code) != "high", -j[0].additions - j[0].deletions, j[0].path))
+    if not static_only and len(jobs) > limit:
+        for _, job in jobs[limit:]:
+            job.static_only = True
+        out.notes.append(f"{len(jobs) - limit} of {len(jobs)} files got the static tools and cross-file checks only, no AI agents "
+                         f"(limit: MAX_PR_FILES={limit}).")
+
+    total, done = len(jobs), 0
+    n, size = parallel_files(total), batch_size()
+
+    def one(item: tuple[FileResult, FileJob]) -> None:
+        nonlocal done
+        res, job = item
+        if stop():
+            raise Cancelled()
+        if job.static_only and job.partial:
+            res.skipped = "only part of the file is in the diff, and static tools need all of it"
+            return
+        began = time.perf_counter()
+        emit({"type": "file", "path": res.path, "status": "start", "done": done, "total": total})
+        try:
+            review = run_one(job, lambda e: emit({**e, "file": res.path}))
+        except Cancelled:
+            raise
+        except Exception as e:                     # one file must not take the others with it
+            res.error = str(e)[:300] or type(e).__name__
+            log.warning("review of %s failed: %s", res.path, res.error)
+        else:
+            res.review, res.outside = keep_changed(review.model_copy(deep=True), changes[res.path], job.change or ChangeContext(), job.code)
+            for f in res.review.findings:
+                f.diff = changes[res.path].around(f.line, f.end_line)
+        done += 1
+        emit({"type": "file", "path": res.path, "status": "error" if res.error else "done", "done": done, "total": total,
+              "seconds": round(time.perf_counter() - began, 1), "note": res.error})
+
+    batches = [jobs[i:i + size] for i in range(0, total, size)]
+    for i, batch in enumerate(batches, 1):
+        if len(batches) > 1:
+            emit({"type": "log", "tag": "batch", "level": "info", "msg": f"batch {i} of {len(batches)}: {len(batch)} files, {n} at a time"})
+        with ThreadPoolExecutor(max_workers=n, thread_name_prefix="pr-file") as pool:
+            for future in [pool.submit(one, item) for item in batch]:
+                future.result()
+
+    located = cross_file.check(cs.files, cs.read, cs.before, index, dependency_files(cs.root) if cs.root else {})
+    settle_across_files(out.files, located, index, notes)
+    out.affected = add_located(out.files, located, changes, rules)
+    emit({"type": "log", "tag": "cross-file", "level": "info", "msg": f"{len(located)} problem(s) between files"})
+    verdicts = [gate.evaluate(r.findings, threshold, path=r.filename) for r in out.reviews]
+    out.gate = gate.combine(verdicts) if verdicts else gate.evaluate([], threshold)
+    out.tokens = sum(r.tokens for r in out.reviews)
+    out.seconds = round(time.perf_counter() - start, 2)
+    return out

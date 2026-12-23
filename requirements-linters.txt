@@ -1,0 +1,5 @@
+# Optional, free checkers for shell scripts, Dockerfiles, GitHub workflows and YAML. A review uses the ones it finds.
+shellcheck-py
+hadolint-bin
+actionlint-py
+yamllint

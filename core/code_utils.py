@@ -1,4 +1,5 @@
 """Small helpers for working with source code."""
+import re
 import shutil
 import sys
 from pathlib import Path, PurePosixPath
@@ -11,17 +12,20 @@ LANGUAGES = {
     "sql": "sql", "sh": "bash", "tf": "terraform", "yaml": "yaml", "yml": "yaml",
 }
 REVIEWABLE = set(LANGUAGES)
+DOCKERFILE = re.compile(r"(?i)^(?:dockerfile|containerfile)(?:\.[\w-]+)?$|\.dockerfile$")      # Dockerfile, Dockerfile.dev, app.dockerfile
 
 
 def language_of(filename: str) -> str:
-    return LANGUAGES.get(PurePosixPath(filename).suffix.lstrip(".").lower(), "code")
+    p = PurePosixPath(filename.replace("\\", "/"))
+    known = LANGUAGES.get(p.suffix.lstrip(".").lower())
+    return known or ("dockerfile" if DOCKERFILE.search(p.name) else "code")
 
 
 def is_reviewable(filename: str) -> bool:
     name = filename.lower()
     if any(part in name for part in ("node_modules/", "vendor/", "dist/", ".min.", "migrations/")):
         return False
-    return PurePosixPath(name).suffix.lstrip(".") in REVIEWABLE
+    return PurePosixPath(name).suffix.lstrip(".") in REVIEWABLE or language_of(name) == "dockerfile"
 
 
 def numbered(code: str) -> str:

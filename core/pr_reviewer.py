@@ -125,7 +125,7 @@ def why_skipped(change: FileChange, rules: ignore.IgnoreRules, code: str | None)
         return f"ignored ({pattern})"
     if repo_index.is_denied(change.path):
         return "may hold secrets: its content is never sent to a model"
-    if change.path.rsplit(".", 1)[-1].lower() not in REVIEWABLE or "." not in change.path.rsplit("/", 1)[-1]:
+    if language_of(change.path) != "dockerfile" and (change.path.rsplit(".", 1)[-1].lower() not in REVIEWABLE or "." not in change.path.rsplit("/", 1)[-1]):
         return "not source code"
     if not change.hunks:
         return "renamed without changes" if change.status in ("renamed", "copied") else "no content change"

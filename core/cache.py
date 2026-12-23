@@ -40,7 +40,7 @@ REVIEW_SETTINGS = ("llm_provider", "llm_fallback_provider", "llm_num_ctx", "llm_
 # pip-installed analysis tools: their version comes from package metadata (no subprocess)
 PY_TOOLS = ("ruff", "bandit", "semgrep", "mypy", "radon", "pytest")
 # other tools: the binary's path, size and modification time change when it is upgraded
-BIN_TOOLS = ("node", "eslint", "tsc", "go", "javac", "java", "ruby", "php", "gcc", "g++", "clang", "cppcheck", "docker")
+BIN_TOOLS = ("node", "eslint", "tsc", "go", "javac", "java", "ruby", "php", "gcc", "g++", "clang", "cppcheck", "docker", "shellcheck", "hadolint", "actionlint", "yamllint")
 SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", ".mypy_cache", ".pytest_cache", ".ruff_cache",
              "dist", "build", "target", ".idea", ".vscode"}
 REPO_FILE_LIMIT = 20000

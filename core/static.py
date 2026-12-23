@@ -26,23 +26,24 @@ import tempfile
 from functools import lru_cache
 from pathlib import Path
 
+from core import linters
 from core.code_utils import tool_path
 from core.models import Finding
 
 log = logging.getLogger(__name__)
 SEMGREP_RULES = Path(__file__).resolve().parent.parent / "sandbox" / "semgrep" / "rules.yml"
 EXT = {"python": "py", "javascript": "js", "typescript": "ts", "java": "java", "go": "go", "ruby": "rb",
-       "php": "php", "c": "c", "cpp": "cpp", "csharp": "cs", "rust": "rs", "kotlin": "kt"}
+       "php": "php", "c": "c", "cpp": "cpp", "csharp": "cs", "rust": "rs", "kotlin": "kt", "bash": "sh", "yaml": "yml"}
 
 
 TOOL_BINARIES = {"ruff": "ruff", "bandit": "bandit", "semgrep": "semgrep", "mypy": "mypy", "go vet": "go",
-                 "tsc": "tsc", "eslint": "eslint"}
+                 "tsc": "tsc", "eslint": "eslint", **linters.BINARIES}
 # which tools apply to which language (radon lives in core/quality.py)
 APPLICABLE = {"python": ["bandit", "ruff", "mypy"], "javascript": ["eslint", "semgrep"],
               "typescript": ["tsc", "semgrep"], "go": ["go vet", "semgrep"]}
 INSTALL_HINT = {"ruff": "pip install ruff", "bandit": "pip install bandit", "mypy": "pip install mypy",
                 "semgrep": "pip install semgrep (Linux/macOS/WSL)", "go vet": "install Go",
-                "tsc": "npm install -g typescript", "eslint": "npm install -g eslint"}
+                "tsc": "npm install -g typescript", "eslint": "npm install -g eslint", **linters.HINTS}
 
 
 @lru_cache
@@ -50,11 +51,11 @@ def tools_available() -> dict[str, bool]:
     return {t: bool(tool_path(b)) for t, b in TOOL_BINARIES.items()}
 
 
-def applicable(language: str) -> list[str]:
+def applicable(language: str, filename: str = "") -> list[str]:
     tools = APPLICABLE.get(language)
     if tools is None:
-        return ["semgrep"] if language in EXT else []
-    return tools
+        tools = ["semgrep"] if language in EXT and language not in ("bash", "yaml") else []
+    return tools + linters.tools_for(language, filename)
 
 
 def _f(tool, line, end, sev, title, message, evidence, fix="", rule_id="", cwe="") -> Finding:
@@ -721,9 +722,9 @@ def analyze_with_status(filename: str, language: str, code: str) -> tuple[list[F
     status: dict[str, str] = {}
     avail = tools_available()
     with tempfile.TemporaryDirectory(prefix="cra-static-") as tmp:
-        path = Path(tmp) / f"target.{EXT.get(language, 'txt')}"
+        path = Path(tmp) / ("Dockerfile" if language == "dockerfile" else f"target.{EXT.get(language, 'txt')}")
         path.write_text(code, encoding="utf-8")
-        for tool in applicable(language):
+        for tool in applicable(language, filename):
             if not avail.get(tool):
                 status[tool] = f"unavailable ({INSTALL_HINT[tool]})"
                 continue
@@ -734,6 +735,9 @@ def analyze_with_status(filename: str, language: str, code: str) -> tuple[list[F
                     found += run_ruff(path)
                 elif tool == "mypy":
                     found += run_mypy(path)
+                elif tool in linters.BINARIES:
+                    found += [_f(tool, a, b, sev, title, message, f"{tool} {rule}", rule_id=f"{tool}:{rule}")
+                              for a, b, sev, title, message, rule in linters.run(tool, path)]
                 elif tool == "semgrep":
                     found += run_semgrep(path)
                 elif tool in ("tsc", "eslint", "go vet"):

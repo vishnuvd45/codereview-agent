@@ -1,0 +1,119 @@
+{
+  "id": "rl_django_order_views",
+  "filename": "shop/orders/views.py",
+  "split": "heldout",
+  "suite": "realistic",
+  "tags": [
+    "realistic",
+    "django",
+    "sql",
+    "auth",
+    "concurrency"
+  ],
+  "code": "\"\"\"Customer and back-office views for orders.\"\"\"\nimport csv\nimport logging\nfrom datetime import timedelta\nfrom decimal import Decimal\n\nfrom django.contrib import messages\nfrom django.contrib.admin.views.decorators import staff_member_required\nfrom django.contrib.auth.decorators import login_required\nfrom django.core.exceptions import ValidationError\nfrom django.core.paginator import Paginator\nfrom django.db import connection, transaction\nfrom django.db.models import Count, F, Q, Sum\nfrom django.http import HttpResponse, JsonResponse\nfrom django.shortcuts import get_object_or_404, redirect, render\nfrom django.utils import timezone\nfrom django.views.decorators.http import require_GET, require_http_methods, require_POST\n\nfrom shop.orders.forms import AddressForm, CheckoutForm\nfrom shop.orders.models import Coupon, Order, OrderEvent, OrderLine, Product\nfrom shop.payments import gateway\nfrom shop.payments.exceptions import PaymentDeclined, PaymentUnavailable\n\nlogger = logging.getLogger(__name__)\n\nPAGE_SIZE = 25\nCANCEL_WINDOW = timedelta(minutes=30)\nEXPORT_LIMIT = 10_000\n\n\ndef _open_cart(user):\n    \"\"\"The order a customer is still filling, created on first use.\"\"\"\n    order, _ = Order.objects.get_or_create(\n        customer=user,\n        status=Order.Status.CART,\n        defaults={\"currency\": user.profile.currency},\n    )\n    return order\n\n\ndef _log_event(order, actor, kind, note=\"\"):\n    OrderEvent.objects.create(order=order, actor=actor, kind=kind, note=note[:500])\n\n\n@login_required\n@require_GET\ndef order_list(request):\n    \"\"\"The customer's own orders, newest first.\"\"\"\n    orders = (\n        Order.objects.filter(customer=request.user)\n        .exclude(status=Order.Status.CART)\n        .annotate(line_count=Count(\"lines\"))\n        .order_by(\"-placed_at\", \"-id\")\n    )\n    status = request.GET.get(\"status\")\n    if status in Order.Status.values:\n        orders = orders.filter(status=status)\n    page = Paginator(orders, PAGE_SIZE).get_page(request.GET.get(\"page\"))\n    return render(request, \"orders/list.html\", {\"page\": page, \"status\": status})\n\n\n@login_required\n@require_GET\ndef order_detail(request, order_id):\n    order = get_object_or_404(\n        Order.objects.select_related(\"shipping_address\", \"coupon\").prefetch_related(\"lines__product\"),\n        pk=order_id,\n    )\n    can_cancel = (\n        order.status == Order.Status.PAID\n        and order.placed_at is not None\n        and timezone.now() - order.placed_at < CANCEL_WINDOW\n    )\n    context = {\n        \"order\": order,\n        \"lines\": order.lines.all(),\n        \"events\": order.events.order_by(\"-created_at\")[:20],\n        \"can_cancel\": can_cancel,\n    }\n    return render(request, \"orders/detail.html\", context)\n\n\n@login_required\n@require_POST\ndef add_to_cart(request, product_id):\n    product = get_object_or_404(Product, pk=product_id, is_active=True)\n    try:\n        quantity = int(request.POST.get(\"quantity\", \"1\"))\n    except ValueError:\n        return JsonResponse({\"error\": \"quantity must be a number\"}, status=400)\n    if not 1 <= quantity <= 99:\n        return JsonResponse({\"error\": \"quantity must be between 1 and 99\"}, status=400)\n\n    with transaction.atomic():\n        order = _open_cart(request.user)\n        line, created = OrderLine.objects.select_for_update().get_or_create(\n            order=order,\n            product=product,\n            defaults={\"quantity\": quantity, \"unit_price\": product.price},\n        )\n        if not created:\n            line.quantity = min(line.quantity + quantity, 99)\n            line.unit_price = product.price\n            line.save(update_fields=[\"quantity\", \"unit_price\"])\n        order.recalculate()\n    return JsonResponse({\"items\": order.lines.count(), \"total\": str(order.total)})\n\n\n@login_required\n@require_POST\ndef remove_line(request, line_id):\n    line = get_object_or_404(\n        OrderLine,\n        pk=line_id,\n        order__customer=request.user,\n        order__status=Order.Status.CART,\n    )\n    order = line.order\n    with transaction.atomic():\n        line.delete()\n        order.recalculate()\n    return redirect(\"orders:cart\")\n\n\n@login_required\n@require_POST\ndef apply_coupon(request):\n    \"\"\"Attach a coupon to the open cart. Coupons have a limited number of uses.\"\"\"\n    code = request.POST.get(\"code\", \"\").strip().upper()\n    if not code:\n        messages.error(request, \"Enter a coupon code.\")\n        return redirect(\"orders:cart\")\n\n    order = _open_cart(request.user)\n    if order.coupon_id is not None:\n        messages.error(request, \"This cart already has a coupon.\")\n        return redirect(\"orders:cart\")\n\n    coupon = Coupon.objects.filter(code=code, expires_at__gt=timezone.now()).first()\n    if coupon is None:\n        messages.error(request, \"This code is not valid.\")\n        return redirect(\"orders:cart\")\n    if coupon.times_used >= coupon.max_uses:\n        messages.error(request, \"This code has been used up.\")\n        return redirect(\"orders:cart\")\n\n    coupon.times_used = coupon.times_used + 1\n    coupon.save(update_fields=[\"times_used\"])\n    order.coupon = coupon\n    order.save(update_fields=[\"coupon\"])\n    order.recalculate()\n    messages.success(request, f\"{coupon.percent_off}% discount applied.\")\n    return redirect(\"orders:cart\")\n\n\n@login_required\n@require_http_methods([\"GET\", \"POST\"])\ndef checkout(request):\n    order = _open_cart(request.user)\n    if not order.lines.exists():\n        messages.info(request, \"Your cart is empty.\")\n        return redirect(\"orders:cart\")\n\n    form = CheckoutForm(request.POST or None, user=request.user)\n    address_form = AddressForm(request.POST or None)\n    if request.method == \"GET\" or not (form.is_valid() and address_form.is_valid()):\n        return render(request, \"orders/checkout.html\", {\"order\": order, \"form\": form, \"address_form\": address_form})\n\n    try:\n        with transaction.atomic():\n            order = Order.objects.select_for_update().get(pk=order.pk, status=Order.Status.CART)\n            order.reserve_stock()\n            address = address_form.save(commit=False)\n            address.user = request.user\n            address.save()\n            order.shipping_address = address\n            order.status = Order.Status.PENDING\n            order.placed_at = timezone.now()\n            order.save(update_fields=[\"shipping_address\", \"status\", \"placed_at\"])\n    except Order.DoesNotExist:\n        messages.info(request, \"This order was already placed.\")\n        return redirect(\"orders:list\")\n    except ValidationError as exc:\n        messages.error(request, exc.messages[0])\n        return redirect(\"orders:cart\")\n\n    try:\n        charge = gateway.charge(\n            amount=order.total,\n            currency=order.currency,\n            token=form.cleaned_data[\"payment_token\"],\n            idempotency_key=f\"order-{order.pk}\",\n        )\n    except (PaymentDeclined, PaymentUnavailable) as exc:\n        with transaction.atomic():\n            order.release_stock()\n            order.status = Order.Status.CART\n            order.placed_at = None\n            order.save(update_fields=[\"status\", \"placed_at\"])\n        logger.info(\"payment for order %s failed: %s\", order.pk, type(exc).__name__)\n        messages.error(request, \"The payment did not go through. You have not been charged.\")\n        return redirect(\"orders:checkout\")\n\n    order.charge_id = charge.id\n    order.status = Order.Status.PAID\n    order.save(update_fields=[\"charge_id\", \"status\"])\n    _log_event(order, request.user, \"paid\", f\"charge {charge.id}\")\n    return redirect(\"orders:detail\", order_id=order.pk)\n\n\n@login_required\n@require_POST\ndef cancel_order(request, order_id):\n    with transaction.atomic():\n        order = get_object_or_404(\n            Order.objects.select_for_update(),\n            pk=order_id,\n            customer=request.user,\n            status=Order.Status.PAID,\n        )\n        if timezone.now() - order.placed_at >= CANCEL_WINDOW:\n            messages.error(request, \"This order can no longer be cancelled.\")\n            return redirect(\"orders:list\")\n        order.status = Order.Status.CANCELLED\n        order.save(update_fields=[\"status\"])\n        order.release_stock()\n        _log_event(order, request.user, \"cancelled\")\n        transaction.on_commit(lambda: gateway.refund_later(order.charge_id, idempotency_key=f\"cancel-{order.pk}\"))\n    messages.success(request, \"Your order was cancelled. The refund is on its way.\")\n    return redirect(\"orders:list\")\n\n\n@staff_member_required\n@require_GET\ndef staff_search(request):\n    \"\"\"Search box of the back office: reference, e-mail address or name.\"\"\"\n    term = request.GET.get(\"q\", \"\").strip()\n    orders = Order.objects.select_related(\"customer\").exclude(status=Order.Status.CART)\n    if term:\n        if \"@\" in term:\n            orders = orders.filter(customer__email__iexact=term)\n        else:\n            orders = orders.extra(\n                where=[f\"orders_order.reference ILIKE '%%{term}%%' OR orders_order.contact_name ILIKE '%%{term}%%'\"]\n            )\n    page = Paginator(orders.order_by(\"-placed_at\"), PAGE_SIZE).get_page(request.GET.get(\"page\"))\n    return render(request, \"orders/staff_search.html\", {\"page\": page, \"term\": term})\n\n\n@staff_member_required\n@require_POST\ndef update_status(request, order_id):\n    new_status = request.POST.get(\"status\")\n    with transaction.atomic():\n        order = get_object_or_404(Order.objects.select_for_update(), pk=order_id)\n        if new_status not in order.allowed_transitions():\n            return JsonResponse({\"error\": \"transition not allowed\"}, status=409)\n        old_status = order.status\n        order.status = new_status\n        order.save(update_fields=[\"status\"])\n        _log_event(order, request.user, \"status\", f\"{old_status} -> {new_status}\")\n    return JsonResponse({\"status\": order.status})\n\n\n@login_required\n@require_POST\ndef refund_order(request, order_id):\n    \"\"\"Refund a paid order in full and put its items back on the shelf.\"\"\"\n    with transaction.atomic():\n        order = get_object_or_404(\n            Order.objects.select_for_update(),\n            pk=order_id,\n            status__in=[Order.Status.PAID, Order.Status.SHIPPED],\n        )\n        order.status = Order.Status.REFUNDED\n        order.save(update_fields=[\"status\"])\n        order.release_stock()\n        _log_event(order, request.user, \"refunded\", request.POST.get(\"reason\", \"\"))\n        transaction.on_commit(lambda: gateway.refund_later(order.charge_id, idempotency_key=f\"refund-{order.pk}\"))\n    return JsonResponse({\"status\": order.status})\n\n\n@staff_member_required\n@require_GET\ndef sales_report(request):\n    \"\"\"Revenue per category for the last N days (raw SQL, because the ORM version was four times slower).\"\"\"\n    try:\n        days = min(max(int(request.GET.get(\"days\", \"30\")), 1), 365)\n    except ValueError:\n        days = 30\n    since = timezone.now() - timedelta(days=days)\n    with connection.cursor() as cursor:\n        cursor.execute(\n            \"\"\"\n            SELECT p.category, SUM(l.quantity * l.unit_price) AS revenue, COUNT(DISTINCT o.id) AS orders\n            FROM orders_order o\n            JOIN orders_orderline l ON l.order_id = o.id\n            JOIN orders_product p ON p.id = l.product_id\n            WHERE o.placed_at >= %s AND o.status = ANY(%s)\n            GROUP BY p.category\n            ORDER BY revenue DESC\n            \"\"\",\n            [since, [Order.Status.PAID.value, Order.Status.SHIPPED.value]],\n        )\n        rows = [{\"category\": c, \"revenue\": str(r or Decimal(\"0\")), \"orders\": n} for c, r, n in cursor.fetchall()]\n    return JsonResponse({\"days\": days, \"rows\": rows})\n\n\n@staff_member_required\n@require_GET\ndef export_orders(request):\n    \"\"\"The newest orders as a CSV file for the accounting department.\"\"\"\n    response = HttpResponse(content_type=\"text/csv\")\n    response[\"Content-Disposition\"] = 'attachment; filename=\"orders.csv\"'\n    writer = csv.writer(response)\n    writer.writerow([\"order\", \"placed_at\", \"status\", \"currency\", \"total\"])\n    orders = Order.objects.exclude(status=Order.Status.CART).order_by(\"-placed_at\")\n    for order in orders.only(\"id\", \"placed_at\", \"status\", \"currency\", \"total\")[:EXPORT_LIMIT]:\n        writer.writerow([order.pk, order.placed_at.isoformat(), order.status, order.currency, order.total])\n    return response\n\n\n@staff_member_required\n@require_GET\ndef dashboard(request):\n    today = timezone.localdate()\n    totals = Order.objects.filter(placed_at__date=today).aggregate(\n        orders=Count(\"id\"),\n        revenue=Sum(\"total\", filter=Q(status__in=[Order.Status.PAID, Order.Status.SHIPPED])),\n    )\n    low_stock = Product.objects.filter(is_active=True, stock__lt=F(\"reorder_level\")).order_by(\"stock\")[:10]\n    return render(request, \"orders/dashboard.html\", {\"totals\": totals, \"low_stock\": low_stock})\n",
+  "context_files": {},
+  "bugs": [
+    {
+      "match": "Order.objects.select_related(\"shipping_address\"",
+      "category": "security",
+      "severity": "high",
+      "keywords": [
+        "authoriz",
+        "authoris",
+        "permission",
+        "owner",
+        "idor",
+        "access control",
+        "access check",
+        "belong",
+        "other user",
+        "another user",
+        "any user",
+        "any authenticated",
+        "any logged",
+        "membership",
+        "privilege",
+        "unauthori"
+      ],
+      "expected": "order_detail() loads any order by its number; it never checks that it belongs to the logged-in customer.",
+      "until": "pk=order_id,",
+      "line": 66,
+      "end_line": 67
+    },
+    {
+      "match": "if coupon.times_used >= coupon.max_uses:",
+      "category": "bug",
+      "severity": "medium",
+      "keywords": [
+        "race",
+        "lock",
+        "concurren",
+        "atomic",
+        "parallel",
+        "simultan",
+        "at the same time",
+        "toctou",
+        "f()",
+        "f expression",
+        "select_for_update"
+      ],
+      "expected": "Two requests can both pass the limit and both write the same counter, so a coupon is used more often than allowed.",
+      "until": "coupon.save(",
+      "line": 143,
+      "end_line": 148
+    },
+    {
+      "match": "where=[f\"orders_order.reference ILIKE",
+      "category": "security",
+      "severity": "critical",
+      "keywords": [
+        "sql",
+        "inject"
+      ],
+      "expected": "The search term is put into the SQL text of extra().",
+      "line": 244,
+      "end_line": 244
+    },
+    {
+      "match": "def refund_order(",
+      "category": "security",
+      "severity": "high",
+      "keywords": [
+        "authoriz",
+        "authoris",
+        "permission",
+        "owner",
+        "idor",
+        "access control",
+        "access check",
+        "belong",
+        "other user",
+        "another user",
+        "any user",
+        "any authenticated",
+        "any logged",
+        "membership",
+        "privilege",
+        "unauthori",
+        "staff"
+      ],
+      "expected": "Only a login is needed, so every customer can refund every order; the other back-office views need a staff account.",
+      "until": "status__in=",
+      "line": 267,
+      "end_line": 273
+    }
+  ],
+  "traps": [
+    {
+      "match": "SELECT p.category, SUM(l.quantity",
+      "until": "[since, [Order.Status.PAID.value",
+      "keywords": [
+        "sql",
+        "inject"
+      ],
+      "why": "the values are bound parameters",
+      "line": 295,
+      "end_line": 303
+    }
+  ]
+}

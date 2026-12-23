@@ -33,7 +33,7 @@ dependencies = { file = ["requirements.txt"] }
 [tool.ruff]
 line-length = 120
 target-version = "py311"
-extend-exclude = ["evals/dataset", "evals/bank_service.py", "tests/bank_service_tests.py", "sandbox", "samples"]
+extend-exclude = ["evals/dataset", "evals/realistic", "evals/bank_service.py", "tests/bank_service_tests.py", "sandbox", "samples"]
 
 [tool.ruff.lint]
 # pyflakes + syntax/runtime errors + import order + bugbear essentials; style rules are left to review
@@ -44,4 +44,4 @@ ignore = ["E741"]
 "tests/*" = ["S", "B"]
 
 [tool.bandit]
-exclude_dirs = ["tests", "evals/dataset", "sandbox", ".venv", "samples"]
+exclude_dirs = ["tests", "evals/dataset", "evals/realistic", "sandbox", ".venv", "samples"]

@@ -1,0 +1,79 @@
+{
+  "id": "rl_ssr_profile_pages",
+  "filename": "src/render/profile.ts",
+  "split": "heldout",
+  "suite": "realistic",
+  "tags": [
+    "realistic",
+    "template",
+    "xss",
+    "prototype-pollution",
+    "cache"
+  ],
+  "code": "/**\n * Server-side rendering of public profile pages. Plain template strings, because these pages are requested\n * by crawlers thousands of times an hour and have to be fast.\n */\nimport { createHash } from \"node:crypto\";\nimport type { Request, Response } from \"express\";\n\nimport { cache } from \"../cache\";\nimport { logger } from \"../logger\";\nimport { profiles } from \"../store/profiles\";\n\nexport interface Link {\n  label: string;\n  url: string;\n}\n\nexport interface Post {\n  id: number;\n  title: string;\n  excerpt: string;\n  publishedAt: string;\n}\n\nexport interface Theme {\n  accent: string;\n  layout: \"narrow\" | \"wide\";\n  header: { image: string | null; dark: boolean };\n}\n\nexport interface Profile {\n  handle: string;\n  displayName: string;\n  bio: string;\n  location: string | null;\n  joinedAt: string;\n  links: Link[];\n  posts: Post[];\n  followers: number;\n  theme: Partial<Theme>;\n}\n\nconst DEFAULT_THEME: Theme = { accent: \"#2f6f4f\", layout: \"narrow\", header: { image: null, dark: false } };\nconst HANDLE = /^[a-z0-9_]{2,30}$/;\nconst COLOR = /^#[0-9a-f]{6}$/i;\nconst CACHE_SECONDS = 60;\nconst POSTS_PER_PAGE = 10;\n\nconst ENTITIES: Record<string, string> = {\n  \"&\": \"&amp;\",\n  \"<\": \"&lt;\",\n  \">\": \"&gt;\",\n  '\"': \"&quot;\",\n  \"'\": \"&#39;\",\n};\n\nexport function escapeHtml(text: string): string {\n  return text.replace(/[&<>\"']/g, (char) => ENTITIES[char] ?? char);\n}\n\n/** Only web and mail addresses may be linked. */\nexport function safeUrl(url: string): string {\n  try {\n    const parsed = new URL(url);\n    return [\"http:\", \"https:\", \"mailto:\"].includes(parsed.protocol) ? parsed.href : \"#\";\n  } catch {\n    return \"#\";\n  }\n}\n\ntype Plain = Record<string, unknown>;\n\nfunction isPlain(value: unknown): value is Plain {\n  return typeof value === \"object\" && value !== null && !Array.isArray(value);\n}\n\n/** Copies the settings of `source` over `target`, level by level. */\nexport function merge<T extends object>(target: T, source: unknown): T {\n  if (!isPlain(source)) return target;\n  const into = target as Plain;\n  for (const key of Object.keys(source)) {\n    const value = source[key];\n    if (isPlain(value) && isPlain(into[key])) {\n      merge(into[key] as Plain, value);\n    } else if (value !== undefined) {\n      into[key] = value;\n    }\n  }\n  return target;\n}\n\nexport function themeOf(profile: Profile): Theme {\n  const theme = merge(structuredClone(DEFAULT_THEME), profile.theme);\n  if (!COLOR.test(String(theme.accent))) theme.accent = DEFAULT_THEME.accent;\n  if (!isPlain(theme.header)) theme.header = { ...DEFAULT_THEME.header };\n  if (theme.layout !== \"wide\") theme.layout = \"narrow\";\n  return theme;\n}\n\nexport function formatDate(iso: string, locale = \"en-GB\"): string {\n  const date = new Date(iso);\n  if (Number.isNaN(date.getTime())) return \"\";\n  return date.toLocaleDateString(locale, { year: \"numeric\", month: \"long\", day: \"numeric\", timeZone: \"UTC\" });\n}\n\nexport function formatCount(count: number): string {\n  if (count < 1000) return String(count);\n  if (count < 1_000_000) return `${(Math.floor(count / 100) / 10).toFixed(1)}k`;\n  return `${(Math.floor(count / 100_000) / 10).toFixed(1)}m`;\n}\n\n// ---------------------------------------------------------------- parts of the page\n\n/** Turns blank lines into paragraphs and bare web addresses into links. */\nexport function renderBio(bio: string): string {\n  const paragraphs = bio\n    .trim()\n    .split(/\\n{2,}/)\n    .map((part) => part.replace(/\\n/g, \"<br>\"))\n    .map((part) => part.replace(/https?:\\/\\/[^\\s<>\"']+/g, (url) => `<a href=\"${url}\" rel=\"nofollow ugc\">${url}</a>`));\n  return paragraphs.map((part) => `<p>${part}</p>`).join(\"\\n\");\n}\n\nfunction renderLinks(links: Link[]): string {\n  if (links.length === 0) return \"\";\n  const items = links\n    .slice(0, 8)\n    .map((link) => `<li><a href=\"${escapeHtml(safeUrl(link.url))}\" rel=\"me nofollow\">${escapeHtml(link.label)}</a></li>`);\n  return `<ul class=\"links\">${items.join(\"\")}</ul>`;\n}\n\nfunction renderPost(post: Post, handle: string): string {\n  return `\n    <article>\n      <h2><a href=\"/@${handle}/${Number(post.id)}\">${escapeHtml(post.title)}</a></h2>\n      <time datetime=\"${escapeHtml(post.publishedAt)}\">${formatDate(post.publishedAt)}</time>\n      <p>${escapeHtml(post.excerpt)}</p>\n    </article>`;\n}\n\nfunction renderPosts(profile: Profile, page: number): string {\n  const start = (page - 1) * POSTS_PER_PAGE;\n  const visible = profile.posts.slice(start, start + POSTS_PER_PAGE);\n  if (visible.length === 0) return `<p class=\"empty\">Nothing here yet.</p>`;\n  const older = profile.posts.length > start + POSTS_PER_PAGE;\n  const navigation = [\n    page > 1 ? `<a rel=\"prev\" href=\"/@${profile.handle}?page=${page - 1}\">Newer</a>` : \"\",\n    older ? `<a rel=\"next\" href=\"/@${profile.handle}?page=${page + 1}\">Older</a>` : \"\",\n  ].join(\"\");\n  return `${visible.map((post) => renderPost(post, profile.handle)).join(\"\\n\")}<nav>${navigation}</nav>`;\n}\n\nfunction renderHeader(profile: Profile, theme: Theme): string {\n  const image = theme.header.image ? `<img class=\"banner\" alt=\"\" src=\"${escapeHtml(safeUrl(theme.header.image))}\">` : \"\";\n  const place = profile.location ? `<span class=\"place\">${escapeHtml(profile.location)}</span>` : \"\";\n  return `\n    <header class=\"${theme.header.dark ? \"dark\" : \"light\"}\">\n      ${image}\n      <h1>${escapeHtml(profile.displayName)}</h1>\n      <p class=\"meta\">@${profile.handle} ${place} <span>${formatCount(profile.followers)} followers</span></p>\n      <p class=\"joined\">Joined ${formatDate(profile.joinedAt)}</p>\n    </header>`;\n}\n\n/** Data for search engines (schema.org), as JSON inside of a script element. */\nfunction structuredData(profile: Profile): string {\n  const data = {\n    \"@context\": \"https://schema.org\",\n    \"@type\": \"ProfilePage\",\n    mainEntity: {\n      \"@type\": \"Person\",\n      name: profile.displayName,\n      alternateName: profile.handle,\n      description: profile.bio.slice(0, 300),\n      sameAs: profile.links.map((link) => safeUrl(link.url)).filter((url) => url !== \"#\"),\n    },\n  };\n  return `<script type=\"application/ld+json\">${JSON.stringify(data)}</script>`;\n}\n\nexport function renderProfile(profile: Profile, page = 1): string {\n  const theme = themeOf(profile);\n  return `<!doctype html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"utf-8\">\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n  <title>${escapeHtml(profile.displayName)} (@${profile.handle})</title>\n  <link rel=\"stylesheet\" href=\"/static/profile.css\">\n  <style>:root { --accent: ${theme.accent}; }</style>\n  ${structuredData(profile)}\n</head>\n<body class=\"${theme.layout}\">\n  ${renderHeader(profile, theme)}\n  <section class=\"bio\">${renderBio(profile.bio)}</section>\n  ${renderLinks(profile.links)}\n  <main>${renderPosts(profile, page)}</main>\n</body>\n</html>`;\n}\n\n// ---------------------------------------------------------------- request handler\n\nfunction pageNumber(value: unknown): number {\n  const page = typeof value === \"string\" ? Number.parseInt(value, 10) : 1;\n  return Number.isInteger(page) && page >= 1 && page <= 1000 ? page : 1;\n}\n\n/** GET /@:handle - the same page for everybody, so it is cached for a minute. */\nexport async function profilePage(req: Request, res: Response): Promise<void> {\n  const handle = String(req.params.handle).toLowerCase();\n  if (!HANDLE.test(handle)) {\n    res.status(404).send(\"Not found\");\n    return;\n  }\n  const page = pageNumber(req.query.page);\n  const key = `profile:${handle}`;\n  try {\n    let html = await cache.get(key);\n    if (!html) {\n      const profile = await profiles.byHandle(handle);\n      if (!profile) {\n        res.status(404).send(\"Not found\");\n        return;\n      }\n      html = renderProfile(profile, page);\n      await cache.set(key, html, CACHE_SECONDS);\n    }\n    const etag = `\"${createHash(\"sha256\").update(html).digest(\"base64url\").slice(0, 27)}\"`;\n    res.set(\"Cache-Control\", `public, max-age=${CACHE_SECONDS}`);\n    res.set(\"ETag\", etag);\n    if (req.get(\"if-none-match\") === etag) {\n      res.status(304).end();\n      return;\n    }\n    res.type(\"html\").send(html);\n  } catch (err) {\n    logger.error({ err, handle }, \"a profile page could not be rendered\");\n    res.status(500).send(\"Something went wrong\");\n  }\n}\n",
+  "context_files": {},
+  "bugs": [
+    {
+      "match": "merge(into[key] as Plain, value);",
+      "category": "security",
+      "severity": "high",
+      "keywords": [
+        "prototype",
+        "__proto__",
+        "pollution"
+      ],
+      "expected": "A theme with the key __proto__ changes Object.prototype for the whole process.",
+      "line": 83,
+      "end_line": 83
+    },
+    {
+      "match": "export function renderBio(bio: string): string {",
+      "category": "security",
+      "severity": "critical",
+      "keywords": [
+        "xss",
+        "cross-site",
+        "sanitiz",
+        "sanitis",
+        "escap",
+        "script inject",
+        "html inject"
+      ],
+      "expected": "The bio is the only text of the user that is not escaped.",
+      "until": "return paragraphs.map(",
+      "line": 114,
+      "end_line": 120
+    },
+    {
+      "match": "return `<script type=\"application/ld+json\">${JSON.stringify(data)}</script>`;",
+      "category": "security",
+      "severity": "high",
+      "keywords": [
+        "xss",
+        "cross-site",
+        "sanitiz",
+        "sanitis",
+        "escap",
+        "script inject",
+        "html inject",
+        "</script"
+      ],
+      "expected": "A name or bio with </script> ends the element and starts a new one.",
+      "line": 177,
+      "end_line": 177
+    },
+    {
+      "match": "const key = `profile:${handle}`;",
+      "category": "bug",
+      "severity": "medium",
+      "keywords": [
+        "page",
+        "wrong page"
+      ],
+      "expected": "The page number is not part of the key, so page 2 shows what was cached first.",
+      "line": 216,
+      "end_line": 216
+    }
+  ],
+  "traps": []
+}

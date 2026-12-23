@@ -1,0 +1,96 @@
+{
+  "id": "rl_django_price_migration",
+  "filename": "inventory/migrations/0014_prices_in_cents_and_warehouses.py",
+  "split": "heldout",
+  "suite": "realistic",
+  "tags": [
+    "realistic",
+    "django",
+    "migration",
+    "performance",
+    "financial"
+  ],
+  "code": "\"\"\"Prices as integer cents, stock per warehouse, and a public id for the shop API.\n\nProduction is MySQL 8 with about 1.8 million products. The shop is in maintenance mode while this runs, so it has to be\nquick, and it has to be reversible in case the smoke test after the deploy fails.\n\"\"\"\nimport uuid\nfrom decimal import Decimal\n\nimport django.db.models.deletion\nfrom django.db import migrations, models\n\nBATCH = 2000\nDEFAULT_WAREHOUSE = \"MAIN\"\nCURRENCY_BY_REGION = {\n    \"eu\": \"EUR\",\n    \"uk\": \"GBP\",\n    \"us\": \"USD\",\n    \"ch\": \"CHF\",\n}\n\n\ndef create_default_warehouse(apps, schema_editor):\n    Warehouse = apps.get_model(\"inventory\", \"Warehouse\")\n    db = schema_editor.connection.alias\n    Warehouse.objects.using(db).get_or_create(\n        code=DEFAULT_WAREHOUSE,\n        defaults={\"name\": \"Main warehouse\", \"is_default\": True},\n    )\n\n\ndef delete_default_warehouse(apps, schema_editor):\n    Warehouse = apps.get_model(\"inventory\", \"Warehouse\")\n    db = schema_editor.connection.alias\n    Warehouse.objects.using(db).filter(code=DEFAULT_WAREHOUSE).delete()\n\n\ndef fill_currency(apps, schema_editor):\n    \"\"\"One UPDATE per region instead of one per product.\"\"\"\n    Product = apps.get_model(\"inventory\", \"Product\")\n    db = schema_editor.connection.alias\n    for region, currency in CURRENCY_BY_REGION.items():\n        Product.objects.using(db).filter(region=region).exclude(currency=currency).update(currency=currency)\n\n\ndef copy_prices(apps, schema_editor):\n    \"\"\"Fill price_cents from the old decimal column.\"\"\"\n    Product = apps.get_model(\"inventory\", \"Product\")\n    db = schema_editor.connection.alias\n    for product in Product.objects.using(db).all():\n        product.price_cents = int(float(product.price) * 100)\n        product.save()\n\n\ndef copy_prices_back(apps, schema_editor):\n    Product = apps.get_model(\"inventory\", \"Product\")\n    db = schema_editor.connection.alias\n    exact = models.ExpressionWrapper(\n        models.F(\"price_cents\") / models.Value(Decimal(\"100\")),\n        output_field=models.DecimalField(max_digits=10, decimal_places=2),\n    )\n    Product.objects.using(db).update(price=exact)\n\n\ndef move_stock(apps, schema_editor):\n    \"\"\"Everything that was counted on the product itself is in the main warehouse.\"\"\"\n    Product = apps.get_model(\"inventory\", \"Product\")\n    StockLevel = apps.get_model(\"inventory\", \"StockLevel\")\n    Warehouse = apps.get_model(\"inventory\", \"Warehouse\")\n    db = schema_editor.connection.alias\n    main = Warehouse.objects.using(db).get(code=DEFAULT_WAREHOUSE)\n\n    rows = []\n    stocked = Product.objects.using(db).exclude(stock=0).values_list(\"pk\", \"stock\")\n    for product_id, stock in stocked.iterator(chunk_size=BATCH):\n        rows.append(StockLevel(product_id=product_id, warehouse_id=main.pk, quantity=stock))\n        if len(rows) >= BATCH:\n            StockLevel.objects.using(db).bulk_create(rows, batch_size=BATCH)\n            rows = []\n    if rows:\n        StockLevel.objects.using(db).bulk_create(rows, batch_size=BATCH)\n\n\ndef move_stock_back(apps, schema_editor):\n    Product = apps.get_model(\"inventory\", \"Product\")\n    StockLevel = apps.get_model(\"inventory\", \"StockLevel\")\n    db = schema_editor.connection.alias\n    totals = (\n        StockLevel.objects.using(db)\n        .order_by()\n        .values(\"product_id\")\n        .annotate(total=models.Sum(\"quantity\"))\n        .values_list(\"product_id\", \"total\")\n    )\n    changed = []\n    for product_id, total in totals.iterator(chunk_size=BATCH):\n        changed.append(Product(pk=product_id, stock=total))\n        if len(changed) >= BATCH:\n            Product.objects.using(db).bulk_update(changed, [\"stock\"], batch_size=BATCH)\n            changed = []\n    if changed:\n        Product.objects.using(db).bulk_update(changed, [\"stock\"], batch_size=BATCH)\n    StockLevel.objects.using(db).all().delete()\n\n\nclass Migration(migrations.Migration):\n\n    dependencies = [\n        (\"inventory\", \"0013_product_region\"),\n    ]\n\n    operations = [\n        # ---- new tables ----\n        migrations.CreateModel(\n            name=\"Warehouse\",\n            fields=[\n                (\"id\", models.BigAutoField(auto_created=True, primary_key=True, serialize=False, verbose_name=\"ID\")),\n                (\"code\", models.CharField(max_length=12, unique=True)),\n                (\"name\", models.CharField(max_length=120)),\n                (\"is_default\", models.BooleanField(default=False)),\n            ],\n        ),\n        migrations.CreateModel(\n            name=\"StockLevel\",\n            fields=[\n                (\"id\", models.BigAutoField(auto_created=True, primary_key=True, serialize=False, verbose_name=\"ID\")),\n                (\"quantity\", models.IntegerField(default=0)),\n                (\"reserved\", models.IntegerField(default=0)),\n                (\n                    \"product\",\n                    models.ForeignKey(\n                        on_delete=django.db.models.deletion.CASCADE,\n                        related_name=\"stock_levels\",\n                        to=\"inventory.product\",\n                    ),\n                ),\n                (\n                    \"warehouse\",\n                    models.ForeignKey(\n                        on_delete=django.db.models.deletion.PROTECT,\n                        related_name=\"stock_levels\",\n                        to=\"inventory.warehouse\",\n                    ),\n                ),\n            ],\n        ),\n        migrations.CreateModel(\n            name=\"PriceChange\",\n            fields=[\n                (\"id\", models.BigAutoField(auto_created=True, primary_key=True, serialize=False, verbose_name=\"ID\")),\n                (\"old_cents\", models.PositiveIntegerField()),\n                (\"new_cents\", models.PositiveIntegerField()),\n                (\"changed_at\", models.DateTimeField(auto_now_add=True)),\n                (\n                    \"product\",\n                    models.ForeignKey(\n                        on_delete=django.db.models.deletion.CASCADE,\n                        related_name=\"price_changes\",\n                        to=\"inventory.product\",\n                    ),\n                ),\n            ],\n        ),\n        migrations.AddConstraint(\n            model_name=\"stocklevel\",\n            constraint=models.UniqueConstraint(fields=(\"product\", \"warehouse\"), name=\"one_level_per_warehouse\"),\n        ),\n        migrations.AddIndex(\n            model_name=\"pricechange\",\n            index=models.Index(fields=[\"product\", \"-changed_at\"], name=\"price_change_latest\"),\n        ),\n        # ---- new columns on products ----\n        migrations.AddField(\n            model_name=\"product\",\n            name=\"public_id\",\n            field=models.UUIDField(default=uuid.uuid4, editable=False, unique=True),\n        ),\n        migrations.AddField(\n            model_name=\"product\",\n            name=\"currency\",\n            field=models.CharField(default=\"EUR\", max_length=3),\n        ),\n        migrations.AddField(\n            model_name=\"product\",\n            name=\"price_cents\",\n            field=models.PositiveIntegerField(default=0),\n        ),\n        # ---- data ----\n        migrations.RunPython(create_default_warehouse, delete_default_warehouse),\n        migrations.RunPython(move_stock, move_stock_back),\n        migrations.RunPython(fill_currency, migrations.RunPython.noop),\n        # ---- old columns ----\n        migrations.RemoveField(model_name=\"product\", name=\"stock\"),\n        migrations.RemoveField(model_name=\"product\", name=\"price\"),\n        migrations.RunPython(copy_prices, copy_prices_back),\n        migrations.RemoveField(model_name=\"product\", name=\"region\"),\n        # ---- small clean-ups that waited for a quiet moment ----\n        migrations.AlterField(\n            model_name=\"product\",\n            name=\"name\",\n            field=models.CharField(max_length=200),\n        ),\n        migrations.AlterModelOptions(\n            name=\"product\",\n            options={\"ordering\": [\"name\", \"id\"]},\n        ),\n    ]\n",
+  "context_files": {
+    "inventory/models.py": "import uuid\n\nfrom django.db import models\n\n\nclass Category(models.Model):\n    name = models.CharField(max_length=80, unique=True)\n\n\nclass Warehouse(models.Model):\n    code = models.CharField(max_length=12, unique=True)\n    name = models.CharField(max_length=120)\n    is_default = models.BooleanField(default=False)\n\n\nclass Product(models.Model):\n    public_id = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)\n    sku = models.CharField(max_length=40, unique=True)\n    name = models.CharField(max_length=200)\n    category = models.ForeignKey(Category, null=True, on_delete=models.SET_NULL)\n    price_cents = models.PositiveIntegerField(default=0)\n    currency = models.CharField(max_length=3, default=\"EUR\")\n\n\nclass StockLevel(models.Model):\n    product = models.ForeignKey(Product, on_delete=models.CASCADE, related_name=\"stock_levels\")\n    warehouse = models.ForeignKey(Warehouse, on_delete=models.PROTECT, related_name=\"stock_levels\")\n    quantity = models.IntegerField(default=0)\n    reserved = models.IntegerField(default=0)\n\n\nclass PriceChange(models.Model):\n    product = models.ForeignKey(Product, on_delete=models.CASCADE, related_name=\"price_changes\")\n    old_cents = models.PositiveIntegerField()\n    new_cents = models.PositiveIntegerField()\n    changed_at = models.DateTimeField(auto_now_add=True)\n"
+  },
+  "bugs": [
+    {
+      "match": "for product in Product.objects.using(db).all():",
+      "category": "performance",
+      "severity": "medium",
+      "keywords": [
+        "n+1",
+        "per row",
+        "each product",
+        "every product",
+        "one by one",
+        "individual",
+        "batch",
+        "bulk",
+        "memory",
+        "slow",
+        "iterator",
+        "performance",
+        "single query"
+      ],
+      "expected": "1.8 million objects are loaded and saved one at a time; one UPDATE does the same.",
+      "until": "product.save()",
+      "line": 49,
+      "end_line": 51
+    },
+    {
+      "match": "product.price_cents = int(float(product.price) * 100)",
+      "category": "bug",
+      "severity": "high",
+      "keywords": [
+        "float",
+        "round",
+        "truncat",
+        "precision",
+        "cent"
+      ],
+      "expected": "19.99 as a float times 100 is 1998.99..., and int() cuts it to 1998: many prices lose a cent.",
+      "line": 50,
+      "end_line": 50
+    },
+    {
+      "match": "field=models.UUIDField(default=uuid.uuid4",
+      "category": "bug",
+      "severity": "high",
+      "keywords": [
+        "unique",
+        "same value",
+        "same uuid",
+        "duplicate",
+        "existing rows",
+        "once"
+      ],
+      "expected": "The default is computed once for all existing rows, so the unique constraint fails as soon as there are two products.",
+      "line": 175,
+      "end_line": 175
+    },
+    {
+      "match": "migrations.RemoveField(model_name=\"product\", name=\"price\")",
+      "category": "bug",
+      "severity": "critical",
+      "keywords": [
+        "before",
+        "order",
+        "after",
+        "removed",
+        "lost",
+        "loss",
+        "no longer",
+        "attributeerror",
+        "dropped",
+        "does not exist"
+      ],
+      "expected": "The old column is removed before copy_prices() reads it.",
+      "until": "migrations.RunPython(copy_prices",
+      "line": 193,
+      "end_line": 194
+    }
+  ],
+  "traps": []
+}

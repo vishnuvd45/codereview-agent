@@ -1,0 +1,109 @@
+{
+  "id": "rl_ts_invoice_routes",
+  "filename": "src/routes/invoices.ts",
+  "split": "heldout",
+  "suite": "realistic",
+  "tags": [
+    "realistic",
+    "express",
+    "sql",
+    "auth",
+    "financial",
+    "multi-file"
+  ],
+  "code": "/** /api/invoices: overview, details, changes, sending and payments of the invoices of one tenant. */\nimport { Router } from \"express\";\nimport type { NextFunction, Request, Response } from \"express\";\n\nimport { db } from \"../store/db\";\nimport { findInvoice, findTenantInvoice, updateInvoice, writeAudit } from \"../store/invoices\";\nimport type { Invoice } from \"../store/invoices\";\nimport { mailQueue } from \"../jobs/mail\";\nimport { requireAccountant, requireLogin } from \"../middleware/auth\";\nimport { renderPdf } from \"../pdf\";\n\nexport const router = Router();\n\nconst PAGE_SIZE = 50;\nconst STATUSES = [\"draft\", \"sent\", \"paid\", \"void\"] as const;\nconst DATE = /^\\d{4}-\\d{2}-\\d{2}$/;\n\nclass HttpError extends Error {\n  constructor(\n    readonly status: number,\n    message: string,\n  ) {\n    super(message);\n  }\n}\n\ntype Handler = (req: Request, res: Response) => Promise<void>;\n\n/** Express 4 does not wait for promises, so rejected ones are passed on by hand. */\nconst route =\n  (handler: Handler) =>\n  (req: Request, res: Response, next: NextFunction): void => {\n    handler(req, res).catch(next);\n  };\n\nfunction idOf(req: Request): number {\n  const id = Number(req.params.id);\n  if (!Number.isSafeInteger(id) || id < 1) throw new HttpError(404, \"invoice not found\");\n  return id;\n}\n\nfunction found(invoice: Invoice | undefined): Invoice {\n  if (!invoice) throw new HttpError(404, \"invoice not found\");\n  return invoice;\n}\n\nfunction text(value: unknown): string | undefined {\n  return typeof value === \"string\" && value.trim() !== \"\" ? value.trim() : undefined;\n}\n\nfunction publicView(invoice: Invoice) {\n  return {\n    id: invoice.id,\n    number: invoice.number,\n    status: invoice.status,\n    currency: invoice.currency,\n    total: (invoice.total_cents / 100).toFixed(2),\n    dueOn: invoice.due_on,\n    notes: invoice.notes,\n  };\n}\n\nrouter.use(requireLogin);\n\n// ---------------------------------------------------------------- reading\n\nrouter.get(\n  \"/\",\n  route(async (req, res) => {\n    const { tenantId } = req.caller;\n    const page = Math.min(Math.max(Number.parseInt(String(req.query.page ?? \"1\"), 10) || 1, 1), 10_000);\n    const query = db<Invoice>(\"invoices\").where({ tenant_id: tenantId });\n\n    const status = STATUSES.find((s) => s === req.query.status);\n    if (status) query.andWhere({ status });\n\n    const from = text(req.query.from);\n    const to = text(req.query.to);\n    if ((from && !DATE.test(from)) || (to && !DATE.test(to))) throw new HttpError(400, \"dates have the form YYYY-MM-DD\");\n    if (from) query.andWhere(\"due_on\", \">=\", from);\n    if (to) query.andWhere(\"due_on\", \"<=\", to);\n\n    const search = text(req.query.search);\n    if (search) {\n      query.andWhereRaw(`(number ILIKE '%${search}%' OR notes ILIKE '%${search}%')`);\n    }\n\n    const rows = await query\n      .orderBy([{ column: \"due_on\", order: \"desc\" }, { column: \"id\" }])\n      .limit(PAGE_SIZE)\n      .offset((page - 1) * PAGE_SIZE);\n    res.json({ page, invoices: rows.map(publicView) });\n  }),\n);\n\nrouter.get(\n  \"/summary\",\n  route(async (req, res) => {\n    const rows = await db(\"invoices\")\n      .where({ tenant_id: req.caller.tenantId })\n      .whereRaw(\"due_on >= date_trunc('year', now()) - make_interval(years => ?)\", [1])\n      .groupBy(\"status\", \"currency\")\n      .sum({ cents: \"total_cents\" })\n      .count({ invoices: \"id\" })\n      .select<{ status: string; currency: string; cents: string; invoices: string }[]>(\"status\", \"currency\");\n    res.json(\n      rows.map((row) => ({\n        status: row.status,\n        currency: row.currency,\n        invoices: Number(row.invoices),\n        total: (Number(row.cents) / 100).toFixed(2),\n      })),\n    );\n  }),\n);\n\nrouter.get(\n  \"/:id\",\n  route(async (req, res) => {\n    const invoice = found(await findTenantInvoice(req.caller.tenantId, idOf(req)));\n    res.json(publicView(invoice));\n  }),\n);\n\nrouter.get(\n  \"/:id/pdf\",\n  route(async (req, res) => {\n    const invoice = found(await findInvoice(idOf(req)));\n    const pdf = await renderPdf(invoice);\n    res.set(\"Content-Type\", \"application/pdf\");\n    res.set(\"Content-Disposition\", `attachment; filename=\"invoice-${invoice.id}.pdf\"`);\n    res.set(\"Cache-Control\", \"private, no-store\");\n    res.send(pdf);\n  }),\n);\n\n// ---------------------------------------------------------------- changing\n\nrouter.patch(\n  \"/:id\",\n  route(async (req, res) => {\n    const { tenantId, userId } = req.caller;\n    const id = idOf(req);\n    const invoice = found(await findTenantInvoice(tenantId, id));\n    if (invoice.status !== \"draft\" || invoice.approved_by !== null) throw new HttpError(409, \"only open drafts can be changed\");\n    if (typeof req.body !== \"object\" || req.body === null) throw new HttpError(400, \"a JSON object is needed\");\n\n    const changes: Partial<Invoice> = { ...invoice, ...req.body };\n    await updateInvoice(tenantId, id, changes);\n    await writeAudit({ tenantId, userId, action: \"invoice.changed\", invoiceId: id });\n    res.json(publicView(found(await findTenantInvoice(tenantId, id))));\n  }),\n);\n\nrouter.post(\n  \"/:id/approve\",\n  requireAccountant,\n  route(async (req, res) => {\n    const { tenantId, userId } = req.caller;\n    const id = idOf(req);\n    await db.transaction(async (trx) => {\n      const changed = await trx<Invoice>(\"invoices\")\n        .where({ id, tenant_id: tenantId, status: \"draft\", approved_by: null })\n        .update({ approved_by: userId });\n      if (changed === 0) throw new HttpError(409, \"this invoice cannot be approved\");\n      await writeAudit({ tenantId, userId, action: \"invoice.approved\", invoiceId: id }, trx);\n    });\n    res.status(204).end();\n  }),\n);\n\n/** Marks an approved draft as sent and lets the mail job deliver it. */\nrouter.post(\n  \"/:id/send\",\n  requireAccountant,\n  route(async (req, res) => {\n    const { tenantId, userId } = req.caller;\n    const id = idOf(req);\n    await db.transaction(async (trx) => {\n      const changed = await trx<Invoice>(\"invoices\")\n        .where({ id, tenant_id: tenantId, status: \"draft\" })\n        .whereNotNull(\"approved_by\")\n        .update({ status: \"sent\" });\n      if (changed === 0) throw new HttpError(409, \"only approved drafts can be sent\");\n      await writeAudit({ tenantId, userId, action: \"invoice.sent\", invoiceId: id }, trx);\n    });\n    await mailQueue.add({ kind: \"invoice\", tenantId, invoiceId: id });\n    res.status(202).json({ status: \"sent\" });\n  }),\n);\n\n/** Records a payment. The invoice is closed when the payments reach its total. */\nrouter.post(\n  \"/:id/payments\",\n  requireAccountant,\n  route(async (req, res) => {\n    const { tenantId, userId } = req.caller;\n    const id = idOf(req);\n    const cents = Number(req.body?.amountCents);\n    const reference = text(req.body?.reference);\n    if (!Number.isSafeInteger(cents) || cents <= 0 || !reference || reference.length > 100) {\n      throw new HttpError(400, \"amountCents and reference are needed\");\n    }\n    const closed = await db.transaction(async (trx) => {\n      const invoice = found(\n        await trx<Invoice>(\"invoices\").where({ id, tenant_id: tenantId, status: \"sent\" }).forUpdate().first(),\n      );\n      trx(\"payments\").insert({ invoice_id: id, amount_cents: cents, reference, created_by: userId });\n      const row = await trx(\"payments\").where({ invoice_id: id }).sum({ paid: \"amount_cents\" }).first();\n      const isPaid = Number(row?.paid ?? 0) >= invoice.total_cents;\n      if (isPaid) await updateInvoice(tenantId, id, { status: \"paid\" }, trx);\n      await writeAudit({ tenantId, userId, action: \"invoice.payment\", invoiceId: id }, trx);\n      return isPaid;\n    });\n    res.status(201).json({ closed });\n  }),\n);\n\nrouter.post(\n  \"/:id/void\",\n  requireAccountant,\n  route(async (req, res) => {\n    const { tenantId, userId } = req.caller;\n    const id = idOf(req);\n    await db.transaction(async (trx) => {\n      const changed = await trx<Invoice>(\"invoices\")\n        .where({ id, tenant_id: tenantId })\n        .whereIn(\"status\", [\"draft\", \"sent\"])\n        .whereNotExists(trx(\"payments\").where({ invoice_id: id }))\n        .update({ status: \"void\" });\n      if (changed === 0) throw new HttpError(409, \"this invoice cannot be voided\");\n      await writeAudit({ tenantId, userId, action: \"invoice.voided\", invoiceId: id }, trx);\n    });\n    res.status(204).end();\n  }),\n);\n\nrouter.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {\n  if (err instanceof HttpError && !res.headersSent) {\n    res.status(err.status).json({ error: err.message });\n    return;\n  }\n  next(err);\n});\n",
+  "context_files": {
+    "src/store/invoices.ts": "import type { Knex } from \"knex\";\n\nimport { db } from \"./db\";\n\nexport interface Invoice {\n  id: number;\n  tenant_id: number;\n  customer_id: number;\n  number: string;\n  status: \"draft\" | \"sent\" | \"paid\" | \"void\";\n  currency: string;\n  total_cents: number;\n  approved_by: number | null;\n  notes: string;\n  due_on: string;\n}\n\n/** Loads one invoice by its id. Callers check that it belongs to the right tenant. */\nexport async function findInvoice(id: number, trx: Knex = db): Promise<Invoice | undefined> {\n  return trx<Invoice>(\"invoices\").where({ id }).first();\n}\n\n/** Loads one invoice of a tenant. */\nexport async function findTenantInvoice(tenantId: number, id: number, trx: Knex = db): Promise<Invoice | undefined> {\n  return trx<Invoice>(\"invoices\").where({ id, tenant_id: tenantId }).first();\n}\n\n/** Writes the given columns. */\nexport async function updateInvoice(tenantId: number, id: number, changes: Partial<Invoice>, trx: Knex = db): Promise<number> {\n  return trx<Invoice>(\"invoices\").where({ id, tenant_id: tenantId }).update(changes);\n}\n\nexport async function writeAudit(\n  entry: { tenantId: number; userId: number; action: string; invoiceId: number },\n  trx: Knex = db,\n): Promise<void> {\n  await trx(\"audit_log\").insert({\n    tenant_id: entry.tenantId,\n    user_id: entry.userId,\n    action: entry.action,\n    invoice_id: entry.invoiceId,\n    at: trx.fn.now(),\n  });\n}\n",
+    "src/middleware/auth.ts": "import type { NextFunction, Request, Response } from \"express\";\n\nimport { sessions } from \"../store/sessions\";\n\nexport interface Caller {\n  userId: number;\n  tenantId: number;\n  role: \"member\" | \"accountant\" | \"admin\";\n}\n\ndeclare module \"express-serve-static-core\" {\n  interface Request {\n    caller: Caller;\n  }\n}\n\n/** Sets req.caller from the session cookie. It says who is calling, not what the caller may see. */\nexport async function requireLogin(req: Request, res: Response, next: NextFunction): Promise<void> {\n  try {\n    const caller = await sessions.fromCookie(req.headers.cookie);\n    if (!caller) {\n      res.status(401).json({ error: \"please log in\" });\n      return;\n    }\n    req.caller = caller;\n    next();\n  } catch (err) {\n    next(err);\n  }\n}\n\nexport function requireAccountant(req: Request, res: Response, next: NextFunction): void {\n  if (req.caller.role === \"member\") {\n    res.status(403).json({ error: \"only accountants can do this\" });\n    return;\n  }\n  next();\n}\n"
+  },
+  "bugs": [
+    {
+      "match": "query.andWhereRaw(`(number ILIKE",
+      "category": "security",
+      "severity": "critical",
+      "keywords": [
+        "sql",
+        "inject"
+      ],
+      "expected": "The search text is put into the SQL text; the query is not limited to the tenant any more.",
+      "line": 85,
+      "end_line": 85
+    },
+    {
+      "match": "const invoice = found(await findInvoice(idOf(req)));",
+      "category": "security",
+      "severity": "high",
+      "keywords": [
+        "authoriz",
+        "authoris",
+        "permission",
+        "owner",
+        "idor",
+        "access control",
+        "access check",
+        "belong",
+        "other user",
+        "another user",
+        "any user",
+        "any authenticated",
+        "any logged",
+        "membership",
+        "privilege",
+        "unauthori",
+        "tenant"
+      ],
+      "expected": "findInvoice() does not look at the tenant (its comment says so): every invoice can be read as a PDF.",
+      "line": 128,
+      "end_line": 128
+    },
+    {
+      "match": "const changes: Partial<Invoice> = { ...invoice, ...req.body };",
+      "category": "security",
+      "severity": "high",
+      "keywords": [
+        "mass assignment",
+        "mass-assignment",
+        "whitelist",
+        "allowlist",
+        "allow-list",
+        "arbitrary",
+        "any field",
+        "any column",
+        "approved_by",
+        "tenant_id",
+        "overwrite",
+        "status",
+        "overpost"
+      ],
+      "expected": "The caller can set every column: approve an invoice, change its total or move it to another tenant.",
+      "line": 148,
+      "end_line": 148
+    },
+    {
+      "match": "trx(\"payments\").insert({ invoice_id: id",
+      "category": "bug",
+      "severity": "high",
+      "keywords": [
+        "await",
+        "never executed",
+        "not executed",
+        "never run"
+      ],
+      "expected": "Without await knex never sends the query, so the payment is not stored.",
+      "line": 208,
+      "end_line": 208
+    }
+  ],
+  "traps": [
+    {
+      "match": ".whereRaw(\"due_on >= date_trunc",
+      "keywords": [
+        "sql",
+        "inject"
+      ],
+      "why": "a constant text with a bound value",
+      "line": 101,
+      "end_line": 101
+    }
+  ]
+}

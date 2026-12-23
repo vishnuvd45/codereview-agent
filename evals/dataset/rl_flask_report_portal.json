@@ -1,0 +1,87 @@
+{
+  "id": "rl_flask_report_portal",
+  "filename": "portal/reports.py",
+  "split": "heldout",
+  "suite": "realistic",
+  "tags": [
+    "realistic",
+    "flask",
+    "deserialization",
+    "ssrf",
+    "template",
+    "redirect"
+  ],
+  "code": "\"\"\"Report portal: saved reports, scheduled exports and the import of report bundles from other installations.\n\nThe app factory switches on Flask-WTF's CSRFProtect for every form and limits logins per address.\n\"\"\"\nimport base64\nimport csv\nimport io\nimport ipaddress\nimport json\nimport logging\nimport pickle\nimport re\nimport socket\nfrom datetime import datetime, timezone\nfrom functools import wraps\nfrom urllib.parse import urlparse\n\nimport requests\nfrom flask import (\n    Blueprint,\n    Response,\n    abort,\n    current_app,\n    flash,\n    g,\n    jsonify,\n    redirect,\n    render_template,\n    render_template_string,\n    request,\n    session,\n    url_for,\n)\n\nfrom portal.db import get_db\nfrom portal.queries import QUERY_TYPES, run_report\n\nlogger = logging.getLogger(__name__)\nbp = Blueprint(\"reports\", __name__, url_prefix=\"/reports\")\n\nMAX_BUNDLE_BYTES = 2 * 1024 * 1024\nMAX_ROWS = 50_000\nWEBHOOK_TIMEOUT = (3.05, 10)\nNAME = re.compile(r\"^[\\w .()-]{1,80}$\")\n\nEMAIL_FOOTER = \"<hr><p>You receive this mail because you follow a report of {{ company }}.</p>\"\n\n\ndef login_required(view):\n    @wraps(view)\n    def wrapped(*args, **kwargs):\n        if g.get(\"user\") is None:\n            return redirect(url_for(\"reports.login\", next=request.path))\n        return view(*args, **kwargs)\n\n    return wrapped\n\n\n@bp.before_app_request\ndef load_user():\n    user_id = session.get(\"user_id\")\n    g.user = None\n    if user_id is not None:\n        g.user = get_db().execute(\n            \"SELECT id, email, team_id, is_admin FROM users WHERE id = ? AND active = 1\", (user_id,)\n        ).fetchone()\n\n\ndef _report_or_404(report_id):\n    \"\"\"A report of the user's own team.\"\"\"\n    row = get_db().execute(\n        \"SELECT * FROM reports WHERE id = ? AND team_id = ?\", (report_id, g.user[\"team_id\"])\n    ).fetchone()\n    if row is None:\n        abort(404)\n    return row\n\n\ndef _valid_definition(definition):\n    \"\"\"The parts of a report definition that the query builder understands, or None.\"\"\"\n    if not isinstance(definition, dict) or definition.get(\"type\") not in QUERY_TYPES:\n        return None\n    columns = definition.get(\"columns\")\n    if not isinstance(columns, list) or not columns or not all(isinstance(c, str) for c in columns):\n        return None\n    if not set(columns) <= set(QUERY_TYPES[definition[\"type\"]].columns):\n        return None\n    days = definition.get(\"days\", 30)\n    if not isinstance(days, int) or isinstance(days, bool) or not 1 <= days <= 730:\n        return None\n    return {\"type\": definition[\"type\"], \"columns\": columns, \"days\": days}\n\n\n# ---------------- login ----------------\n\n\n@bp.route(\"/login\", methods=[\"GET\", \"POST\"])\ndef login():\n    if request.method == \"GET\":\n        return render_template(\"reports/login.html\")\n    email = request.form.get(\"email\", \"\").strip().lower()\n    password = request.form.get(\"password\", \"\")\n    user = current_app.extensions[\"accounts\"].authenticate(email, password)\n    if user is None:\n        flash(\"E-mail address or password is wrong.\")\n        return render_template(\"reports/login.html\"), 401\n    session.clear()\n    session[\"user_id\"] = user.id\n    return redirect(request.args.get(\"next\") or url_for(\"reports.index\"))\n\n\n@bp.route(\"/logout\", methods=[\"POST\"])\ndef logout():\n    session.clear()\n    return redirect(url_for(\"reports.login\"))\n\n\n# ---------------- reports ----------------\n\n\n@bp.route(\"/\")\n@login_required\ndef index():\n    rows = get_db().execute(\n        \"SELECT id, name, updated_at FROM reports WHERE team_id = ? ORDER BY name\", (g.user[\"team_id\"],)\n    ).fetchall()\n    return render_template(\"reports/index.html\", reports=rows)\n\n\n@bp.route(\"/\", methods=[\"POST\"])\n@login_required\ndef create():\n    name = request.form.get(\"name\", \"\").strip()\n    if not NAME.fullmatch(name):\n        flash(\"The name may contain letters, digits, spaces and . ( ) - _\")\n        return redirect(url_for(\"reports.index\"))\n    try:\n        definition = _valid_definition(json.loads(request.form.get(\"definition\", \"\")))\n    except ValueError:\n        definition = None\n    if definition is None:\n        flash(\"The definition is not valid.\")\n        return redirect(url_for(\"reports.index\"))\n    db = get_db()\n    cursor = db.execute(\n        \"INSERT INTO reports (team_id, name, definition, updated_at) VALUES (?, ?, ?, ?)\",\n        (g.user[\"team_id\"], name, json.dumps(definition), datetime.now(timezone.utc).isoformat()),\n    )\n    db.commit()\n    return redirect(url_for(\"reports.show\", report_id=cursor.lastrowid))\n\n\n@bp.route(\"/<int:report_id>\")\n@login_required\ndef show(report_id):\n    report = _report_or_404(report_id)\n    definition = json.loads(report[\"definition\"])\n    rows = run_report(get_db(), g.user[\"team_id\"], definition, limit=200)\n    return render_template(\"reports/show.html\", report=report, columns=definition[\"columns\"], rows=rows)\n\n\n@bp.route(\"/<int:report_id>.csv\")\n@login_required\ndef export_csv(report_id):\n    report = _report_or_404(report_id)\n    definition = json.loads(report[\"definition\"])\n    out = io.StringIO()\n    writer = csv.writer(out)\n    writer.writerow(definition[\"columns\"])\n    for row in run_report(get_db(), g.user[\"team_id\"], definition, limit=MAX_ROWS):\n        # a leading = + - @ would be run as a formula by spreadsheet programs\n        writer.writerow([f\"'{v}\" if isinstance(v, str) and v[:1] in \"=+-@\\t\\r\" and v else v for v in row])\n    headers = {\"Content-Disposition\": f\"attachment; filename=report-{report['id']}.csv\"}\n    return Response(out.getvalue(), mimetype=\"text/csv\", headers=headers)\n\n\n@bp.route(\"/<int:report_id>/delete\", methods=[\"POST\"])\n@login_required\ndef delete(report_id):\n    report = _report_or_404(report_id)\n    db = get_db()\n    db.execute(\"DELETE FROM report_followers WHERE report_id = ?\", (report[\"id\"],))\n    db.execute(\"DELETE FROM reports WHERE id = ?\", (report[\"id\"],))\n    db.commit()\n    flash(\"The report was deleted.\")\n    return redirect(url_for(\"reports.index\"))\n\n\n@bp.route(\"/<int:report_id>/mail-preview\", methods=[\"POST\"])\n@login_required\ndef mail_preview(report_id):\n    \"\"\"Shows what followers will get. The intro text is written by the user in the form.\"\"\"\n    report = _report_or_404(report_id)\n    intro = request.form.get(\"intro\", \"\")[:2000]\n    template = \"<h1>{{ report.name }}</h1><p>\" + intro + \"</p>\" + EMAIL_FOOTER\n    return render_template_string(template, report=report, company=current_app.config[\"COMPANY_NAME\"])\n\n\n# ---------------- bundles ----------------\n\n\n@bp.route(\"/<int:report_id>/bundle\")\n@login_required\ndef export_bundle(report_id):\n    \"\"\"A report as text that can be pasted into another installation.\"\"\"\n    report = _report_or_404(report_id)\n    bundle = {\"version\": 2, \"name\": report[\"name\"], \"definition\": json.loads(report[\"definition\"])}\n    return jsonify(bundle=base64.b64encode(pickle.dumps(bundle)).decode(\"ascii\"))\n\n\n@bp.route(\"/import\", methods=[\"POST\"])\n@login_required\ndef import_bundle():\n    text = request.form.get(\"bundle\", \"\")\n    if not text or len(text) > MAX_BUNDLE_BYTES:\n        abort(400, \"the bundle is empty or too large\")\n    try:\n        bundle = pickle.loads(base64.b64decode(text))\n    except Exception:\n        logger.info(\"user %s sent a bundle that cannot be read\", g.user[\"id\"])\n        abort(400, \"this is not a report bundle\")\n    if not isinstance(bundle, dict) or bundle.get(\"version\") != 2:\n        abort(400, \"this bundle was made by another version\")\n\n    name = str(bundle.get(\"name\", \"\")).strip()\n    definition = _valid_definition(bundle.get(\"definition\"))\n    if definition is None or not NAME.fullmatch(name):\n        abort(400, \"the report in this bundle is not valid\")\n    db = get_db()\n    db.execute(\n        \"INSERT INTO reports (team_id, name, definition, updated_at) VALUES (?, ?, ?, ?)\",\n        (g.user[\"team_id\"], name, json.dumps(definition), datetime.now(timezone.utc).isoformat()),\n    )\n    db.commit()\n    flash(f\"'{name}' was imported.\")\n    return redirect(url_for(\"reports.index\"))\n\n\n# ---------------- webhooks ----------------\n\n\ndef _is_public(host):\n    \"\"\"True when every address of the host is reachable from the internet, so not a machine of our own network.\"\"\"\n    try:\n        found = socket.getaddrinfo(host, None)\n    except socket.gaierror:\n        return False\n    return bool(found) and all(ipaddress.ip_address(item[4][0].split(\"%\")[0]).is_global for item in found)\n\n\n@bp.route(\"/<int:report_id>/webhook\", methods=[\"POST\"])\n@login_required\ndef set_webhook(report_id):\n    report = _report_or_404(report_id)\n    url = request.form.get(\"url\", \"\").strip()\n    parts = urlparse(url)\n    if parts.scheme != \"https\" or not parts.hostname or not _is_public(parts.hostname):\n        abort(400, \"the address must be a public https address\")\n    db = get_db()\n    db.execute(\"UPDATE reports SET webhook_url = ? WHERE id = ?\", (url, report[\"id\"]))\n    db.commit()\n    return redirect(url_for(\"reports.show\", report_id=report[\"id\"]))\n\n\n@bp.route(\"/webhook-test\", methods=[\"POST\"])\n@login_required\ndef test_webhook():\n    \"\"\"Send a sample to an address before it is saved, and show the answer in the dialog.\"\"\"\n    url = request.form.get(\"url\", \"\").strip()\n    sample = {\"event\": \"report.ready\", \"report\": \"Sample\", \"rows\": 3}\n    try:\n        answer = requests.post(url, json=sample, timeout=WEBHOOK_TIMEOUT)\n    except requests.RequestException as exc:\n        return jsonify(ok=False, error=type(exc).__name__), 502\n    return jsonify(ok=answer.ok, status=answer.status_code, body=answer.text[:2000])\n",
+  "context_files": {},
+  "bugs": [
+    {
+      "match": "return redirect(request.args.get(\"next\")",
+      "category": "security",
+      "severity": "medium",
+      "keywords": [
+        "open redirect",
+        "redirect to",
+        "arbitrary",
+        "external",
+        "phishing",
+        "unvalidated",
+        "untrusted",
+        "validat"
+      ],
+      "expected": "`next` may be any address, so a login link can lead to another site.",
+      "line": 109,
+      "end_line": 109
+    },
+    {
+      "match": "template = \"<h1>{{ report.name }}</h1><p>\" + intro",
+      "category": "security",
+      "severity": "critical",
+      "keywords": [
+        "template",
+        "ssti",
+        "xss",
+        "cross-site",
+        "sanitiz",
+        "sanitis",
+        "escap",
+        "script inject",
+        "html inject"
+      ],
+      "expected": "The text of the user becomes part of the Jinja template and is run on the server.",
+      "until": "return render_template_string(",
+      "line": 195,
+      "end_line": 196
+    },
+    {
+      "match": "bundle = pickle.loads(base64.b64decode(text))",
+      "category": "security",
+      "severity": "critical",
+      "keywords": [
+        "pickle",
+        "deserializ",
+        "deserialis"
+      ],
+      "expected": "Unpickling text from a form runs any code in it.",
+      "line": 218,
+      "end_line": 218
+    },
+    {
+      "match": "answer = requests.post(url, json=sample",
+      "category": "security",
+      "severity": "high",
+      "keywords": [
+        "ssrf",
+        "server-side request",
+        "internal",
+        "_is_public",
+        "arbitrary url",
+        "any url",
+        "validat"
+      ],
+      "expected": "The address is not checked as in set_webhook(), and the answer is shown: internal services can be read.",
+      "line": 272,
+      "end_line": 272
+    }
+  ],
+  "traps": []
+}

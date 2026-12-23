@@ -1,0 +1,130 @@
+{
+  "id": "rl_drf_project_members",
+  "filename": "projects/api.py",
+  "split": "heldout",
+  "suite": "realistic",
+  "tags": [
+    "realistic",
+    "django",
+    "drf",
+    "auth",
+    "multi-file"
+  ],
+  "code": "\"\"\"REST API of the project tracker.\"\"\"\nfrom django.contrib.auth import get_user_model\nfrom django.db import IntegrityError, transaction\nfrom django.db.models import Count, Q\nfrom django.shortcuts import get_object_or_404\nfrom django.utils import timezone\nfrom django.utils.dateparse import parse_date\nfrom rest_framework import mixins, status, viewsets\nfrom rest_framework.decorators import action\nfrom rest_framework.exceptions import PermissionDenied, ValidationError\nfrom rest_framework.pagination import PageNumberPagination\nfrom rest_framework.response import Response\n\nfrom projects.models import Activity, Comment, Membership, Project, Task\nfrom projects.permissions import IsProjectMember, IsProjectOwner\nfrom projects.serializers import CommentSerializer, MembershipSerializer, ProjectSerializer, TaskSerializer\n\nUser = get_user_model()\nOPEN_STATES = [Task.State.TODO, Task.State.DOING]\nMAX_BULK = 100\n\n\nclass Pages(PageNumberPagination):\n    page_size = 50\n    page_size_query_param = \"page_size\"\n    max_page_size = 200\n\n\ndef projects_of(user):\n    return Project.objects.filter(memberships__user=user)\n\n\ndef _record(project, actor, verb, target=\"\"):\n    Activity.objects.create(project=project, actor=actor, verb=verb, target=str(target)[:200])\n\n\nclass ProjectViewSet(viewsets.ModelViewSet):\n    \"\"\"Projects of the current user.\"\"\"\n\n    serializer_class = ProjectSerializer\n    permission_classes = [IsProjectMember]\n    pagination_class = Pages\n\n    def get_queryset(self):\n        return (\n            projects_of(self.request.user)\n            .annotate(open_tasks=Count(\"tasks\", filter=Q(tasks__state__in=OPEN_STATES), distinct=True))\n            .order_by(\"name\", \"id\")\n        )\n\n    def get_permissions(self):\n        if self.action == \"destroy\":\n            return [IsProjectOwner()]\n        return super().get_permissions()\n\n    @transaction.atomic\n    def perform_create(self, serializer):\n        project = serializer.save()\n        Membership.objects.create(project=project, user=self.request.user, role=Membership.Role.OWNER)\n        _record(project, self.request.user, \"created the project\")\n\n    def perform_update(self, serializer):\n        project = serializer.save()\n        _record(project, self.request.user, \"changed the project\")\n\n    @action(detail=True, methods=[\"get\"])\n    def activity(self, request, pk=None):\n        project = self.get_object()\n        rows = project.activities.select_related(\"actor\").order_by(\"-created_at\")[:100]\n        return Response(\n            [{\"actor\": a.actor.username, \"verb\": a.verb, \"target\": a.target, \"at\": a.created_at} for a in rows]\n        )\n\n    @action(detail=True, methods=[\"get\"])\n    def statistics(self, request, pk=None):\n        \"\"\"Numbers for the chart on the project page.\"\"\"\n        project = get_object_or_404(Project, pk=pk)\n        by_state = project.tasks.values(\"state\").annotate(count=Count(\"id\")).order_by(\"state\")\n        overdue = project.tasks.filter(state__in=OPEN_STATES, due_on__lt=timezone.localdate())\n        return Response(\n            {\n                \"name\": project.name,\n                \"states\": {row[\"state\"]: row[\"count\"] for row in by_state},\n                \"overdue\": list(overdue.order_by(\"due_on\").values(\"id\", \"title\", \"due_on\", \"assignee__email\")[:50]),\n            }\n        )\n\n    @action(detail=True, methods=[\"post\"], permission_classes=[IsProjectOwner])\n    def archive(self, request, pk=None):\n        project = Project.objects.filter(pk=pk).first()\n        if project is None:\n            return Response(status=status.HTTP_404_NOT_FOUND)\n        project.archived = True\n        project.save(update_fields=[\"archived\"])\n        _record(project, request.user, \"archived the project\")\n        return Response(ProjectSerializer(project).data)\n\n    @action(detail=True, methods=[\"post\"])\n    def leave(self, request, pk=None):\n        with transaction.atomic():\n            project = get_object_or_404(projects_of(request.user).select_for_update(of=(\"self\",)), pk=pk)\n            membership = project.memberships.get(user=request.user)\n            owners = project.memberships.filter(role=Membership.Role.OWNER)\n            if membership.role == Membership.Role.OWNER and owners.count() == 1:\n                raise ValidationError(\"Name another owner before you leave.\")\n            membership.delete()\n            _record(project, request.user, \"left the project\")\n        return Response(status=status.HTTP_204_NO_CONTENT)\n\n\nclass MembershipViewSet(\n    mixins.ListModelMixin, mixins.CreateModelMixin, mixins.UpdateModelMixin, mixins.DestroyModelMixin, viewsets.GenericViewSet\n):\n    \"\"\"/projects/{project_pk}/members/ - everybody sees the list, only owners change it.\"\"\"\n\n    serializer_class = MembershipSerializer\n    permission_classes = [IsProjectOwner]\n    http_method_names = [\"get\", \"post\", \"patch\", \"delete\", \"head\", \"options\"]\n\n    def get_project(self):\n        return get_object_or_404(projects_of(self.request.user), pk=self.kwargs[\"project_pk\"])\n\n    def get_queryset(self):\n        return self.get_project().memberships.select_related(\"user\").order_by(\"user__username\")\n\n    def perform_create(self, serializer):\n        \"\"\"Adds a user, or answers 400 when the user already is a member.\"\"\"\n        project = self.get_project()\n        try:\n            with transaction.atomic():\n                membership = serializer.save(project=project)\n        except IntegrityError as exc:\n            raise ValidationError(\"This user already is a member.\") from exc\n        _record(project, self.request.user, \"added\", membership.user.username)\n\n    @transaction.atomic\n    def perform_update(self, serializer):\n        self._keep_an_owner(serializer.instance, serializer.validated_data.get(\"role\"))\n        membership = serializer.save(user=serializer.instance.user)\n        _record(membership.project, self.request.user, f\"made {membership.role}\", membership.user.username)\n\n    @transaction.atomic\n    def perform_destroy(self, instance):\n        self._keep_an_owner(instance, None)\n        project, name = instance.project, instance.user.username\n        instance.delete()\n        _record(project, self.request.user, \"removed\", name)\n\n    @staticmethod\n    def _keep_an_owner(membership, new_role):\n        if membership.role != Membership.Role.OWNER or new_role == Membership.Role.OWNER:\n            return\n        Project.objects.select_for_update().get(pk=membership.project_id)\n        if not membership.project.memberships.filter(role=Membership.Role.OWNER).exclude(pk=membership.pk).exists():\n            raise ValidationError(\"A project needs at least one owner.\")\n\n\nclass TaskViewSet(viewsets.ModelViewSet):\n    \"\"\"/tasks/?project=1&state=todo&due_before=2026-05-01\"\"\"\n\n    serializer_class = TaskSerializer\n    permission_classes = [IsProjectMember]\n    pagination_class = Pages\n\n    def get_queryset(self):\n        tasks = Task.objects.filter(project__memberships__user=self.request.user).select_related(\"project\", \"assignee\")\n        params = self.request.query_params\n        if params.get(\"project\", \"\").isdecimal():\n            tasks = tasks.filter(project_id=int(params[\"project\"]))\n        if params.get(\"state\") in Task.State.values:\n            tasks = tasks.filter(state=params[\"state\"])\n        if params.get(\"due_before\"):\n            try:\n                day = parse_date(params[\"due_before\"])\n            except ValueError:\n                day = None\n            if day is None:\n                raise ValidationError({\"due_before\": \"Use the form YYYY-MM-DD.\"})\n            tasks = tasks.filter(due_on__lt=day)\n        return tasks.order_by(\"due_on\", \"id\")\n\n    def _check_target(self, project, assignee):\n        \"\"\"Tasks can only be put into projects the user may write to, and given to members.\"\"\"\n        writers = [Membership.Role.EDITOR, Membership.Role.OWNER]\n        if not project.memberships.filter(user=self.request.user, role__in=writers).exists():\n            raise PermissionDenied(\"You cannot write to this project.\")\n        if assignee is not None and not project.memberships.filter(user=assignee).exists():\n            raise ValidationError({\"assignee\": \"This user is not a member of the project.\"})\n\n    def perform_create(self, serializer):\n        data = serializer.validated_data\n        self._check_target(data[\"project\"], data.get(\"assignee\"))\n        task = serializer.save()\n        _record(task.project, self.request.user, \"created\", task.title)\n\n    def perform_update(self, serializer):\n        data, task = serializer.validated_data, serializer.instance\n        self._check_target(data.get(\"project\", task.project), data.get(\"assignee\", task.assignee))\n        task = serializer.save()\n        _record(task.project, self.request.user, \"changed\", task.title)\n\n    @action(detail=True, methods=[\"get\", \"post\"])\n    def comments(self, request, pk=None):\n        task = self.get_object()\n        if request.method == \"POST\":\n            serializer = CommentSerializer(data=request.data)\n            serializer.is_valid(raise_exception=True)\n            serializer.save(task=task, author=request.user)\n            return Response(serializer.data, status=status.HTTP_201_CREATED)\n        rows = Comment.objects.filter(task=task).select_related(\"author\").order_by(\"created_at\")\n        return Response(CommentSerializer(rows, many=True).data)\n\n    @action(detail=False, methods=[\"post\"])\n    def bulk_close(self, request):\n        \"\"\"Close many tasks at once: {\"ids\": [1, 2, 3]}\"\"\"\n        ids = request.data.get(\"ids\")\n        if not isinstance(ids, list) or not ids or len(ids) > MAX_BULK or not all(type(i) is int for i in ids):\n            raise ValidationError({\"ids\": f\"A list of 1 to {MAX_BULK} task numbers is needed.\"})\n        closed = Task.objects.filter(pk__in=ids, state__in=OPEN_STATES).update(\n            state=Task.State.DONE, updated_at=timezone.now()\n        )\n        return Response({\"closed\": closed})\n",
+  "context_files": {
+    "projects/permissions.py": "\"\"\"Permissions of the project API.\"\"\"\nfrom rest_framework.permissions import SAFE_METHODS, BasePermission\n\nfrom projects.models import Membership\n\n\nclass IsProjectMember(BasePermission):\n    \"\"\"Members may read, editors and owners may write.\n\n    The project is only known once the object has been loaded, so the real check is made per object:\n    generic views do that in get_object().\n    \"\"\"\n\n    message = \"You are not a member of this project.\"\n\n    def has_permission(self, request, view):\n        return bool(request.user and request.user.is_authenticated)\n\n    def has_object_permission(self, request, view, obj):\n        project = getattr(obj, \"project\", obj)\n        membership = Membership.objects.filter(project=project, user=request.user).first()\n        if membership is None:\n            return False\n        return request.method in SAFE_METHODS or membership.role in (Membership.Role.EDITOR, Membership.Role.OWNER)\n\n\nclass IsProjectOwner(IsProjectMember):\n    message = \"Only the owner of the project can do this.\"\n\n    def has_object_permission(self, request, view, obj):\n        project = getattr(obj, \"project\", obj)\n        return Membership.objects.filter(project=project, user=request.user, role=Membership.Role.OWNER).exists()\n",
+    "projects/serializers.py": "from rest_framework import serializers\n\nfrom projects.models import Comment, Membership, Project, Task\n\n\nclass ProjectSerializer(serializers.ModelSerializer):\n    open_tasks = serializers.IntegerField(read_only=True)\n\n    class Meta:\n        model = Project\n        fields = [\"id\", \"name\", \"description\", \"archived\", \"created_at\", \"open_tasks\"]\n        read_only_fields = [\"archived\", \"created_at\"]\n\n\nclass MembershipSerializer(serializers.ModelSerializer):\n    username = serializers.CharField(source=\"user.username\", read_only=True)\n\n    class Meta:\n        model = Membership\n        fields = [\"id\", \"user\", \"username\", \"role\", \"joined_at\"]\n        read_only_fields = [\"joined_at\"]\n\n\nclass TaskSerializer(serializers.ModelSerializer):\n    class Meta:\n        model = Task\n        fields = [\"id\", \"project\", \"title\", \"body\", \"state\", \"assignee\", \"due_on\", \"updated_at\"]\n        read_only_fields = [\"updated_at\"]\n\n\nclass CommentSerializer(serializers.ModelSerializer):\n    author = serializers.CharField(source=\"author.username\", read_only=True)\n\n    class Meta:\n        model = Comment\n        fields = [\"id\", \"author\", \"text\", \"created_at\"]\n        read_only_fields = [\"created_at\"]\n"
+  },
+  "bugs": [
+    {
+      "match": "project = get_object_or_404(Project, pk=pk)",
+      "category": "security",
+      "severity": "high",
+      "keywords": [
+        "authoriz",
+        "authoris",
+        "permission",
+        "owner",
+        "idor",
+        "access control",
+        "access check",
+        "belong",
+        "other user",
+        "another user",
+        "any user",
+        "any authenticated",
+        "any logged",
+        "membership",
+        "privilege",
+        "unauthori"
+      ],
+      "expected": "IsProjectMember only checks the object in get_object(), which is not called here: everybody with a login reads the numbers and addresses of every project.",
+      "line": 77,
+      "end_line": 77
+    },
+    {
+      "match": "def archive(self, request, pk=None):",
+      "category": "security",
+      "severity": "high",
+      "keywords": [
+        "authoriz",
+        "authoris",
+        "permission",
+        "owner",
+        "idor",
+        "access control",
+        "access check",
+        "belong",
+        "other user",
+        "another user",
+        "any user",
+        "any authenticated",
+        "any logged",
+        "membership",
+        "privilege",
+        "unauthori"
+      ],
+      "expected": "IsProjectOwner checks the object only in get_object(); the project is loaded by hand, so any user can archive it.",
+      "until": "project.archived = True",
+      "line": 89,
+      "end_line": 93
+    },
+    {
+      "match": "Adds a user, or answers 400",
+      "category": "security",
+      "severity": "high",
+      "keywords": [
+        "authoriz",
+        "authoris",
+        "permission",
+        "owner",
+        "idor",
+        "access control",
+        "access check",
+        "belong",
+        "other user",
+        "another user",
+        "any user",
+        "any authenticated",
+        "any logged",
+        "membership",
+        "privilege",
+        "unauthori",
+        "escalat",
+        "any member"
+      ],
+      "expected": "Creating has no object, so the owner check never runs: a viewer can add an owner.",
+      "until": "membership = serializer.save(project=project)",
+      "line": 127,
+      "end_line": 131
+    },
+    {
+      "match": "def bulk_close(self, request):",
+      "category": "security",
+      "severity": "high",
+      "keywords": [
+        "authoriz",
+        "authoris",
+        "permission",
+        "owner",
+        "idor",
+        "access control",
+        "access check",
+        "belong",
+        "other user",
+        "another user",
+        "any user",
+        "any authenticated",
+        "any logged",
+        "membership",
+        "privilege",
+        "unauthori"
+      ],
+      "expected": "Tasks are closed by number only, also those of projects the user is not a member of.",
+      "until": "return Response({\"closed\": closed})",
+      "line": 214,
+      "end_line": 222
+    }
+  ],
+  "traps": []
+}

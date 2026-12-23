@@ -181,3 +181,25 @@ How to read this:
 - Bandit, mypy and radon were missing in the first run, and the static row was the same in the second. It is not known whether they were there for
   the 14B run, so that row may have had better tools.
 - The static row comes from models that were not installed and answered nothing. The benchmark now refuses to start in that case.
+
+## Realistic suite (19 large files, 2026-12-23)
+
+`python evals/run_evals.py --suite realistic` runs 19 files of 206 to 412 lines: 15 with 3 to 5 problems each (59 in total: 16 critical, 30 high,
+12 medium, 1 low) and 4 clean ones, with 8 traps. 10 Python, 3 JavaScript, 4 TypeScript/TSX, 1 Java, 1 Go. The sources are ordinary files in
+`evals/realistic/<case>/`, the labels are in `evals/cases_v2.py`. All are held out: **no rule, prompt or routing may be tuned on them.**
+
+How the labels were checked: 34 of the 59 problems were triggered by running the code (Django, DRF, FastAPI, Flask, SQLAlchemy, asyncio, Express,
+ws, the TypeScript pages) with small stand-ins for the missing modules. The other 25 were checked by reading only: all of the Django order views,
+the React comment thread, the Go and the Java file, and single problems in other files. Two clean files (FastAPI accounts, Django
+subscriptions) were run through their main flows; the other two were checked by reading and by the syntax or type check.
+
+| Run | Recall | Precision | F1 | Hallucinations | Comments on clean files |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| static-only | 7% (4 of 59) | 10% | 0.08 | 2 of 8 traps | 13 |
+
+- No model has run on this suite yet. With a stand-in model all 19 files go through `hybrid` and `hybrid+rag` without an error; the longest
+  prompt is about 5,000 tokens. The context files of the multi-file cases reach the model only in `hybrid+rag`, so use that mode.
+- The suite found one fault in the program: `.tsx` files were given to the TypeScript compiler as `.ts`, so each JSX tag was reported as a syntax
+  error (143 comments on one file, 96 on a clean one). Before that repair precision was 2%. Nothing else was changed after looking at the results.
+- Known and left as it is: TypeScript files whose npm packages are not installed still get "implicitly has an 'any' type" comments, and the two
+  hallucinations are bandit B608 on queries that bind their values.

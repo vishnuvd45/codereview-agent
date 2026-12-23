@@ -384,6 +384,11 @@ was applied.
 - **Scoring:** a comment is correct only if it overlaps the labelled lines (±2) **and** names the issue; a comment on a
   trap is a **hallucination**; comments on clean files are false alarms. Also: severity and line accuracy, injection
   followed, test validity, patch success, regression rate, P50/P95 latency, tokens, cost, tool versions and hardware.
+- **Realistic suite** (`--suite realistic`): 19 more held-out files of 206 to 412 lines (Django, DRF, FastAPI, Flask, SQLAlchemy,
+  Express, WebSocket, React, Go, Java), 59 labelled problems of the kind found in pull requests (access control, races, leaks, a wrong
+  migration, bugs visible only through an imported file) and 4 clean files. The sources are in `evals/realistic/`. Use
+  `--mode hybrid+rag` with it, so that the model also gets the imported files.
+- **Suites:** `v1` = the quick 12 files, `all` (default) = the 64 files, `realistic` = the 19 large files, `full` = all 83.
 - **Configurations:** `static-only`, `single`, `multi-agent-noverify`, `hybrid`, `hybrid+rag`,
   `hybrid+verify+remediation`; per model: 1.5B, 3B, 7B, routed. Command: `python evals/run_evals.py --configs all`
   (Windows: `scripts\benchmark.ps1`).
@@ -431,6 +436,9 @@ Measured 2026-12-09 in a Linux build environment, **no model** (Python 3.13, ruf
 The sort-direction rule added on 2026-12-09 raised dev recall from 51% to 52% and the original-12 result from
 82% / 84% to 85% / 85%; held-out is unchanged (the rule was not tuned on it). Without semgrep installed (the default
 on Windows) recall is lower: 44% on all 64 cases, because semgrep adds the JS/TS/Go rules.
+
+On the realistic suite (2026-12-23) the same tools find **4 of 59 problems (7% recall, 10% precision)**, with 13 comments on the 4 clean
+files. These bugs need an understanding of what the code should do, which is the work of the models. No model has run on this suite yet.
 
 #### Model configurations — not run yet
 

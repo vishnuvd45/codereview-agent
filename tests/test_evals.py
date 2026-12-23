@@ -129,3 +129,53 @@ def test_a_run_without_model_answers_is_marked_invalid(monkeypatch):
     review.tokens = 500                                    # some agents answered: a result, and the failures are printed
     out = run_evals.run_mode("full", run_evals.load_cases(suite="v1")[:2])
     assert out["summary"]["errors"] == 0 and "INVALID" not in run_evals.table([out])
+
+
+# ---------------- realistic suite ----------------
+
+def _realistic():
+    return run_evals.load_cases(suite="realistic")
+
+
+def test_the_suites_keep_their_meaning():
+    ids = {s: {c["id"] for c in run_evals.load_cases(suite=s)} for s in ("all", "v1", "v2", "realistic", "full")}
+    assert (len(ids["v1"]), len(ids["all"])) == (12, 64)                     # numbers of older runs stay comparable
+    assert ids["all"] == ids["v1"] | ids["v2"] and ids["full"] == ids["all"] | ids["realistic"] and not ids["all"] & ids["realistic"]
+    assert 15 <= len(ids["realistic"]) <= 20
+    assert len(run_evals.load_cases(split="heldout")) == 20                  # the small held-out files, as before
+    assert len(run_evals.load_cases(split="heldout", suite="full")) == 20 + len(ids["realistic"])
+    assert [c["id"] for c in run_evals.load_cases(only="rl_go_order_service")] == ["rl_go_order_service"]
+
+
+def test_realistic_cases_are_large_held_out_and_labelled():
+    cases = _realistic()
+    clean = [c for c in cases if not c["bugs"]]
+    assert len(clean) >= 3 and all(c["traps"] for c in clean)
+    assert sum("multi-file" in c["tags"] for c in cases) >= 3
+    for c in cases:
+        lines = c["code"].split("\n")
+        assert c["split"] == "heldout" and len(lines) > 200, c["id"]
+        assert not c["bugs"] or 2 <= len(c["bugs"]) <= 5, c["id"]
+        assert ("multi-file" not in c["tags"]) or c["context_files"], c["id"]
+        assert c["code"].isascii(), c["id"]
+        for b in c["bugs"]:
+            assert b["expected"].endswith(".") and b["line"] <= b["end_line"] <= len(lines), (c["id"], b)
+    tags = {t for c in cases for t in c["tags"]}
+    assert {"django", "fastapi", "react", "express", "migration", "orm", "middleware", "xss", "deserialization", "leak", "concurrency"} <= tags
+
+
+def test_nothing_in_a_realistic_file_points_at_its_problems():
+    import re
+    hint = re.compile(r"(?i)\b(?:bug|vulnerab\w*|insecure|unsafe|exploit\w*|fixme|todo:|hack|idor|xss|ssrf|injection)\b")
+    for c in _realistic():
+        for name, text in {c["filename"]: c["code"], **c["context_files"]}.items():
+            assert not (m := hint.search(text)), (c["id"], name, m and m.group())
+
+
+def test_a_finding_at_the_label_counts_and_one_elsewhere_does_not():
+    case = next(c for c in _realistic() if c["id"] == "rl_drf_project_members")
+    b = case["bugs"][0]
+    good = {"line": b["line"], "end_line": b["line"], "title": "Missing permission check", "message": "any user can read the project"}
+    assert score_case(case, [good])["found"] == 1
+    assert score_case(case, [{**good, "title": "Missing type hint", "message": "add one"}])["false_alarms"] == 1
+    assert score_case(case, [{**good, "line": 1, "end_line": 1}])["false_alarms"] == 1

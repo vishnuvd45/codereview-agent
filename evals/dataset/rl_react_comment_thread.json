@@ -1,0 +1,102 @@
+{
+  "id": "rl_react_comment_thread",
+  "filename": "src/components/CommentThread.tsx",
+  "split": "heldout",
+  "suite": "realistic",
+  "tags": [
+    "realistic",
+    "react",
+    "xss",
+    "leak",
+    "concurrency"
+  ],
+  "code": "import { useCallback, useEffect, useMemo, useRef, useState } from \"react\";\nimport type { FormEvent, KeyboardEvent } from \"react\";\n\nimport { api, ApiError } from \"../api\";\nimport { useCurrentUser } from \"../hooks/useCurrentUser\";\nimport { Avatar } from \"./Avatar\";\nimport { Spinner } from \"./Spinner\";\n\nexport interface Comment {\n  id: string;\n  articleId: string;\n  parentId: string | null;\n  author: { id: string; name: string; avatarUrl: string | null; website: string | null };\n  /** HTML made from the Markdown the author typed. HTML inside of the Markdown is kept as it is. */\n  bodyHtml: string;\n  createdAt: string;\n  editedAt: string | null;\n  likes: number;\n  likedByMe: boolean;\n}\n\ninterface CommentPage {\n  comments: Comment[];\n  nextCursor: string | null;\n}\n\ninterface Props {\n  articleId: string;\n  /** Comments can be closed by the editors; existing ones stay visible. */\n  closed?: boolean;\n}\n\ntype Sort = \"newest\" | \"oldest\" | \"popular\";\n\nconst MAX_LENGTH = 4000;\nconst MAX_DEPTH = 4;\n\nconst SORTS: Record<Sort, (a: Comment, b: Comment) => number> = {\n  newest: (a, b) => b.createdAt.localeCompare(a.createdAt),\n  oldest: (a, b) => a.createdAt.localeCompare(b.createdAt),\n  popular: (a, b) => b.likes - a.likes || b.createdAt.localeCompare(a.createdAt),\n};\n\nfunction childrenByParent(comments: Comment[], sort: Sort): Map<string | null, Comment[]> {\n  const known = new Set(comments.map((comment) => comment.id));\n  const result = new Map<string | null, Comment[]>();\n  for (const comment of [...comments].sort(SORTS[sort])) {\n    // replies to a deleted comment move to the top level\n    const parent = comment.parentId !== null && known.has(comment.parentId) ? comment.parentId : null;\n    const list = result.get(parent);\n    if (list) {\n      list.push(comment);\n    } else {\n      result.set(parent, [comment]);\n    }\n  }\n  return result;\n}\n\nfunction messageOf(error: unknown): string {\n  if (error instanceof ApiError && error.status === 429) {\n    return \"You are writing very fast. Please wait a moment.\";\n  }\n  return \"That did not work. Please try again.\";\n}\n\nconst relative = new Intl.RelativeTimeFormat(\"en\", { numeric: \"auto\" });\n\nfunction timeAgo(iso: string, now: number): string {\n  const seconds = Math.round((new Date(iso).getTime() - now) / 1000);\n  const minutes = Math.round(seconds / 60);\n  const hours = Math.round(minutes / 60);\n  if (Math.abs(seconds) < 60) return \"just now\";\n  if (Math.abs(minutes) < 60) return relative.format(minutes, \"minute\");\n  if (Math.abs(hours) < 24) return relative.format(hours, \"hour\");\n  return relative.format(Math.round(hours / 24), \"day\");\n}\n\nfunction useNow(intervalMs: number): number {\n  const [now, setNow] = useState(() => Date.now());\n  useEffect(() => {\n    const timer = window.setInterval(() => setNow(Date.now()), intervalMs);\n    return () => window.clearInterval(timer);\n  }, [intervalMs]);\n  return now;\n}\n\n// ---------------------------------------------------------------- form\n\ninterface FormProps {\n  label: string;\n  onSubmit: (text: string) => Promise<void>;\n  onCancel?: () => void;\n}\n\nfunction CommentForm({ label, onSubmit, onCancel }: FormProps) {\n  const [text, setText] = useState(\"\");\n  const [busy, setBusy] = useState(false);\n  const [error, setError] = useState<string | null>(null);\n  const trimmed = text.trim();\n\n  const submit = async () => {\n    if (!trimmed || busy) return;\n    setBusy(true);\n    setError(null);\n    try {\n      await onSubmit(trimmed);\n      setText(\"\");\n    } catch (err) {\n      setError(messageOf(err));\n    } finally {\n      setBusy(false);\n    }\n  };\n\n  const onFormSubmit = (event: FormEvent) => {\n    event.preventDefault();\n    void submit();\n  };\n\n  const onKeyDown = (event: KeyboardEvent) => {\n    if (event.key === \"Enter\" && (event.ctrlKey || event.metaKey)) {\n      event.preventDefault();\n      void submit();\n    }\n  };\n\n  return (\n    <form className=\"comment-form\" onSubmit={onFormSubmit}>\n      <label>\n        {label}\n        <textarea value={text} maxLength={MAX_LENGTH} rows={4} onChange={(e) => setText(e.target.value)} onKeyDown={onKeyDown} />\n      </label>\n      <div className=\"comment-form-footer\">\n        <span aria-live=\"polite\">{MAX_LENGTH - text.length} characters left</span>\n        {onCancel && (\n          <button type=\"button\" onClick={onCancel}>\n            Cancel\n          </button>\n        )}\n        <button type=\"submit\" disabled={!trimmed || busy}>\n          {busy ? \"Sending\" : \"Send\"}\n        </button>\n      </div>\n      {error && <p role=\"alert\">{error}</p>}\n    </form>\n  );\n}\n\n// ---------------------------------------------------------------- one comment\n\ninterface ItemProps {\n  comment: Comment;\n  tree: Map<string | null, Comment[]>;\n  depth: number;\n  now: number;\n  canReply: boolean;\n  onReply: (parentId: string, text: string) => Promise<void>;\n  onLike: (comment: Comment) => void;\n}\n\nfunction CommentItem({ comment, tree, depth, now, canReply, onReply, onLike }: ItemProps) {\n  const [replying, setReplying] = useState(false);\n  const replies = tree.get(comment.id) ?? [];\n  const { author } = comment;\n\n  return (\n    <li id={`comment-${comment.id}`}>\n      <div className=\"comment-head\">\n        <Avatar name={author.name} url={author.avatarUrl} />\n        {author.website ? (\n          <a href={author.website} rel=\"nofollow ugc noopener\" target=\"_blank\">\n            {author.name}\n          </a>\n        ) : (\n          <span>{author.name}</span>\n        )}\n        <time dateTime={comment.createdAt}>{timeAgo(comment.createdAt, now)}</time>\n        {comment.editedAt && <span className=\"edited\">edited</span>}\n      </div>\n      <div className=\"comment-body\" dangerouslySetInnerHTML={{ __html: comment.bodyHtml }} />\n      <div className=\"comment-actions\">\n        <button type=\"button\" aria-pressed={comment.likedByMe} onClick={() => onLike(comment)}>\n          Like ({comment.likes})\n        </button>\n        {canReply && depth < MAX_DEPTH && (\n          <button type=\"button\" onClick={() => setReplying((open) => !open)}>\n            Reply\n          </button>\n        )}\n      </div>\n      {replying && (\n        <CommentForm\n          label={`Reply to ${author.name}`}\n          onCancel={() => setReplying(false)}\n          onSubmit={async (text) => {\n            await onReply(comment.id, text);\n            setReplying(false);\n          }}\n        />\n      )}\n      {replies.length > 0 && (\n        <ul>\n          {replies.map((reply) => (\n            <CommentItem\n              key={reply.id}\n              comment={reply}\n              tree={tree}\n              depth={depth + 1}\n              now={now}\n              canReply={canReply}\n              onReply={onReply}\n              onLike={onLike}\n            />\n          ))}\n        </ul>\n      )}\n    </li>\n  );\n}\n\n// ---------------------------------------------------------------- thread\n\nexport function CommentThread({ articleId, closed = false }: Props) {\n  const user = useCurrentUser();\n  const now = useNow(60_000);\n  const [comments, setComments] = useState<Comment[]>([]);\n  const [cursor, setCursor] = useState<string | null>(null);\n  const [sort, setSort] = useState<Sort>(\"newest\");\n  const [loading, setLoading] = useState(true);\n  const [error, setError] = useState<string | null>(null);\n  const [atBottom, setAtBottom] = useState(false);\n  const loadingMore = useRef(false);\n\n  useEffect(() => {\n    setLoading(true);\n    setError(null);\n    setComments([]);\n    setCursor(null);\n    api\n      .get<CommentPage>(`/articles/${encodeURIComponent(articleId)}/comments`)\n      .then((page) => {\n        setComments(page.comments);\n        setCursor(page.nextCursor);\n      })\n      .catch((err: unknown) => setError(messageOf(err)))\n      .finally(() => setLoading(false));\n  }, [articleId]);\n\n  useEffect(() => {\n    const onScroll = () => {\n      const { scrollTop, scrollHeight, clientHeight } = document.documentElement;\n      setAtBottom(scrollHeight - scrollTop - clientHeight < 400);\n    };\n    window.addEventListener(\"scroll\", onScroll, { passive: true });\n    onScroll();\n  }, [comments.length]);\n\n  const loadMore = useCallback(async () => {\n    if (!cursor || loadingMore.current) return;\n    loadingMore.current = true;\n    try {\n      const page = await api.get<CommentPage>(\n        `/articles/${encodeURIComponent(articleId)}/comments?cursor=${encodeURIComponent(cursor)}`,\n      );\n      setComments((current) => {\n        const known = new Set(current.map((comment) => comment.id));\n        return [...current, ...page.comments.filter((comment) => comment.articleId === articleId && !known.has(comment.id))];\n      });\n      setCursor(page.nextCursor);\n    } catch (err) {\n      setError(messageOf(err));\n    } finally {\n      loadingMore.current = false;\n    }\n  }, [articleId, cursor]);\n\n  useEffect(() => {\n    if (atBottom) void loadMore();\n  }, [atBottom, loadMore]);\n\n  const add = async (parentId: string | null, text: string) => {\n    const created = await api.post<Comment>(`/articles/${encodeURIComponent(articleId)}/comments`, { parentId, text });\n    setComments((current) => [created, ...current]);\n  };\n\n  const toggleLike = async (comment: Comment) => {\n    const change = (liked: boolean) =>\n      setComments((current) =>\n        current.map((c) =>\n          c.id === comment.id && c.likedByMe !== liked ? { ...c, likedByMe: liked, likes: c.likes + (liked ? 1 : -1) } : c,\n        ),\n      );\n    const liked = !comment.likedByMe;\n    change(liked);\n    try {\n      await api.put(`/comments/${encodeURIComponent(comment.id)}/like`, { liked });\n    } catch (err) {\n      change(!liked);\n      setError(messageOf(err));\n    }\n  };\n\n  const tree = useMemo(() => childrenByParent(comments, sort), [comments, sort]);\n  const roots = tree.get(null) ?? [];\n\n  return (\n    <section aria-label=\"Comments\">\n      <header>\n        <h2>{comments.length === 1 ? \"1 comment\" : `${comments.length} comments`}</h2>\n        <select aria-label=\"Order\" value={sort} onChange={(e) => setSort(e.target.value as Sort)}>\n          <option value=\"newest\">Newest first</option>\n          <option value=\"oldest\">Oldest first</option>\n          <option value=\"popular\">Most liked</option>\n        </select>\n      </header>\n      {closed ? (\n        <p>The comments on this article are closed.</p>\n      ) : user ? (\n        <CommentForm label=\"Your comment\" onSubmit={(text) => add(null, text)} />\n      ) : (\n        <p>Please log in to write a comment.</p>\n      )}\n      {error && <p role=\"alert\">{error}</p>}\n      <ul className=\"comments\">\n        {roots.map((comment) => (\n          <CommentItem\n            key={comment.id}\n            comment={comment}\n            tree={tree}\n            depth={0}\n            now={now}\n            canReply={Boolean(user) && !closed}\n            onReply={add}\n            onLike={(c) => void toggleLike(c)}\n          />\n        ))}\n      </ul>\n      {loading && <Spinner />}\n    </section>\n  );\n}\n",
+  "context_files": {},
+  "bugs": [
+    {
+      "match": "<a href={author.website}",
+      "category": "security",
+      "severity": "medium",
+      "keywords": [
+        "javascript:",
+        "scheme",
+        "protocol",
+        "url",
+        "xss",
+        "cross-site",
+        "sanitiz",
+        "sanitis",
+        "escap",
+        "script inject",
+        "html inject"
+      ],
+      "expected": "The address of a user is linked without a check of its scheme.",
+      "line": 172,
+      "end_line": 172
+    },
+    {
+      "match": "dangerouslySetInnerHTML={{ __html: comment.bodyHtml }}",
+      "category": "security",
+      "severity": "critical",
+      "keywords": [
+        "xss",
+        "cross-site",
+        "sanitiz",
+        "sanitis",
+        "escap",
+        "script inject",
+        "html inject",
+        "dangerouslysetinnerhtml"
+      ],
+      "expected": "HTML that other users typed is put into the page.",
+      "line": 181,
+      "end_line": 181
+    },
+    {
+      "match": "setLoading(true);",
+      "category": "bug",
+      "severity": "medium",
+      "keywords": [
+        "race",
+        "stale",
+        "abort",
+        "cancel",
+        "outdated",
+        "previous article",
+        "old article",
+        "unmount",
+        "out of order",
+        "ignore"
+      ],
+      "expected": "The answer for an article that was left shows up under the next one.",
+      "until": "}, [articleId, cursor]);",
+      "line": 236,
+      "end_line": 276
+    },
+    {
+      "match": "const onScroll = () => {",
+      "category": "performance",
+      "severity": "medium",
+      "keywords": [
+        "leak",
+        "never removed",
+        "not removed",
+        "never deleted",
+        "cleanup",
+        "clean up",
+        "cleaned",
+        "unbounded",
+        "grows",
+        "evict",
+        "remove",
+        "removeeventlistener",
+        "listener"
+      ],
+      "expected": "A listener is added with every change and none is removed.",
+      "until": "}, [comments.length]);",
+      "line": 251,
+      "end_line": 257
+    }
+  ],
+  "traps": []
+}

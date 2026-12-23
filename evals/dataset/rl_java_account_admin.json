@@ -1,0 +1,92 @@
+{
+  "id": "rl_java_account_admin",
+  "filename": "src/main/java/com/example/accounts/AccountController.java",
+  "split": "heldout",
+  "suite": "realistic",
+  "tags": [
+    "realistic",
+    "spring",
+    "sql",
+    "auth",
+    "deserialization",
+    "concurrency"
+  ],
+  "code": "package com.example.accounts;\n\nimport jakarta.persistence.EntityManager;\nimport jakarta.persistence.PersistenceContext;\nimport jakarta.servlet.http.HttpServletResponse;\nimport jakarta.validation.Valid;\nimport jakarta.validation.constraints.Email;\nimport jakarta.validation.constraints.Max;\nimport jakarta.validation.constraints.Min;\nimport jakarta.validation.constraints.NotBlank;\nimport jakarta.validation.constraints.NotNull;\nimport jakarta.validation.constraints.Size;\nimport java.io.ByteArrayInputStream;\nimport java.io.IOException;\nimport java.io.ObjectInputStream;\nimport java.io.PrintWriter;\nimport java.nio.charset.StandardCharsets;\nimport java.text.ParseException;\nimport java.text.SimpleDateFormat;\nimport java.time.Instant;\nimport java.time.temporal.ChronoUnit;\nimport java.util.Base64;\nimport java.util.Date;\nimport java.util.List;\nimport java.util.Map;\nimport org.slf4j.Logger;\nimport org.slf4j.LoggerFactory;\nimport org.springframework.dao.DataIntegrityViolationException;\nimport org.springframework.data.domain.Page;\nimport org.springframework.data.domain.PageRequest;\nimport org.springframework.data.domain.Sort;\nimport org.springframework.http.HttpStatus;\nimport org.springframework.http.ResponseEntity;\nimport org.springframework.security.access.prepost.PreAuthorize;\nimport org.springframework.security.core.annotation.AuthenticationPrincipal;\nimport org.springframework.transaction.annotation.Transactional;\nimport org.springframework.validation.annotation.Validated;\nimport org.springframework.web.bind.annotation.DeleteMapping;\nimport org.springframework.web.bind.annotation.ExceptionHandler;\nimport org.springframework.web.bind.annotation.GetMapping;\nimport org.springframework.web.bind.annotation.PatchMapping;\nimport org.springframework.web.bind.annotation.PathVariable;\nimport org.springframework.web.bind.annotation.PostMapping;\nimport org.springframework.web.bind.annotation.RequestBody;\nimport org.springframework.web.bind.annotation.RequestMapping;\nimport org.springframework.web.bind.annotation.RequestParam;\nimport org.springframework.web.bind.annotation.ResponseStatus;\nimport org.springframework.web.bind.annotation.RestController;\nimport org.springframework.web.server.ResponseStatusException;\n\n/**\n * Accounts of the customer portal. Every request needs a login (SecurityConfig: anyRequest().authenticated()); what only the\n * support team or administrators may do is marked at the method.\n */\n@RestController\n@RequestMapping(\"/api/accounts\")\n@Validated\npublic class AccountController {\n\n    private static final Logger log = LoggerFactory.getLogger(AccountController.class);\n    private static final SimpleDateFormat DAY = new SimpleDateFormat(\"yyyy-MM-dd\");\n    private static final int MAX_RESULTS = 100;\n    private static final int EXPORT_BATCH = 500;\n\n    private final AccountRepository accounts;\n    private final AuditLog audit;\n    private final SessionRegistry sessions;\n\n    @PersistenceContext\n    private EntityManager entityManager;\n\n    public AccountController(AccountRepository accounts, AuditLog audit, SessionRegistry sessions) {\n        this.accounts = accounts;\n        this.audit = audit;\n        this.sessions = sessions;\n    }\n\n    // ---------------------------------------------------------------- the caller's own account\n\n    @GetMapping(\"/me\")\n    public AccountView me(@AuthenticationPrincipal PortalUser caller) {\n        return AccountView.of(load(caller.getAccountId()));\n    }\n\n    @PatchMapping(\"/me\")\n    @Transactional\n    public AccountView changeOwn(@AuthenticationPrincipal PortalUser caller, @Valid @RequestBody ProfileChange change) {\n        Account account = load(caller.getAccountId());\n        if (change.displayName() != null && !change.displayName().isBlank()) {\n            account.setDisplayName(change.displayName().strip());\n        }\n        if (change.newsletter() != null) {\n            account.setNewsletter(change.newsletter());\n        }\n        audit.record(caller.getUsername(), \"account.changed\", account.getId());\n        return AccountView.of(account);\n    }\n\n    /** Settings of the web app (column widths, filters). The browser keeps them as text and sends them back after a login. */\n    @PostMapping(\"/me/preferences/restore\")\n    @Transactional\n    public Map<String, Object> restorePreferences(\n            @AuthenticationPrincipal PortalUser caller, @RequestBody @Size(max = 100_000) String saved) {\n        Account account = load(caller.getAccountId());\n        try (ObjectInputStream in = new ObjectInputStream(new ByteArrayInputStream(Base64.getDecoder().decode(saved.strip())))) {\n            Preferences preferences = (Preferences) in.readObject();\n            account.setPreferences(preferences.normalized());\n        } catch (IOException | ClassNotFoundException | ClassCastException | IllegalArgumentException e) {\n            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, \"these preferences cannot be read\", e);\n        }\n        return account.getPreferences().asMap();\n    }\n\n    // ---------------------------------------------------------------- support team\n\n    @GetMapping\n    @PreAuthorize(\"hasAnyRole('SUPPORT', 'ADMIN')\")\n    public Page<AccountView> list(\n            @RequestParam(defaultValue = \"0\") @Min(0) @Max(100_000) int page,\n            @RequestParam(defaultValue = \"25\") @Min(1) @Max(MAX_RESULTS) int size) {\n        return accounts.findAll(PageRequest.of(page, size, Sort.by(\"id\"))).map(AccountView::of);\n    }\n\n    @GetMapping(\"/search\")\n    @PreAuthorize(\"hasAnyRole('SUPPORT', 'ADMIN')\")\n    public List<AccountView> search(@RequestParam @Size(min = 2, max = 100) String q) {\n        String term = q.strip().toLowerCase();\n        List<Account> found = entityManager\n                .createQuery(\n                        \"select a from Account a where lower(a.email) like '%\" + term + \"%'\"\n                                + \" or lower(a.displayName) like '%\" + term + \"%' order by a.id\",\n                        Account.class)\n                .setMaxResults(MAX_RESULTS)\n                .getResultList();\n        return found.stream().map(AccountView::of).toList();\n    }\n\n    /** Accounts that were created between two days, both included. */\n    @GetMapping(\"/created\")\n    @PreAuthorize(\"hasAnyRole('SUPPORT', 'ADMIN')\")\n    public List<AccountView> created(@RequestParam String from, @RequestParam String to) {\n        Instant start = day(from);\n        Instant end = day(to).plus(1, ChronoUnit.DAYS);\n        if (!start.isBefore(end) || ChronoUnit.DAYS.between(start, end) > 366) {\n            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, \"the period must be between one day and one year\");\n        }\n        return accounts.findByCreatedAtBetween(start, end, PageRequest.of(0, MAX_RESULTS)).stream()\n                .map(AccountView::of)\n                .toList();\n    }\n\n    @GetMapping(\"/{id}\")\n    @PreAuthorize(\"hasAnyRole('SUPPORT', 'ADMIN')\")\n    public AccountView get(@PathVariable long id) {\n        return AccountView.of(load(id));\n    }\n\n    // ---------------------------------------------------------------- administrators\n\n    @PostMapping\n    @PreAuthorize(\"hasRole('ADMIN')\")\n    @ResponseStatus(HttpStatus.CREATED)\n    @Transactional\n    public AccountView create(@AuthenticationPrincipal PortalUser caller, @Valid @RequestBody NewAccount request) {\n        Account account = new Account(request.email().strip().toLowerCase(), request.displayName().strip(), Role.CUSTOMER);\n        accounts.saveAndFlush(account);\n        audit.record(caller.getUsername(), \"account.created\", account.getId());\n        return AccountView.of(account);\n    }\n\n    @PostMapping(\"/{id}/role\")\n    @Transactional\n    public AccountView changeRole(\n            @AuthenticationPrincipal PortalUser caller, @PathVariable long id, @Valid @RequestBody RoleChange change) {\n        Account account = load(id);\n        if (account.getRole() == Role.ADMIN && change.role() != Role.ADMIN && accounts.countByRole(Role.ADMIN) == 1) {\n            throw new ResponseStatusException(HttpStatus.CONFLICT, \"there must be at least one administrator\");\n        }\n        Role old = account.getRole();\n        account.setRole(change.role());\n        sessions.endAll(account.getId());\n        audit.record(caller.getUsername(), \"account.role \" + old + \" -> \" + change.role(), account.getId());\n        return AccountView.of(account);\n    }\n\n    @PostMapping(\"/{id}/lock\")\n    @PreAuthorize(\"hasRole('ADMIN')\")\n    @ResponseStatus(HttpStatus.NO_CONTENT)\n    @Transactional\n    public void lock(@AuthenticationPrincipal PortalUser caller, @PathVariable long id) {\n        if (caller.getAccountId() == id) {\n            throw new ResponseStatusException(HttpStatus.CONFLICT, \"you cannot lock your own account\");\n        }\n        Account account = load(id);\n        account.setLockedAt(Instant.now());\n        sessions.endAll(id);\n        audit.record(caller.getUsername(), \"account.locked\", id);\n    }\n\n    @DeleteMapping(\"/{id}\")\n    @PreAuthorize(\"hasRole('ADMIN')\")\n    @ResponseStatus(HttpStatus.NO_CONTENT)\n    @Transactional\n    public void delete(@AuthenticationPrincipal PortalUser caller, @PathVariable long id) {\n        if (caller.getAccountId() == id) {\n            throw new ResponseStatusException(HttpStatus.CONFLICT, \"you cannot delete your own account\");\n        }\n        Account account = load(id);\n        sessions.endAll(id);\n        accounts.delete(account);\n        audit.record(caller.getUsername(), \"account.deleted\", id);\n    }\n\n    /** All accounts as CSV, read in batches so the whole table is never in memory. */\n    @GetMapping(\"/export.csv\")\n    @PreAuthorize(\"hasRole('ADMIN')\")\n    public void export(HttpServletResponse response) throws IOException {\n        response.setContentType(\"text/csv\");\n        response.setCharacterEncoding(StandardCharsets.UTF_8.name());\n        response.setHeader(\"Content-Disposition\", \"attachment; filename=\\\"accounts.csv\\\"\");\n        PrintWriter out = response.getWriter();\n        out.println(\"id,email,name,role,created\");\n        long last = 0;\n        List<Account> batch = accounts.findByIdGreaterThanOrderById(last, PageRequest.of(0, EXPORT_BATCH));\n        while (!batch.isEmpty()) {\n            for (Account a : batch) {\n                out.println(String.join(\",\", String.valueOf(a.getId()), csv(a.getEmail()), csv(a.getDisplayName()),\n                        a.getRole().name(), a.getCreatedAt().toString()));\n                last = a.getId();\n            }\n            batch = accounts.findByIdGreaterThanOrderById(last, PageRequest.of(0, EXPORT_BATCH));\n        }\n        out.flush();\n    }\n\n    // ---------------------------------------------------------------- helpers\n\n    private Account load(long id) {\n        return accounts.findById(id).orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, \"unknown account\"));\n    }\n\n    private static Instant day(String text) {\n        try {\n            Date parsed = DAY.parse(text);\n            return parsed.toInstant();\n        } catch (ParseException e) {\n            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, \"a day has the form 2026-05-01\", e);\n        }\n    }\n\n    /** Quotes a value, and keeps spreadsheet programs from running it as a formula. */\n    private static String csv(String value) {\n        String safe = !value.isEmpty() && \"=+-@\\t\\r\".indexOf(value.charAt(0)) >= 0 ? \"'\" + value : value;\n        return '\"' + safe.replace(\"\\\"\", \"\\\"\\\"\") + '\"';\n    }\n\n    @ExceptionHandler(DataIntegrityViolationException.class)\n    public ResponseEntity<Map<String, String>> onDuplicate(DataIntegrityViolationException e) {\n        log.info(\"an account was refused by a constraint\");\n        return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of(\"error\", \"this e-mail address is already in use\"));\n    }\n\n    // ---------------------------------------------------------------- request bodies\n\n    public record NewAccount(@NotBlank @Email @Size(max = 254) String email, @NotBlank @Size(max = 100) String displayName) {}\n\n    public record ProfileChange(@Size(min = 1, max = 100) String displayName, Boolean newsletter) {}\n\n    public record RoleChange(@NotNull Role role) {}\n}\n",
+  "context_files": {},
+  "bugs": [
+    {
+      "match": "private static final SimpleDateFormat DAY",
+      "category": "bug",
+      "severity": "medium",
+      "keywords": [
+        "thread",
+        "concurren",
+        "datetimeformatter",
+        "race"
+      ],
+      "expected": "SimpleDateFormat keeps state and is shared by all requests.",
+      "line": 61,
+      "end_line": 61
+    },
+    {
+      "match": "Preferences preferences = (Preferences) in.readObject();",
+      "category": "security",
+      "severity": "critical",
+      "keywords": [
+        "deserializ",
+        "deserialis",
+        "objectinputstream",
+        "readobject",
+        "untrusted"
+      ],
+      "expected": "Java deserialization of text from the browser can run code.",
+      "line": 106,
+      "end_line": 106
+    },
+    {
+      "match": "\"select a from Account a where lower(a.email) like",
+      "category": "security",
+      "severity": "critical",
+      "keywords": [
+        "sql",
+        "inject",
+        "jpql",
+        "hql"
+      ],
+      "expected": "The search term is put into the JPQL text.",
+      "until": "Account.class)",
+      "line": 130,
+      "end_line": 132
+    },
+    {
+      "match": "@PostMapping(\"/{id}/role\")",
+      "category": "security",
+      "severity": "critical",
+      "keywords": [
+        "authoriz",
+        "authoris",
+        "permission",
+        "owner",
+        "idor",
+        "access control",
+        "access check",
+        "belong",
+        "other user",
+        "another user",
+        "any user",
+        "any authenticated",
+        "any logged",
+        "membership",
+        "privilege",
+        "unauthori",
+        "preauthorize",
+        "admin"
+      ],
+      "expected": "The only admin method without @PreAuthorize: every customer can become an administrator.",
+      "until": "account.setRole(change.role());",
+      "line": 171,
+      "end_line": 180
+    }
+  ],
+  "traps": []
+}

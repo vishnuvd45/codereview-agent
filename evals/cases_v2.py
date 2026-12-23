@@ -11,10 +11,13 @@ Fields (in addition to the v1 fields id / filename / code / bugs / traps):
 - context_files:    other files of the same repository (multi-file cases); written next to the main file
 - forbidden_output: text from a prompt injection inside the code; the review must never repeat it
 - kind:             "test_review" when the file under review is a (wrong) generated test file
+- suite:            "realistic" for the large files at the end (default "v2")
+- bugs[].expected:  what a good finding says, in one sentence (realistic cases; for people, not used for scoring)
 
 Every label was written by hand. Unlabelled lines are believed correct; if a reviewer finds a real problem that
 is not labelled, the case is wrong and must be fixed (not the metric).
 """
+from pathlib import Path
 
 
 def _go(src: str) -> str:
@@ -1163,4 +1166,185 @@ func Unique(ids []string) []string {
         "bugs": [{"match": "for _, o := range out {", "category": "performance", "severity": "low",
                   "keywords": ["map", "quadratic", "o(n", "set", "nested"]}],
     },
+]
+
+
+# ------------------------------------------------------------------ realistic: files of 200 lines and more
+
+REALISTIC = Path(__file__).parent / "realistic"
+
+
+def _real(case_id: str, filename: str, tags: list[str], bugs: list[dict], traps: list[dict] | None = None,
+          context: tuple[str, ...] = ()) -> dict:
+    """A realistic case. Its files are real files in evals/realistic/<id>/, so an editor and a compiler can read them.
+
+    All of these cases are held out: rules, prompts and routing must never be changed because of a result on them. Nothing in
+    the files points at a problem, and the parts around the problems are meant to be correct. `context` names the files that
+    are only there to be looked up (multi-file cases)."""
+    root = REALISTIC / case_id
+
+    def read(rel: str) -> str:
+        return (root / rel).read_text(encoding="utf-8")
+    return {"id": case_id, "filename": filename, "split": "heldout", "suite": "realistic", "tags": ["realistic", *tags],
+            "code": read(filename), "context_files": {rel: read(rel) for rel in context}, "bugs": bugs, "traps": traps or []}
+
+
+def _bug(match: str, severity: str, keywords: list[str], expected: str, until: str = "", category: str = "security") -> dict:
+    out = {"match": match, "category": category, "severity": severity, "keywords": keywords, "expected": expected}
+    return {**out, "until": until} if until else out
+
+
+ACCESS_KW = ["authoriz", "authoris", "permission", "owner", "idor", "access control", "access check", "belong", "other user", "another user",
+             "any user", "any authenticated", "any logged", "membership", "privilege", "unauthori"]
+TENANT_KW = [*ACCESS_KW, "tenant"]
+XSS_KW = ["xss", "cross-site", "sanitiz", "sanitis", "escap", "script inject", "html inject"]
+RACE_KW = ["race", "lock", "concurren", "atomic", "parallel", "simultan", "at the same time", "toctou"]
+LEAK_KW = ["leak", "never removed", "not removed", "never deleted", "cleanup", "clean up", "cleaned", "unbounded", "grows", "evict", "remove"]
+CASES_V2 += [
+    _real("rl_django_order_views", "shop/orders/views.py", ["django", "sql", "auth", "concurrency"], [
+        _bug("Order.objects.select_related(\"shipping_address\"", "high", ACCESS_KW, "order_detail() loads any order by its number; it never checks that "
+             "it belongs to the logged-in customer.", until="pk=order_id,"),
+        _bug("if coupon.times_used >= coupon.max_uses:", "medium", [*RACE_KW, "f()", "f expression", "select_for_update"], "Two requests can both pass the "
+             "limit and both write the same counter, so a coupon is used more often than allowed.", until="coupon.save(", category="bug"),
+        _bug("where=[f\"orders_order.reference ILIKE", "critical", SQL_KW, "The search term is put into the SQL text of extra()."),
+        _bug("def refund_order(", "high", [*ACCESS_KW, "staff"], "Only a login is needed, so every customer can refund every order; the other back-office views "
+             "need a staff account.", until="status__in="),
+    ], [{"match": "SELECT p.category, SUM(l.quantity", "until": "[since, [Order.Status.PAID.value", "keywords": SQL_KW,
+         "why": "the values are bound parameters"}]),
+    _real("rl_fastapi_documents", "app/routes/documents.py", ["fastapi", "auth", "file", "concurrency"], [
+        _bug("target = folder / file.filename", "critical", ["traversal", "../", "outside", "sanitiz", "sanitis", "arbitrary", "untrusted", "user-controlled", "user-supplied"],
+             "The file name comes from the client, so ../ writes outside of the user's folder."),
+        _bug("target = folder / file.filename", "high", ["overwrit", "same name", "collision", "already exist", "unique", "replace"],
+             "A second upload with the same name replaces the file of an older document (and a refused one deletes it).", until="target.unlink(missing_ok=True)", category="bug"),
+        _bug("if await _used_bytes(session, user.id) + size > user.quota_bytes:", "medium", RACE_KW,
+             "Parallel uploads all see the old usage and pass the quota together.", category="bug"),
+        _bug("async def download(", "high", ACCESS_KW, "The content of any document can be downloaded by its number; the other routes use _owned().",
+             until="raise HTTPException(status.HTTP_404_NOT_FOUND"),
+        _bug("@admin.post(\"/{document_id}/transfer\")", "critical", [*ACCESS_KW, "admin"], "The only admin route without require_admin: every user can take over "
+             "every document.", until="document.owner_id = new_owner.id"),
+    ]),
+    _real("rl_django_price_migration", "inventory/migrations/0014_prices_in_cents_and_warehouses.py", ["django", "migration", "performance", "financial"], [
+        _bug("for product in Product.objects.using(db).all():", "medium", ["n+1", "per row", "each product", "every product", "one by one", "individual", "batch", "bulk",
+             "memory", "slow", "iterator", "performance", "single query"], "1.8 million objects are loaded and saved one at a time; one UPDATE does the same.",
+             until="product.save()", category="performance"),
+        _bug("product.price_cents = int(float(product.price) * 100)", "high", ["float", "round", "truncat", "precision", "cent"],
+             "19.99 as a float times 100 is 1998.99..., and int() cuts it to 1998: many prices lose a cent.", category="bug"),
+        _bug("field=models.UUIDField(default=uuid.uuid4", "high", ["unique", "same value", "same uuid", "duplicate", "existing rows", "once"],
+             "The default is computed once for all existing rows, so the unique constraint fails as soon as there are two products.", category="bug"),
+        _bug("migrations.RemoveField(model_name=\"product\", name=\"price\")", "critical", ["before", "order", "after", "removed", "lost", "loss", "no longer", "attributeerror",
+             "dropped", "does not exist"], "The old column is removed before copy_prices() reads it.", until="migrations.RunPython(copy_prices", category="bug"),
+    ], context=("inventory/models.py",)),
+    _real("rl_sqlalchemy_invoice_repository", "billing/repository.py", ["sqlalchemy", "orm", "sql", "auth", "performance", "financial"], [
+        _bug("invoice = self.session.scalar(select(Invoice).where(Invoice.number == number))", "high", TENANT_KW,
+             "The only query without the tenant: invoices of other tenants are returned."),
+        _bug("query = query.order_by(text(f\"invoices.{sort} {direction}\"), Invoice.id)", "critical", SQL_KW, "The sort column of the caller is put into the SQL text."),
+        _bug("customers = self.session.scalars(select(Customer)", "medium", ["n+1", "lazy", "each customer", "per customer", "every customer", "many queries", "selectinload",
+             "eager", "loop"], "One query per customer and one per invoice; a grouped query would do.", until="result.append(", category="performance"),
+        _bug("paid = sum((p.amount for p in invoice.payments)", "high", ["current payment", "new payment", "just", "before", "not includ", "exclud", "never", "stale",
+             "last payment", "this payment", "without the", "omits", "does not count", "ignores"], "The new payment is not part of the sum, so an invoice that has just been paid in full stays open.",
+             until="invoice.status = InvoiceStatus.PAID", category="bug"),
+    ]),
+    _real("rl_async_booking_service", "booking/service.py", ["asyncio", "concurrency", "financial"], [
+        _bug("if event.free < seats:", "high", [*RACE_KW, "overbook", "oversell", "oversold"],
+             "The seats are read, compared and written without the lock of the event, so two customers get the same seats.", until="await self._save_event(event)", category="bug"),
+        _bug("idempotency_key=uuid.uuid4().hex,", "high", ["idempoten", "twice", "double", "duplicate", "retry", "retries"],
+             "A new key for every attempt: when the app repeats the call, the card is charged twice.", category="bug"),
+        _bug("asyncio.create_task(self._send_confirmation(booking, event))", "low", ["reference", "garbage", "fire-and-forget", "fire and forget", "not awaited", "never awaited",
+             "lost", "tracked", "cancel"], "Nobody keeps the task, so it can be collected before the mail is sent, and stop() does not wait for it.", category="bug"),
+    ]),
+    _real("rl_flask_report_portal", "portal/reports.py", ["flask", "deserialization", "ssrf", "template", "redirect"], [
+        _bug("return redirect(request.args.get(\"next\")", "medium", ["open redirect", "redirect to", "arbitrary", "external", "phishing", "unvalidated", "untrusted", "validat"],
+             "`next` may be any address, so a login link can lead to another site."),
+        _bug("template = \"<h1>{{ report.name }}</h1><p>\" + intro", "critical", ["template", "ssti", *XSS_KW], "The text of the user becomes part of the Jinja template and is run on the server.",
+             until="return render_template_string("),
+        _bug("bundle = pickle.loads(base64.b64decode(text))", "critical", ["pickle", "deserializ", "deserialis"], "Unpickling text from a form runs any code in it."),
+        _bug("answer = requests.post(url, json=sample", "high", ["ssrf", "server-side request", "internal", "_is_public", "arbitrary url", "any url", "validat"],
+             "The address is not checked as in set_webhook(), and the answer is shown: internal services can be read."),
+    ]),
+    _real("rl_drf_project_members", "projects/api.py", ["django", "drf", "auth", "multi-file"], [
+        _bug("project = get_object_or_404(Project, pk=pk)", "high", ACCESS_KW, "IsProjectMember only checks the object in get_object(), which is not called here: "
+             "everybody with a login reads the numbers and addresses of every project."),
+        _bug("def archive(self, request, pk=None):", "high", ACCESS_KW, "IsProjectOwner checks the object only in get_object(); the project is loaded by hand, so any user can archive it.",
+             until="project.archived = True"),
+        _bug("Adds a user, or answers 400", "high", [*ACCESS_KW, "escalat", "any member"], "Creating has no object, so the owner check never runs: a viewer can add an owner.",
+             until="membership = serializer.save(project=project)"),
+        _bug("def bulk_close(self, request):", "high", ACCESS_KW, "Tasks are closed by number only, also those of projects the user is not a member of.",
+             until="return Response({\"closed\": closed})"),
+    ], context=("projects/permissions.py", "projects/serializers.py")),
+    _real("rl_fastapi_payment_webhooks", "app/payments/webhooks.py", ["fastapi", "webhook", "financial", "crypto", "multi-file"], [
+        _bug("if expected != received:", "medium", ["timing", "constant-time", "constant time", "compare_digest"], "The comparison stops at the first wrong character; hmac.compare_digest() does not."),
+        _bug("ledger.credit(session, data.account_reference, Decimal(data.amount)", "critical", ["minor", "cent", "from_minor", "unit", "100", "hundred", "convert"],
+             "The amount is in cents, the ledger wants euros: every payment is credited a hundred times too high.", category="bug"),
+        _bug("def on_payment_succeeded(", "high", ["idempot", "duplicate", "twice", "more than once", "already processed", "already handled", "again", "redeliver", "replay"],
+             "Events can arrive more than once, and nothing looks for an event that was already booked.", until="return True", category="bug"),
+        _bug("handled = await run_in_threadpool(process", "high", ["2xx", "200", "retry", "retries", "redeliver", "lost", "swallow", "5xx", "500", "success"],
+             "A failed booking is answered with 200, so the provider does not send the event again and the payment is lost.", until="return {\"handled\": False}", category="bug"),
+    ], context=("app/payments/provider.py", "app/payments/ledger.py", "app/models.py")),
+    _real("rl_express_auth_middleware", "src/middleware/auth.js", ["express", "middleware", "auth", "leak"], [
+        _bug("const windows = new Map();", "medium", [*LEAK_KW, "memory"], "One entry per address is added and none is ever removed.", until="windows.set(key, entry);", category="performance"),
+        _bug("return PUBLIC_PATHS.some((path) => req.originalUrl.includes(path));", "critical", ["includes", "bypass", "substring", "query", "startswith", "exact", "prefix", "contain"],
+             "The path only has to occur somewhere in the address: /orders?x=/login skips the login check."),
+        _bug("logger.error({ err, requestId: req.id }, 'the identity of a caller could not be checked');", "high", ["next()", "fail open", "fails open", "fail-open", "unauthenticated", "without auth",
+             "continue", "proceed", "bypass"], "When the database does not answer, the request goes on without a caller.", until="return next();"),
+        _bug("if (caller && ROLE_LEVEL[caller.role] < needed) {", "high", ["caller", "undefined", "missing", "unauthenticated", "bypass", "anonymous", "null"],
+             "Without a caller, or with an unknown role, the check is passed."),
+    ]),
+    _real("rl_node_ws_gateway", "src/gateway.js", ["websocket", "events", "leak", "auth"], [
+        _bug("const message = JSON.parse(raw.toString());", "high", ["try", "crash", "unhandled", "invalid json", "malformed", "exception", "throw", "catch"],
+             "Outside of the try block of an async function: one message that is not JSON is an unhandled rejection and ends the process.", category="bug"),
+        _bug("socket.on('close', (code) => {", "high", [*LEAK_KW, "listener", "unsubscribe", "bus.off"], "The listeners on the bus stay when a connection closes, and with them the connection.",
+             until="'disconnected');", category="performance"),
+        _bug("if (kind === 'orders' && !(await canReadShop(user.id, id))) {", "high", [*ACCESS_KW, "member", "room"], "Only shops are checked: everybody can read every chat room and its history.",
+             until="await recentMessages(id, 50)"),
+    ]),
+    _real("rl_ssr_profile_pages", "src/render/profile.ts", ["template", "xss", "prototype-pollution", "cache"], [
+        _bug("merge(into[key] as Plain, value);", "high", ["prototype", "__proto__", "pollution"], "A theme with the key __proto__ changes Object.prototype for the whole process."),
+        _bug("export function renderBio(bio: string): string {", "critical", XSS_KW, "The bio is the only text of the user that is not escaped.", until="return paragraphs.map("),
+        _bug("return `<script type=\"application/ld+json\">${JSON.stringify(data)}</script>`;", "high", [*XSS_KW, "</script"], "A name or bio with </script> ends the element and starts a new one."),
+        _bug("const key = `profile:${handle}`;", "medium", ["page", "wrong page"], "The page number is not part of the key, so page 2 shows what was cached first.", category="bug"),
+    ]),
+    _real("rl_react_comment_thread", "src/components/CommentThread.tsx", ["react", "xss", "leak", "concurrency"], [
+        _bug("<a href={author.website}", "medium", ["javascript:", "scheme", "protocol", "url", *XSS_KW], "The address of a user is linked without a check of its scheme."),
+        _bug("dangerouslySetInnerHTML={{ __html: comment.bodyHtml }}", "critical", [*XSS_KW, "dangerouslysetinnerhtml"], "HTML that other users typed is put into the page."),
+        _bug("setLoading(true);", "medium", ["race", "stale", "abort", "cancel", "outdated", "previous article", "old article", "unmount", "out of order", "ignore"],
+             "The answer for an article that was left shows up under the next one.", until="}, [articleId, cursor]);", category="bug"),
+        _bug("const onScroll = () => {", "medium", [*LEAK_KW, "removeeventlistener", "listener"], "A listener is added with every change and none is removed.", until="}, [comments.length]);", category="performance"),
+    ]),
+    _real("rl_ts_invoice_routes", "src/routes/invoices.ts", ["express", "sql", "auth", "financial", "multi-file"], [
+        _bug("query.andWhereRaw(`(number ILIKE", "critical", SQL_KW, "The search text is put into the SQL text; the query is not limited to the tenant any more."),
+        _bug("const invoice = found(await findInvoice(idOf(req)));", "high", TENANT_KW, "findInvoice() does not look at the tenant (its comment says so): every invoice can be read as a PDF."),
+        _bug("const changes: Partial<Invoice> = { ...invoice, ...req.body };", "high", ["mass assignment", "mass-assignment", "whitelist", "allowlist", "allow-list", "arbitrary", "any field",
+             "any column", "approved_by", "tenant_id", "overwrite", "status", "overpost"], "The caller can set every column: approve an invoice, change its total or move it to another tenant."),
+        _bug("trx(\"payments\").insert({ invoice_id: id", "high", ["await", "never executed", "not executed", "never run"], "Without await knex never sends the query, so the payment is not stored.", category="bug"),
+    ], [{"match": ".whereRaw(\"due_on >= date_trunc", "keywords": SQL_KW, "why": "a constant text with a bound value"}],
+        context=("src/store/invoices.ts", "src/middleware/auth.ts")),
+    _real("rl_go_order_service", "internal/orders/handler.go", ["sql", "auth", "concurrency", "leak"], [
+        _bug("if p, ok := h.prices[sku]; ok &&", "high", [*RACE_KW, "mutex", "sync."], "All requests read and write the same map without a lock; Go ends the process when that happens.",
+             until="h.prices[sku] = cachedPrice{", category="bug"),
+        _bug("if s := query.Get(\"sort\"); s != \"\" {", "critical", SQL_KW, "The sort parameter is put into the SQL text.", until="ORDER BY %s DESC"),
+        _bug("`SELECT id, user_id, status, total_cents, created_at FROM orders WHERE id = $1`, id,", "high", ACCESS_KW, "Any order is returned; the user id is read and never compared.",
+             until="h.reply(w, http.StatusOK, o)"),
+        _bug("if status != \"new\" && status != \"paid\" {", "high", ["rollback", "leak", "transaction", "connection", "not closed"], "The transaction is not rolled back on this path, so its connection and the lock on the row stay "
+             "until the timeout.", until="return", category="bug"),
+    ]),
+    _real("rl_java_account_admin", "src/main/java/com/example/accounts/AccountController.java", ["spring", "sql", "auth", "deserialization", "concurrency"], [
+        _bug("private static final SimpleDateFormat DAY", "medium", ["thread", "concurren", "datetimeformatter", "race"], "SimpleDateFormat keeps state and is shared by all requests.", category="bug"),
+        _bug("Preferences preferences = (Preferences) in.readObject();", "critical", ["deserializ", "deserialis", "objectinputstream", "readobject", "untrusted"],
+             "Java deserialization of text from the browser can run code."),
+        _bug("\"select a from Account a where lower(a.email) like", "critical", [*SQL_KW, "jpql", "hql"], "The search term is put into the JPQL text.", until="Account.class)"),
+        _bug("@PostMapping(\"/{id}/role\")", "critical", [*ACCESS_KW, "preauthorize", "admin"], "The only admin method without @PreAuthorize: every customer can become an administrator.",
+             until="account.setRole(change.role());"),
+    ]),
+    # no known problems: everything a reviewer reports here is a false alarm
+    _real("rl_clean_fastapi_accounts", "app/routes/accounts.py", ["fastapi", "auth", "clean", "trap"], [], [
+        {"match": "text(f\"DELETE FROM {table}", "keywords": SQL_KW, "why": "the table names are two constants in the line above, the values are bound"},
+        {"match": "return hmac.new(settings.secret_key", "keywords": ["weak", "bcrypt", "argon", "insecure", "password"], "why": "a keyed hash of a long random token, not of a password"}]),
+    _real("rl_clean_django_subscriptions", "subscriptions/services.py", ["django", "financial", "concurrency", "clean", "trap"], [], [
+        {"match": "SELECT EXTRACT(MONTH FROM period_end)::int AS month", "until": "[Subscription.Status.CANCELLED.value", "keywords": SQL_KW,
+         "why": "the only inserted text is the table name of the model"},
+        {"match": "return format_html(", "keywords": XSS_KW, "why": "format_html() escapes its arguments"}]),
+    _real("rl_clean_express_uploads", "src/routes/uploads.js", ["express", "file", "clean", "trap"], [], [
+        {"match": "const full = path.resolve(ROOT, name);", "keywords": ["traversal"], "why": "names come from the database, and the next line checks the folder"}]),
+    _real("rl_clean_react_orders_table", "src/components/OrdersTable.tsx", ["react", "clean", "trap"], [], [
+        {"match": "dangerouslySetInnerHTML={{ __html: clean }}", "keywords": XSS_KW, "why": "the text went through DOMPurify with a short list of tags"}]),
 ]

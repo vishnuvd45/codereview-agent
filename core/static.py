@@ -239,14 +239,14 @@ def run_go_vet(path: Path) -> tuple[list[Finding], str]:
     return findings, "ran"
 
 
-TSC_LINE = re.compile(r"^target\.ts\((\d+),\d+\):\s*error\s+TS(\d+):\s*(.+)$")
-TSC_IGNORE = {"2307", "2580", "2591", "2792", "7016", "2875"}  # missing modules / Node types: environment, not code
+TSC_LINE = re.compile(r"^target\.tsx?\((\d+),\d+\):\s*error\s+TS(\d+):\s*(.+)$")
+TSC_IGNORE = {"2307", "2580", "2591", "2792", "7016", "2875", "7026"}  # missing modules / Node types: environment, not code
 NODE_NAMES = re.compile(r"Cannot find name '(require|process|module|exports|__dirname|__filename|Buffer|global)'")
 
 
 def run_tsc(path: Path) -> tuple[list[Finding], str]:
     out = _run(["tsc", "--noEmit", "--pretty", "false", "--skipLibCheck", "--target", "es2022",
-                "--lib", "es2022,dom", path.name], str(path.parent), timeout=120)
+                "--lib", "es2022,dom,dom.iterable", *(["--jsx", "react-jsx"] if path.suffix == ".tsx" else []), path.name], str(path.parent), timeout=120)
     findings = []
     global_errors = [l for l in out.splitlines() if re.match(r"^error TS\d+", l.strip())]
     if global_errors:  # a compiler/config problem, not a finding: never claim the tool ran cleanly
@@ -722,7 +722,8 @@ def analyze_with_status(filename: str, language: str, code: str) -> tuple[list[F
     status: dict[str, str] = {}
     avail = tools_available()
     with tempfile.TemporaryDirectory(prefix="cra-static-") as tmp:
-        path = Path(tmp) / ("Dockerfile" if language == "dockerfile" else f"target.{EXT.get(language, 'txt')}")
+        suffix = "tsx" if filename.lower().endswith(".tsx") else EXT.get(language, "txt")   # JSX in a .ts file does not parse
+        path = Path(tmp) / ("Dockerfile" if language == "dockerfile" else f"target.{suffix}")
         path.write_text(code, encoding="utf-8")
         for tool in applicable(language, filename):
             if not avail.get(tool):

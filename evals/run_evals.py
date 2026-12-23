@@ -226,7 +226,9 @@ def load_cases(only: str | None = None, split: str = "all", suite: str = "all", 
         cases = [c for c in cases if c["id"] in keep]
     if split != "all":
         cases = [c for c in cases if c.get("split", "dev") == split]
-    if suite != "all":
+    if suite == "all":                                  # the original 64 cases, so that new runs stay comparable with old ones
+        cases = [c for c in cases if only or c.get("suite", "v1") != "realistic"]
+    elif suite != "full":
         cases = [c for c in cases if c.get("suite", "v1") == suite]
     if tags:
         want = set(tags.split(","))
@@ -439,7 +441,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--no-model", action="store_true", help="skip configurations that need a model")
     ap.add_argument("--cases", help="comma-separated case ids")
     ap.add_argument("--split", choices=["all", "dev", "heldout"], default="all")
-    ap.add_argument("--suite", choices=["all", "v1", "v2"], default="all", help="v1 = the original 12 files")
+    ap.add_argument("--suite", choices=["all", "v1", "v2", "realistic", "full"], default="all",
+                    help="v1 = the original 12 small files (quick check); v2 = 52 small files; all = both, 64 files (default); "
+                         "realistic = 19 files of 200 to 400 lines as in a pull request, held out; full = everything")
     ap.add_argument("--tags", help="only cases with one of these tags, e.g. sql,prompt-injection")
     ap.add_argument("--models", help="comma-separated Ollama models to compare (or 'routed'), e.g. "
                                      "qwen2.5-coder:1.5b,qwen2.5-coder:3b,qwen2.5-coder:7b,routed")

@@ -125,6 +125,8 @@ jobs:
         run: python evals/run_evals.py --mode static-only --suite v1 --min-recall 0.80 --min-precision 0.80 --max-hallucinations 0
       - name: static-only benchmark, all 64 cases with dev / held-out split (recorded; hallucination gate only)
         run: python evals/run_evals.py --mode static-only --max-hallucinations 1
+      - name: static-only benchmark, realistic held-out files (recorded only; nothing may be tuned on it)
+        run: python evals/run_evals.py --mode static-only --suite realistic
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -146,6 +148,6 @@ jobs:
       - name: review changed files (deterministic tools only; blocks on verified findings)
         run: |
           git diff --name-only --diff-filter=AM "origin/${{ github.base_ref }}...HEAD" \
-            | grep -E '\.(py|js|ts|go|java)$' | grep -v -E '^(tests|evals/dataset|sandbox)/' > changed.txt || true
+            | grep -E '\.(py|js|ts|go|java)$' | grep -v -E '^(tests|evals/dataset|evals/realistic|sandbox)/' > changed.txt || true
           if [ ! -s changed.txt ]; then echo "no reviewable files changed"; exit 0; fi
           python cli.py $(cat changed.txt) --static-only --fail-on "$GATE_SEVERITY"

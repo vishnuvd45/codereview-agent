@@ -60,8 +60,10 @@ pip install -r requirements.lock        # bandit, mypy and radon belong to the b
 export LLM_TIMEOUT=900 SANDBOX_MODE=off
 python evals/run_evals.py --models llama3.3:70b,qwen2.5-coder:32b,qwen2.5-coder:14b,routed --suite v1      # 12 files first
 python evals/run_evals.py --models llama3.3:70b,qwen2.5-coder:32b,qwen2.5-coder:14b,routed                 # all 64
+python evals/run_evals.py --models qwen2.5-coder:14b,qwen2.5-coder:32b --mode hybrid+rag --suite realistic # 19 large files, the hardest test
 ls evals/results/                                                                                          # the .md file has the table
 ```
 
-Compare recall, precision and hallucinations with the `static-only` row (46% recall, 79% precision): a model is worth its time only by what it adds to
-that. `SANDBOX_MODE=off` leaves the generated tests out; keep Docker on where it is available to measure them too.
+Compare recall, precision and hallucinations with the `static-only` row (46% recall, 79% precision; 7% and 10% on the realistic suite): a model is worth its time only by what it adds to
+that. The realistic suite needs `--mode hybrid+rag`: some of its bugs can only be seen in an
+imported file, and the default `hybrid` does not show the model any other file. `SANDBOX_MODE=off` leaves the generated tests out; keep Docker on where it is available to measure them too.

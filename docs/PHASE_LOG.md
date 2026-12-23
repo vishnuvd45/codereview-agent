@@ -511,3 +511,11 @@ New in the same round: more places for models (`docs/MODELS.md`), pull request f
 reuse of reviews), GitLab, more checkers. Sizes chosen for the GPU profiles are not benchmark results.
 
 Suite: 855 passed, 4 skipped with the checkers installed. Benchmarks after the change: static-only 46% recall, 79% precision; repairs 73/94, 0 wrongly verified; test validity 188/246, 0 valid tests rejected, 0 false proofs.
+
+## 2026-12-23: realistic benchmark files
+
+19 held-out files of 206 to 412 lines with 59 labelled problems (`evals/realistic/`, labels in `evals/cases_v2.py`) and the suites `realistic` and
+`full`; `v1` and the default `all` (64 files) are unchanged, so older results stay comparable. Static tools alone: 7% recall, 10% precision. The
+files showed that `.tsx` was checked as `.ts`; repaired in `core/static.py`. Details in `docs/BENCHMARK_BASELINE.md`.
+
+Suite: 858 passed, 8 skipped (checkers not on this machine's PATH). Static benchmark on the 64 cases unchanged: 46% recall, 79% precision.

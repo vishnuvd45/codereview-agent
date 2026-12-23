@@ -1,0 +1,104 @@
+{
+  "id": "rl_sqlalchemy_invoice_repository",
+  "filename": "billing/repository.py",
+  "split": "heldout",
+  "suite": "realistic",
+  "tags": [
+    "realistic",
+    "sqlalchemy",
+    "orm",
+    "sql",
+    "auth",
+    "performance",
+    "financial"
+  ],
+  "code": "\"\"\"Database access for invoices. Every tenant of the platform has its own customers, invoices and payments.\"\"\"\nfrom __future__ import annotations\n\nfrom collections.abc import Sequence\nfrom dataclasses import dataclass\nfrom datetime import date, datetime, timezone\nfrom decimal import ROUND_HALF_UP, Decimal\nfrom enum import StrEnum\n\nfrom sqlalchemy import (\n    Date,\n    DateTime,\n    ForeignKey,\n    Index,\n    Numeric,\n    String,\n    UniqueConstraint,\n    extract,\n    func,\n    select,\n    text,\n)\nfrom sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, relationship, selectinload\n\nCENT = Decimal(\"0.01\")\n\n\nclass Base(DeclarativeBase):\n    pass\n\n\nclass InvoiceStatus(StrEnum):\n    DRAFT = \"draft\"\n    OPEN = \"open\"\n    PAID = \"paid\"\n    VOID = \"void\"\n\n\nclass Customer(Base):\n    __tablename__ = \"customers\"\n    __table_args__ = (UniqueConstraint(\"tenant_id\", \"email\"),)\n\n    id: Mapped[int] = mapped_column(primary_key=True)\n    tenant_id: Mapped[int] = mapped_column(index=True)\n    name: Mapped[str] = mapped_column(String(200))\n    email: Mapped[str] = mapped_column(String(254))\n    invoices: Mapped[list[Invoice]] = relationship(back_populates=\"customer\")\n\n\nclass Invoice(Base):\n    __tablename__ = \"invoices\"\n    __table_args__ = (\n        UniqueConstraint(\"tenant_id\", \"number\"),\n        Index(\"ix_invoices_tenant_status\", \"tenant_id\", \"status\"),\n    )\n\n    id: Mapped[int] = mapped_column(primary_key=True)\n    tenant_id: Mapped[int] = mapped_column()\n    customer_id: Mapped[int] = mapped_column(ForeignKey(\"customers.id\"))\n    number: Mapped[str] = mapped_column(String(30))\n    status: Mapped[str] = mapped_column(String(10), default=InvoiceStatus.DRAFT)\n    issued_on: Mapped[date | None] = mapped_column(Date)\n    due_on: Mapped[date | None] = mapped_column(Date)\n    total: Mapped[Decimal] = mapped_column(Numeric(12, 2), default=Decimal(\"0\"))\n    customer: Mapped[Customer] = relationship(back_populates=\"invoices\")\n    lines: Mapped[list[InvoiceLine]] = relationship(back_populates=\"invoice\", cascade=\"all, delete-orphan\")\n    payments: Mapped[list[Payment]] = relationship(back_populates=\"invoice\")\n\n\nclass InvoiceLine(Base):\n    __tablename__ = \"invoice_lines\"\n\n    id: Mapped[int] = mapped_column(primary_key=True)\n    invoice_id: Mapped[int] = mapped_column(ForeignKey(\"invoices.id\"), index=True)\n    description: Mapped[str] = mapped_column(String(300))\n    quantity: Mapped[Decimal] = mapped_column(Numeric(10, 3))\n    unit_price: Mapped[Decimal] = mapped_column(Numeric(12, 2))\n    tax_percent: Mapped[Decimal] = mapped_column(Numeric(5, 2), default=Decimal(\"0\"))\n    invoice: Mapped[Invoice] = relationship(back_populates=\"lines\")\n\n\nclass Payment(Base):\n    __tablename__ = \"payments\"\n    __table_args__ = (UniqueConstraint(\"provider_reference\"),)\n\n    id: Mapped[int] = mapped_column(primary_key=True)\n    invoice_id: Mapped[int] = mapped_column(ForeignKey(\"invoices.id\"), index=True)\n    provider_reference: Mapped[str] = mapped_column(String(80))\n    amount: Mapped[Decimal] = mapped_column(Numeric(12, 2))\n    received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))\n    invoice: Mapped[Invoice] = relationship(back_populates=\"payments\")\n\n\n@dataclass(frozen=True)\nclass NewLine:\n    description: str\n    quantity: Decimal\n    unit_price: Decimal\n    tax_percent: Decimal = Decimal(\"0\")\n\n\n@dataclass(frozen=True)\nclass CustomerBalance:\n    customer_id: int\n    name: str\n    outstanding: Decimal\n\n\nclass InvoiceNotFound(LookupError):\n    pass\n\n\nclass InvalidState(RuntimeError):\n    pass\n\n\nclass InvoiceRepository:\n    \"\"\"All methods work inside the transaction of the caller, who commits or rolls back.\"\"\"\n\n    def __init__(self, session: Session, tenant_id: int):\n        self.session = session\n        self.tenant_id = tenant_id\n\n    # ---------------- reading ----------------\n\n    def get(self, invoice_id: int) -> Invoice:\n        invoice = self.session.scalar(\n            select(Invoice)\n            .where(Invoice.id == invoice_id, Invoice.tenant_id == self.tenant_id)\n            .options(selectinload(Invoice.lines), selectinload(Invoice.payments))\n        )\n        if invoice is None:\n            raise InvoiceNotFound(invoice_id)\n        return invoice\n\n    def get_by_number(self, number: str) -> Invoice:\n        invoice = self.session.scalar(select(Invoice).where(Invoice.number == number))\n        if invoice is None:\n            raise InvoiceNotFound(number)\n        return invoice\n\n    def search(\n        self,\n        *,\n        status: InvoiceStatus | None = None,\n        customer: str | None = None,\n        sort: str = \"issued_on\",\n        descending: bool = True,\n        limit: int = 50,\n        offset: int = 0,\n    ) -> Sequence[Invoice]:\n        \"\"\"Invoices for the overview page. `sort` is the column the user clicked on.\"\"\"\n        query = select(Invoice).join(Customer).where(Invoice.tenant_id == self.tenant_id)\n        if status is not None:\n            query = query.where(Invoice.status == status)\n        if customer:\n            query = query.where(Customer.name.icontains(customer, autoescape=True))\n        direction = \"DESC\" if descending else \"ASC\"\n        query = query.order_by(text(f\"invoices.{sort} {direction}\"), Invoice.id)\n        return self.session.scalars(query.limit(min(limit, 200)).offset(offset)).all()\n\n    def overdue(self, today: date) -> Sequence[Invoice]:\n        return self.session.scalars(\n            select(Invoice)\n            .where(Invoice.tenant_id == self.tenant_id, Invoice.status == InvoiceStatus.OPEN, Invoice.due_on < today)\n            .options(selectinload(Invoice.customer))\n            .order_by(Invoice.due_on)\n        ).all()\n\n    def balances(self) -> list[CustomerBalance]:\n        \"\"\"What every customer still owes, highest amount first.\"\"\"\n        customers = self.session.scalars(select(Customer).where(Customer.tenant_id == self.tenant_id)).all()\n        result = []\n        for customer in customers:\n            outstanding = Decimal(\"0\")\n            for invoice in customer.invoices:\n                if invoice.status == InvoiceStatus.OPEN:\n                    outstanding += invoice.total - sum((p.amount for p in invoice.payments), Decimal(\"0\"))\n            if outstanding:\n                result.append(CustomerBalance(customer.id, customer.name, outstanding))\n        return sorted(result, key=lambda b: b.outstanding, reverse=True)\n\n    def revenue_by_month(self, year: int) -> dict[int, Decimal]:\n        month = extract(\"month\", Invoice.issued_on)\n        rows = self.session.execute(\n            select(month, func.sum(Invoice.total))\n            .where(\n                Invoice.tenant_id == self.tenant_id,\n                Invoice.status.in_([InvoiceStatus.OPEN, InvoiceStatus.PAID]),\n                Invoice.issued_on >= date(year, 1, 1),\n                Invoice.issued_on < date(year + 1, 1, 1),\n            )\n            .group_by(month)\n        ).all()\n        found = {int(m): Decimal(total) for m, total in rows}\n        return {m: found.get(m, Decimal(\"0\")) for m in range(1, 13)}\n\n    # ---------------- writing ----------------\n\n    def create_draft(self, customer_id: int, number: str, lines: Sequence[NewLine]) -> Invoice:\n        customer = self.session.scalar(\n            select(Customer).where(Customer.id == customer_id, Customer.tenant_id == self.tenant_id)\n        )\n        if customer is None:\n            raise LookupError(f\"customer {customer_id}\")\n        invoice = Invoice(tenant_id=self.tenant_id, customer=customer, number=number, status=InvoiceStatus.DRAFT)\n        invoice.lines = [\n            InvoiceLine(description=n.description, quantity=n.quantity, unit_price=n.unit_price, tax_percent=n.tax_percent)\n            for n in lines\n        ]\n        invoice.total = self._total(invoice.lines)\n        self.session.add(invoice)\n        self.session.flush()\n        return invoice\n\n    def issue(self, invoice_id: int, issued_on: date, due_on: date) -> Invoice:\n        invoice = self._locked(invoice_id)\n        if invoice.status != InvoiceStatus.DRAFT:\n            raise InvalidState(f\"invoice {invoice.number} is {invoice.status}\")\n        if due_on < issued_on:\n            raise ValueError(\"the due date is before the invoice date\")\n        invoice.issued_on, invoice.due_on = issued_on, due_on\n        invoice.status = InvoiceStatus.OPEN\n        self.session.flush()\n        return invoice\n\n    def void(self, invoice_id: int) -> Invoice:\n        invoice = self._locked(invoice_id)\n        if invoice.status not in (InvoiceStatus.DRAFT, InvoiceStatus.OPEN) or invoice.payments:\n            raise InvalidState(f\"invoice {invoice.number} cannot be voided\")\n        invoice.status = InvoiceStatus.VOID\n        self.session.flush()\n        return invoice\n\n    def record_payment(self, invoice_id: int, reference: str, amount: Decimal) -> Payment:\n        \"\"\"Book a payment and close the invoice once it is paid in full. Overpaying is allowed; the credit is handled by accounting.\"\"\"\n        if amount <= 0:\n            raise ValueError(\"the amount must be positive\")\n        invoice = self._locked(invoice_id)\n        if invoice.status != InvoiceStatus.OPEN:\n            raise InvalidState(f\"invoice {invoice.number} is {invoice.status}\")\n        paid = sum((p.amount for p in invoice.payments), Decimal(\"0\"))\n        payment = Payment(provider_reference=reference, amount=amount, received_at=datetime.now(timezone.utc))\n        invoice.payments.append(payment)\n        if paid >= invoice.total:\n            invoice.status = InvoiceStatus.PAID\n        self.session.flush()\n        return payment\n\n    # ---------------- helpers ----------------\n\n    def _locked(self, invoice_id: int) -> Invoice:\n        invoice = self.session.scalar(\n            select(Invoice)\n            .where(Invoice.id == invoice_id, Invoice.tenant_id == self.tenant_id)\n            .with_for_update()\n            .execution_options(populate_existing=True)\n        )\n        if invoice is None:\n            raise InvoiceNotFound(invoice_id)\n        return invoice\n\n    @staticmethod\n    def _total(lines: Sequence[InvoiceLine]) -> Decimal:\n        total = Decimal(\"0\")\n        for line in lines:\n            net = line.quantity * line.unit_price\n            total += (net * (1 + line.tax_percent / 100)).quantize(CENT, rounding=ROUND_HALF_UP)\n        return total\n",
+  "context_files": {},
+  "bugs": [
+    {
+      "match": "invoice = self.session.scalar(select(Invoice).where(Invoice.number == number))",
+      "category": "security",
+      "severity": "high",
+      "keywords": [
+        "authoriz",
+        "authoris",
+        "permission",
+        "owner",
+        "idor",
+        "access control",
+        "access check",
+        "belong",
+        "other user",
+        "another user",
+        "any user",
+        "any authenticated",
+        "any logged",
+        "membership",
+        "privilege",
+        "unauthori",
+        "tenant"
+      ],
+      "expected": "The only query without the tenant: invoices of other tenants are returned.",
+      "line": 137,
+      "end_line": 137
+    },
+    {
+      "match": "query = query.order_by(text(f\"invoices.{sort} {direction}\"), Invoice.id)",
+      "category": "security",
+      "severity": "critical",
+      "keywords": [
+        "sql",
+        "inject"
+      ],
+      "expected": "The sort column of the caller is put into the SQL text.",
+      "line": 159,
+      "end_line": 159
+    },
+    {
+      "match": "customers = self.session.scalars(select(Customer)",
+      "category": "performance",
+      "severity": "medium",
+      "keywords": [
+        "n+1",
+        "lazy",
+        "each customer",
+        "per customer",
+        "every customer",
+        "many queries",
+        "selectinload",
+        "eager",
+        "loop"
+      ],
+      "expected": "One query per customer and one per invoice; a grouped query would do.",
+      "until": "result.append(",
+      "line": 172,
+      "end_line": 180
+    },
+    {
+      "match": "paid = sum((p.amount for p in invoice.payments)",
+      "category": "bug",
+      "severity": "high",
+      "keywords": [
+        "current payment",
+        "new payment",
+        "just",
+        "before",
+        "not includ",
+        "exclud",
+        "never",
+        "stale",
+        "last payment",
+        "this payment",
+        "without the",
+        "omits",
+        "does not count",
+        "ignores"
+      ],
+      "expected": "The new payment is not part of the sum, so an invoice that has just been paid in full stays open.",
+      "until": "invoice.status = InvoiceStatus.PAID",
+      "line": 242,
+      "end_line": 246
+    }
+  ],
+  "traps": []
+}

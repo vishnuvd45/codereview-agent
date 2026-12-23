@@ -1,0 +1,95 @@
+{
+  "id": "rl_go_order_service",
+  "filename": "internal/orders/handler.go",
+  "split": "heldout",
+  "suite": "realistic",
+  "tags": [
+    "realistic",
+    "sql",
+    "auth",
+    "concurrency",
+    "leak"
+  ],
+  "code": "// Package orders serves the order API of the shop: /orders, /orders/{id}, /orders/{id}/cancel and /admin/orders/stats.\npackage orders\n\nimport (\n\t\"context\"\n\t\"database/sql\"\n\t\"encoding/json\"\n\t\"errors\"\n\t\"fmt\"\n\t\"log/slog\"\n\t\"net/http\"\n\t\"strconv\"\n\t\"strings\"\n\t\"time\"\n)\n\nconst (\n\tpageSize     = 50\n\tmaxBody      = 64 << 10\n\tmaxItems     = 100\n\tpriceTTL     = 5 * time.Minute\n\tqueryTimeout = 5 * time.Second\n)\n\nvar (\n\terrNotFound   = errors.New(\"not found\")\n\terrConflict   = errors.New(\"conflict\")\n\terrOutOfStock = errors.New(\"out of stock\")\n)\n\n// User is put into the request context by the authentication middleware.\ntype User struct {\n\tID    int64\n\tAdmin bool\n}\n\ntype contextKey struct{}\n\n// WithUser returns a context that carries the caller.\nfunc WithUser(ctx context.Context, u User) context.Context {\n\treturn context.WithValue(ctx, contextKey{}, u)\n}\n\nfunc userFrom(ctx context.Context) (User, bool) {\n\tu, ok := ctx.Value(contextKey{}).(User)\n\treturn u, ok\n}\n\n// Order is an order as the API returns it. Amounts are in cents.\ntype Order struct {\n\tID         int64     `json:\"id\"`\n\tUserID     int64     `json:\"-\"`\n\tStatus     string    `json:\"status\"`\n\tTotalCents int64     `json:\"total_cents\"`\n\tCreatedAt  time.Time `json:\"created_at\"`\n\tItems      []Item    `json:\"items,omitempty\"`\n}\n\n// Item is one line of an order.\ntype Item struct {\n\tSKU        string `json:\"sku\"`\n\tQuantity   int64  `json:\"quantity\"`\n\tPriceCents int64  `json:\"price_cents\"`\n}\n\ntype newOrder struct {\n\tItems []struct {\n\t\tSKU      string `json:\"sku\"`\n\t\tQuantity int64  `json:\"quantity\"`\n\t} `json:\"items\"`\n}\n\ntype cachedPrice struct {\n\tcents   int64\n\texpires time.Time\n}\n\n// Handler has one instance per process and serves all requests.\ntype Handler struct {\n\tdb     *sql.DB\n\tlog    *slog.Logger\n\tprices map[string]cachedPrice\n}\n\n// NewHandler returns a handler that reads and writes orders in db (PostgreSQL).\nfunc NewHandler(db *sql.DB, log *slog.Logger) *Handler {\n\treturn &Handler{db: db, log: log, prices: make(map[string]cachedPrice)}\n}\n\n// Register adds the routes. The mux is wrapped by the authentication middleware.\nfunc (h *Handler) Register(mux *http.ServeMux) {\n\tmux.HandleFunc(\"GET /orders\", h.list)\n\tmux.HandleFunc(\"POST /orders\", h.create)\n\tmux.HandleFunc(\"GET /orders/{id}\", h.get)\n\tmux.HandleFunc(\"POST /orders/{id}/cancel\", h.cancel)\n\tmux.HandleFunc(\"GET /admin/orders/stats\", h.stats)\n}\n\n// ---------------- helpers ----------------\n\nfunc (h *Handler) reply(w http.ResponseWriter, status int, body any) {\n\tw.Header().Set(\"Content-Type\", \"application/json\")\n\tw.WriteHeader(status)\n\tif err := json.NewEncoder(w).Encode(body); err != nil {\n\t\th.log.Warn(\"the answer could not be written\", \"error\", err)\n\t}\n}\n\nfunc (h *Handler) fail(w http.ResponseWriter, r *http.Request, err error) {\n\tstatus, message := http.StatusInternalServerError, \"internal error\"\n\tswitch {\n\tcase errors.Is(err, errNotFound), errors.Is(err, sql.ErrNoRows):\n\t\tstatus, message = http.StatusNotFound, \"not found\"\n\tcase errors.Is(err, errConflict):\n\t\tstatus, message = http.StatusConflict, \"the order can no longer be changed\"\n\tcase errors.Is(err, errOutOfStock):\n\t\tstatus, message = http.StatusConflict, \"not enough items in stock\"\n\tdefault:\n\t\th.log.Error(\"request failed\", \"path\", r.URL.Path, \"error\", err)\n\t}\n\th.reply(w, status, map[string]string{\"error\": message})\n}\n\nfunc orderID(r *http.Request) (int64, error) {\n\tid, err := strconv.ParseInt(r.PathValue(\"id\"), 10, 64)\n\tif err != nil || id < 1 {\n\t\treturn 0, errNotFound\n\t}\n\treturn id, nil\n}\n\n// price returns the current price of a product, from memory when it was read in the last five minutes.\nfunc (h *Handler) price(ctx context.Context, sku string) (int64, error) {\n\tif p, ok := h.prices[sku]; ok && time.Now().Before(p.expires) {\n\t\treturn p.cents, nil\n\t}\n\tvar cents int64\n\terr := h.db.QueryRowContext(ctx, `SELECT price_cents FROM products WHERE sku = $1 AND active`, sku).Scan(&cents)\n\tif err != nil {\n\t\treturn 0, fmt.Errorf(\"price of %q: %w\", sku, err)\n\t}\n\th.prices[sku] = cachedPrice{cents: cents, expires: time.Now().Add(priceTTL)}\n\treturn cents, nil\n}\n\nfunc (h *Handler) items(ctx context.Context, order int64) ([]Item, error) {\n\trows, err := h.db.QueryContext(ctx,\n\t\t`SELECT sku, quantity, price_cents FROM order_items WHERE order_id = $1 ORDER BY id`, order)\n\tif err != nil {\n\t\treturn nil, err\n\t}\n\tdefer rows.Close()\n\tvar items []Item\n\tfor rows.Next() {\n\t\tvar it Item\n\t\tif err := rows.Scan(&it.SKU, &it.Quantity, &it.PriceCents); err != nil {\n\t\t\treturn nil, err\n\t\t}\n\t\titems = append(items, it)\n\t}\n\treturn items, rows.Err()\n}\n\n// ---------------- routes ----------------\n\n// list returns the caller's orders, newest first: /orders?page=2&status=paid&sort=total_cents\nfunc (h *Handler) list(w http.ResponseWriter, r *http.Request) {\n\tuser, ok := userFrom(r.Context())\n\tif !ok {\n\t\th.reply(w, http.StatusUnauthorized, map[string]string{\"error\": \"please log in\"})\n\t\treturn\n\t}\n\tctx, cancel := context.WithTimeout(r.Context(), queryTimeout)\n\tdefer cancel()\n\n\tquery := r.URL.Query()\n\tpage, err := strconv.Atoi(query.Get(\"page\"))\n\tif err != nil || page < 1 || page > 10_000 {\n\t\tpage = 1\n\t}\n\tsort := \"created_at\"\n\tif s := query.Get(\"sort\"); s != \"\" {\n\t\tsort = s\n\t}\n\n\tvar stmt strings.Builder\n\targs := []any{user.ID}\n\tstmt.WriteString(`SELECT id, user_id, status, total_cents, created_at FROM orders WHERE user_id = $1`)\n\tif status := query.Get(\"status\"); status != \"\" {\n\t\targs = append(args, status)\n\t\tfmt.Fprintf(&stmt, \" AND status = $%d\", len(args))\n\t}\n\targs = append(args, pageSize, (page-1)*pageSize)\n\tfmt.Fprintf(&stmt, \" ORDER BY %s DESC, id DESC LIMIT $%d OFFSET $%d\", sort, len(args)-1, len(args))\n\n\trows, err := h.db.QueryContext(ctx, stmt.String(), args...)\n\tif err != nil {\n\t\th.fail(w, r, err)\n\t\treturn\n\t}\n\tdefer rows.Close()\n\torders := make([]Order, 0, pageSize)\n\tfor rows.Next() {\n\t\tvar o Order\n\t\tif err := rows.Scan(&o.ID, &o.UserID, &o.Status, &o.TotalCents, &o.CreatedAt); err != nil {\n\t\t\th.fail(w, r, err)\n\t\t\treturn\n\t\t}\n\t\torders = append(orders, o)\n\t}\n\tif err := rows.Err(); err != nil {\n\t\th.fail(w, r, err)\n\t\treturn\n\t}\n\th.reply(w, http.StatusOK, map[string]any{\"page\": page, \"orders\": orders})\n}\n\nfunc (h *Handler) get(w http.ResponseWriter, r *http.Request) {\n\tif _, ok := userFrom(r.Context()); !ok {\n\t\th.reply(w, http.StatusUnauthorized, map[string]string{\"error\": \"please log in\"})\n\t\treturn\n\t}\n\tid, err := orderID(r)\n\tif err != nil {\n\t\th.fail(w, r, err)\n\t\treturn\n\t}\n\tctx, cancel := context.WithTimeout(r.Context(), queryTimeout)\n\tdefer cancel()\n\n\tvar o Order\n\terr = h.db.QueryRowContext(ctx,\n\t\t`SELECT id, user_id, status, total_cents, created_at FROM orders WHERE id = $1`, id,\n\t).Scan(&o.ID, &o.UserID, &o.Status, &o.TotalCents, &o.CreatedAt)\n\tif err != nil {\n\t\th.fail(w, r, err)\n\t\treturn\n\t}\n\tif o.Items, err = h.items(ctx, o.ID); err != nil {\n\t\th.fail(w, r, err)\n\t\treturn\n\t}\n\th.reply(w, http.StatusOK, o)\n}\n\nfunc (h *Handler) create(w http.ResponseWriter, r *http.Request) {\n\tuser, ok := userFrom(r.Context())\n\tif !ok {\n\t\th.reply(w, http.StatusUnauthorized, map[string]string{\"error\": \"please log in\"})\n\t\treturn\n\t}\n\tvar body newOrder\n\tif err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBody)).Decode(&body); err != nil {\n\t\th.reply(w, http.StatusBadRequest, map[string]string{\"error\": \"the body is not valid JSON\"})\n\t\treturn\n\t}\n\tif len(body.Items) == 0 || len(body.Items) > maxItems {\n\t\th.reply(w, http.StatusBadRequest, map[string]string{\"error\": \"an order has 1 to 100 items\"})\n\t\treturn\n\t}\n\tctx, cancel := context.WithTimeout(r.Context(), queryTimeout)\n\tdefer cancel()\n\n\torder := Order{UserID: user.ID, Status: \"new\"}\n\tfor _, line := range body.Items {\n\t\tif line.Quantity < 1 || line.Quantity > 1000 {\n\t\t\th.reply(w, http.StatusBadRequest, map[string]string{\"error\": \"the quantity must be between 1 and 1000\"})\n\t\t\treturn\n\t\t}\n\t\tcents, err := h.price(ctx, line.SKU)\n\t\tif err != nil {\n\t\t\th.fail(w, r, err)\n\t\t\treturn\n\t\t}\n\t\torder.Items = append(order.Items, Item{SKU: line.SKU, Quantity: line.Quantity, PriceCents: cents})\n\t\torder.TotalCents += cents * line.Quantity\n\t}\n\tif err := h.store(ctx, &order); err != nil {\n\t\th.fail(w, r, err)\n\t\treturn\n\t}\n\tw.Header().Set(\"Location\", fmt.Sprintf(\"/orders/%d\", order.ID))\n\th.reply(w, http.StatusCreated, order)\n}\n\n// store writes the order and takes its items out of the stock, all or nothing.\nfunc (h *Handler) store(ctx context.Context, o *Order) error {\n\ttx, err := h.db.BeginTx(ctx, nil)\n\tif err != nil {\n\t\treturn err\n\t}\n\tdefer tx.Rollback()\n\n\terr = tx.QueryRowContext(ctx,\n\t\t`INSERT INTO orders (user_id, status, total_cents) VALUES ($1, $2, $3) RETURNING id, created_at`,\n\t\to.UserID, o.Status, o.TotalCents,\n\t).Scan(&o.ID, &o.CreatedAt)\n\tif err != nil {\n\t\treturn err\n\t}\n\tfor _, it := range o.Items {\n\t\tres, err := tx.ExecContext(ctx,\n\t\t\t`UPDATE products SET stock = stock - $1 WHERE sku = $2 AND stock >= $1`, it.Quantity, it.SKU)\n\t\tif err != nil {\n\t\t\treturn err\n\t\t}\n\t\tif n, err := res.RowsAffected(); err != nil {\n\t\t\treturn err\n\t\t} else if n == 0 {\n\t\t\treturn errOutOfStock\n\t\t}\n\t\t_, err = tx.ExecContext(ctx,\n\t\t\t`INSERT INTO order_items (order_id, sku, quantity, price_cents) VALUES ($1, $2, $3, $4)`,\n\t\t\to.ID, it.SKU, it.Quantity, it.PriceCents)\n\t\tif err != nil {\n\t\t\treturn err\n\t\t}\n\t}\n\treturn tx.Commit()\n}\n\n// cancel ends an order that has not been packed yet and puts its items back into the stock.\nfunc (h *Handler) cancel(w http.ResponseWriter, r *http.Request) {\n\tuser, ok := userFrom(r.Context())\n\tif !ok {\n\t\th.reply(w, http.StatusUnauthorized, map[string]string{\"error\": \"please log in\"})\n\t\treturn\n\t}\n\tid, err := orderID(r)\n\tif err != nil {\n\t\th.fail(w, r, err)\n\t\treturn\n\t}\n\tctx, cancel := context.WithTimeout(r.Context(), queryTimeout)\n\tdefer cancel()\n\n\ttx, err := h.db.BeginTx(ctx, nil)\n\tif err != nil {\n\t\th.fail(w, r, err)\n\t\treturn\n\t}\n\tvar status string\n\terr = tx.QueryRowContext(ctx,\n\t\t`SELECT status FROM orders WHERE id = $1 AND user_id = $2 FOR UPDATE`, id, user.ID).Scan(&status)\n\tif err != nil {\n\t\ttx.Rollback()\n\t\th.fail(w, r, err)\n\t\treturn\n\t}\n\tif status != \"new\" && status != \"paid\" {\n\t\th.fail(w, r, errConflict)\n\t\treturn\n\t}\n\t_, err = tx.ExecContext(ctx,\n\t\t`UPDATE products p SET stock = p.stock + i.quantity\n\t\t   FROM (SELECT sku, SUM(quantity) AS quantity FROM order_items WHERE order_id = $1 GROUP BY sku) i\n\t\t  WHERE p.sku = i.sku`, id)\n\tif err == nil {\n\t\t_, err = tx.ExecContext(ctx, `UPDATE orders SET status = 'cancelled' WHERE id = $1`, id)\n\t}\n\tif err != nil {\n\t\ttx.Rollback()\n\t\th.fail(w, r, err)\n\t\treturn\n\t}\n\tif err := tx.Commit(); err != nil {\n\t\th.fail(w, r, err)\n\t\treturn\n\t}\n\tw.WriteHeader(http.StatusNoContent)\n}\n\n// stats returns the number of orders and the revenue per day of the last thirty days. Only for administrators.\nfunc (h *Handler) stats(w http.ResponseWriter, r *http.Request) {\n\tuser, ok := userFrom(r.Context())\n\tif !ok || !user.Admin {\n\t\th.reply(w, http.StatusForbidden, map[string]string{\"error\": \"only for administrators\"})\n\t\treturn\n\t}\n\tctx, cancel := context.WithTimeout(r.Context(), queryTimeout)\n\tdefer cancel()\n\n\ttype day struct {\n\t\tDay    string `json:\"day\"`\n\t\tOrders int64  `json:\"orders\"`\n\t\tCents  int64  `json:\"revenue_cents\"`\n\t}\n\trows, err := h.db.QueryContext(ctx,\n\t\t`SELECT to_char(created_at, 'YYYY-MM-DD'), COUNT(*), COALESCE(SUM(total_cents), 0)\n\t\t   FROM orders\n\t\t  WHERE created_at >= now() - interval '30 days' AND status <> 'cancelled'\n\t\t  GROUP BY 1 ORDER BY 1`)\n\tif err != nil {\n\t\th.fail(w, r, err)\n\t\treturn\n\t}\n\tdefer rows.Close()\n\tdays := make([]day, 0, 31)\n\tfor rows.Next() {\n\t\tvar d day\n\t\tif err := rows.Scan(&d.Day, &d.Orders, &d.Cents); err != nil {\n\t\t\th.fail(w, r, err)\n\t\t\treturn\n\t\t}\n\t\tdays = append(days, d)\n\t}\n\tif err := rows.Err(); err != nil {\n\t\th.fail(w, r, err)\n\t\treturn\n\t}\n\th.reply(w, http.StatusOK, days)\n}\n",
+  "context_files": {},
+  "bugs": [
+    {
+      "match": "if p, ok := h.prices[sku]; ok &&",
+      "category": "bug",
+      "severity": "high",
+      "keywords": [
+        "race",
+        "lock",
+        "concurren",
+        "atomic",
+        "parallel",
+        "simultan",
+        "at the same time",
+        "toctou",
+        "mutex",
+        "sync."
+      ],
+      "expected": "All requests read and write the same map without a lock; Go ends the process when that happens.",
+      "until": "h.prices[sku] = cachedPrice{",
+      "line": 134,
+      "end_line": 142
+    },
+    {
+      "match": "if s := query.Get(\"sort\"); s != \"\" {",
+      "category": "security",
+      "severity": "critical",
+      "keywords": [
+        "sql",
+        "inject"
+      ],
+      "expected": "The sort parameter is put into the SQL text.",
+      "until": "ORDER BY %s DESC",
+      "line": 182,
+      "end_line": 194
+    },
+    {
+      "match": "`SELECT id, user_id, status, total_cents, created_at FROM orders WHERE id = $1`, id,",
+      "category": "security",
+      "severity": "high",
+      "keywords": [
+        "authoriz",
+        "authoris",
+        "permission",
+        "owner",
+        "idor",
+        "access control",
+        "access check",
+        "belong",
+        "other user",
+        "another user",
+        "any user",
+        "any authenticated",
+        "any logged",
+        "membership",
+        "privilege",
+        "unauthori"
+      ],
+      "expected": "Any order is returned; the user id is read and never compared.",
+      "until": "h.reply(w, http.StatusOK, o)",
+      "line": 233,
+      "end_line": 243
+    },
+    {
+      "match": "if status != \"new\" && status != \"paid\" {",
+      "category": "bug",
+      "severity": "high",
+      "keywords": [
+        "rollback",
+        "leak",
+        "transaction",
+        "connection",
+        "not closed"
+      ],
+      "expected": "The transaction is not rolled back on this path, so its connection and the lock on the row stay until the timeout.",
+      "until": "return",
+      "line": 350,
+      "end_line": 352
+    }
+  ],
+  "traps": []
+}

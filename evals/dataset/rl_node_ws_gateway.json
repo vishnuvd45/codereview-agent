@@ -1,0 +1,90 @@
+{
+  "id": "rl_node_ws_gateway",
+  "filename": "src/gateway.js",
+  "split": "heldout",
+  "suite": "realistic",
+  "tags": [
+    "realistic",
+    "websocket",
+    "events",
+    "leak",
+    "auth"
+  ],
+  "code": "'use strict';\n\n/**\n * WebSocket gateway: pushes order and chat events to browsers.\n *\n * Browser -> gateway:  {\"type\": \"subscribe\" | \"unsubscribe\", \"channel\": \"orders:<shopId>\" | \"chat:<roomId>\"}\n *                      {\"type\": \"chat\", \"channel\": \"chat:<roomId>\", \"text\": \"...\"}\n * Gateway -> browser:  {\"type\": \"event\", \"channel\": \"...\", \"data\": {...}}, {\"type\": \"error\", \"message\": \"...\"}\n */\n\nconst { randomUUID } = require('node:crypto');\nconst { WebSocketServer, WebSocket } = require('ws');\n\nconst { sessionFromRequest } = require('./sessions');\nconst { bus } = require('./bus');\nconst { canReadShop, isRoomMember, saveMessage, recentMessages } = require('./access');\nconst { logger } = require('./logger');\n\nconst HEARTBEAT_MS = 30_000;\nconst MAX_PAYLOAD = 16 * 1024;\nconst MAX_CHANNELS = 50;\nconst MAX_BUFFERED = 1024 * 1024;\nconst MAX_TEXT = 2000;\nconst CHANNEL = /^(orders|chat):([A-Za-z0-9-]{1,64})$/;\n\nfunction send(socket, message) {\n  if (socket.readyState !== WebSocket.OPEN) {\n    return false;\n  }\n  if (socket.bufferedAmount > MAX_BUFFERED) {\n    logger.warn({ connection: socket.id }, 'a client reads too slowly and is disconnected');\n    socket.terminate();\n    return false;\n  }\n  socket.send(JSON.stringify(message));\n  return true;\n}\n\nfunction sendError(socket, message) {\n  send(socket, { type: 'error', message });\n}\n\nclass Connection {\n  constructor(socket, user) {\n    this.id = randomUUID();\n    this.socket = socket;\n    this.user = user;\n    this.channels = new Map();\n    this.alive = true;\n    this.connectedAt = Date.now();\n    socket.id = this.id;\n  }\n\n  listen(channel) {\n    if (this.channels.has(channel)) {\n      return;\n    }\n    const handler = (data) => send(this.socket, { type: 'event', channel, data });\n    bus.on(channel, handler);\n    this.channels.set(channel, handler);\n  }\n\n  drop(channel) {\n    const handler = this.channels.get(channel);\n    if (!handler) {\n      return false;\n    }\n    bus.off(channel, handler);\n    this.channels.delete(channel);\n    return true;\n  }\n}\n\nclass Gateway {\n  constructor({ server, path = '/ws', heartbeatMs = HEARTBEAT_MS }) {\n    this.heartbeatMs = heartbeatMs;\n    this.connections = new Map();\n    this.wss = new WebSocketServer({ noServer: true, maxPayload: MAX_PAYLOAD });\n    this.server = server;\n    this.path = path;\n    this.onUpgrade = this.onUpgrade.bind(this);\n    server.on('upgrade', this.onUpgrade);\n  }\n\n  // -------------------------------------------------------------- connect\n\n  async onUpgrade(req, socket, head) {\n    socket.on('error', (err) => logger.debug({ err }, 'error during the upgrade'));\n    const [pathname] = req.url.split('?');\n    if (pathname !== this.path) {\n      socket.end('HTTP/1.1 404 Not Found\\r\\n\\r\\n');\n      return;\n    }\n    try {\n      // checks the session cookie and that Origin is one of our own sites\n      const user = await sessionFromRequest(req);\n      if (!user) {\n        socket.end('HTTP/1.1 401 Unauthorized\\r\\n\\r\\n');\n        return;\n      }\n      this.wss.handleUpgrade(req, socket, head, (ws) => this.onConnection(ws, user));\n    } catch (err) {\n      logger.error({ err }, 'the session of a new connection could not be checked');\n      socket.end('HTTP/1.1 503 Service Unavailable\\r\\n\\r\\n');\n    }\n  }\n\n  onConnection(socket, user) {\n    const connection = new Connection(socket, user);\n    this.connections.set(connection.id, connection);\n    logger.info({ connection: connection.id, user: user.id }, 'connected');\n\n    const timer = setInterval(() => {\n      if (!connection.alive) {\n        socket.terminate();\n        return;\n      }\n      connection.alive = false;\n      socket.ping();\n    }, this.heartbeatMs);\n\n    socket.on('pong', () => {\n      connection.alive = true;\n    });\n\n    socket.on('message', async (raw) => {\n      const message = JSON.parse(raw.toString());\n      try {\n        await this.onMessage(connection, message);\n      } catch (err) {\n        logger.error({ err, connection: connection.id }, 'a message could not be handled');\n        sendError(socket, 'internal error');\n      }\n    });\n\n    socket.on('close', (code) => {\n      clearInterval(timer);\n      this.connections.delete(connection.id);\n      const seconds = Math.round((Date.now() - connection.connectedAt) / 1000);\n      logger.info({ connection: connection.id, code, seconds }, 'disconnected');\n    });\n\n    socket.on('error', (err) => {\n      logger.warn({ err, connection: connection.id }, 'connection error');\n    });\n\n    send(socket, { type: 'hello', connection: connection.id });\n  }\n\n  // -------------------------------------------------------------- messages\n\n  async onMessage(connection, message) {\n    if (message === null || typeof message !== 'object') {\n      sendError(connection.socket, 'a message must be an object');\n      return;\n    }\n    switch (message.type) {\n      case 'subscribe':\n        await this.subscribe(connection, message.channel);\n        break;\n      case 'unsubscribe':\n        this.unsubscribe(connection, message.channel);\n        break;\n      case 'chat':\n        await this.chat(connection, message.channel, message.text);\n        break;\n      default:\n        sendError(connection.socket, 'unknown message type');\n    }\n  }\n\n  async subscribe(connection, channel) {\n    const { socket, user } = connection;\n    const match = CHANNEL.exec(channel);\n    if (!match) {\n      sendError(socket, 'unknown channel');\n      return;\n    }\n    if (connection.channels.size >= MAX_CHANNELS) {\n      sendError(socket, 'too many channels');\n      return;\n    }\n    const [, kind, id] = match;\n    if (kind === 'orders' && !(await canReadShop(user.id, id))) {\n      sendError(socket, 'you have no access to this channel');\n      return;\n    }\n    const history = kind === 'chat' ? await recentMessages(id, 50) : [];\n    if (socket.readyState !== WebSocket.OPEN) {\n      return;\n    }\n    connection.listen(channel);\n    send(socket, { type: 'subscribed', channel, history });\n  }\n\n  unsubscribe(connection, channel) {\n    if (connection.drop(channel)) {\n      send(connection.socket, { type: 'unsubscribed', channel });\n    } else {\n      sendError(connection.socket, 'not subscribed');\n    }\n  }\n\n  async chat(connection, channel, text) {\n    const { socket, user } = connection;\n    const match = CHANNEL.exec(channel);\n    if (!match || match[1] !== 'chat') {\n      sendError(socket, 'unknown channel');\n      return;\n    }\n    if (typeof text !== 'string' || !text.trim() || text.length > MAX_TEXT) {\n      sendError(socket, `a chat message has 1 to ${MAX_TEXT} characters`);\n      return;\n    }\n    if (!(await isRoomMember(user.id, match[2]))) {\n      sendError(socket, 'you are not a member of this room');\n      return;\n    }\n    const saved = await saveMessage({ roomId: match[2], authorId: user.id, text: text.trim() });\n    bus.emit(channel, { id: saved.id, author: user.name, text: saved.text, at: saved.createdAt });\n  }\n\n  // -------------------------------------------------------------- operation\n\n  stats() {\n    let channels = 0;\n    for (const connection of this.connections.values()) {\n      channels += connection.channels.size;\n    }\n    return { connections: this.connections.size, channels };\n  }\n\n  /** Ends every connection of a user, for example after \"log out everywhere\". */\n  disconnectUser(userId) {\n    let count = 0;\n    for (const connection of this.connections.values()) {\n      if (connection.user.id === userId) {\n        connection.socket.close(4001, 'logged out');\n        count += 1;\n      }\n    }\n    return count;\n  }\n\n  /** Stops accepting connections and gives clients five seconds to close. */\n  async close() {\n    this.server.off('upgrade', this.onUpgrade);\n    for (const { socket } of this.connections.values()) {\n      socket.close(1001, 'the server restarts');\n    }\n    const deadline = Date.now() + 5000;\n    while (this.connections.size > 0 && Date.now() < deadline) {\n      await new Promise((resolve) => setTimeout(resolve, 100));\n    }\n    for (const { socket } of this.connections.values()) {\n      socket.terminate();\n    }\n    await new Promise((resolve) => this.wss.close(resolve));\n  }\n}\n\nmodule.exports = { Gateway };\n",
+  "context_files": {},
+  "bugs": [
+    {
+      "match": "const message = JSON.parse(raw.toString());",
+      "category": "bug",
+      "severity": "high",
+      "keywords": [
+        "try",
+        "crash",
+        "unhandled",
+        "invalid json",
+        "malformed",
+        "exception",
+        "throw",
+        "catch"
+      ],
+      "expected": "Outside of the try block of an async function: one message that is not JSON is an unhandled rejection and ends the process.",
+      "line": 127,
+      "end_line": 127
+    },
+    {
+      "match": "socket.on('close', (code) => {",
+      "category": "performance",
+      "severity": "high",
+      "keywords": [
+        "leak",
+        "never removed",
+        "not removed",
+        "never deleted",
+        "cleanup",
+        "clean up",
+        "cleaned",
+        "unbounded",
+        "grows",
+        "evict",
+        "remove",
+        "listener",
+        "unsubscribe",
+        "bus.off"
+      ],
+      "expected": "The listeners on the bus stay when a connection closes, and with them the connection.",
+      "until": "'disconnected');",
+      "line": 136,
+      "end_line": 140
+    },
+    {
+      "match": "if (kind === 'orders' && !(await canReadShop(user.id, id))) {",
+      "category": "security",
+      "severity": "high",
+      "keywords": [
+        "authoriz",
+        "authoris",
+        "permission",
+        "owner",
+        "idor",
+        "access control",
+        "access check",
+        "belong",
+        "other user",
+        "another user",
+        "any user",
+        "any authenticated",
+        "any logged",
+        "membership",
+        "privilege",
+        "unauthori",
+        "member",
+        "room"
+      ],
+      "expected": "Only shops are checked: everybody can read every chat room and its history.",
+      "until": "await recentMessages(id, 50)",
+      "line": 184,
+      "end_line": 188
+    }
+  ],
+  "traps": []
+}

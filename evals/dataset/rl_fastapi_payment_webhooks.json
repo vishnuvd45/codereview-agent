@@ -1,0 +1,95 @@
+{
+  "id": "rl_fastapi_payment_webhooks",
+  "filename": "app/payments/webhooks.py",
+  "split": "heldout",
+  "suite": "realistic",
+  "tags": [
+    "realistic",
+    "fastapi",
+    "webhook",
+    "financial",
+    "crypto",
+    "multi-file"
+  ],
+  "code": "\"\"\"Receives the events of the payment provider and books them on customer accounts.\"\"\"\nfrom __future__ import annotations\n\nimport hashlib\nimport hmac\nimport logging\nimport time\nfrom collections.abc import Callable\nfrom datetime import UTC, datetime, timedelta\nfrom decimal import Decimal\nfrom typing import Annotated\n\nfrom fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Query, Request, status\nfrom pydantic import BaseModel, ValidationError\nfrom sqlalchemy import func, select\nfrom sqlalchemy.orm import Session\nfrom starlette.concurrency import run_in_threadpool\n\nfrom app.config import settings\nfrom app.db import get_session\nfrom app.models import Account, Dispute, Payment, WebhookEvent\nfrom app.notifications import notify_finance, send_receipt\nfrom app.payments import ledger\nfrom app.payments.provider import ProviderEvent, from_minor\nfrom app.security import require_finance_team\n\nlogger = logging.getLogger(__name__)\nrouter = APIRouter(prefix=\"/payments\", tags=[\"payments\"])\n\nSIGNATURE_TOLERANCE = 300  # seconds\nMAX_BODY = 256 * 1024\nDatabase = Annotated[Session, Depends(get_session)]\n\n\nclass EventOut(BaseModel):\n    id: str\n    type: str\n    received_at: datetime\n    error: str | None\n\n\nclass Totals(BaseModel):\n    currency: str\n    payments: int\n    amount: Decimal\n\n\n# ---------------- signature ----------------\n\n\ndef parse_signature(header: str) -> tuple[int, str]:\n    \"\"\"`t=1767225600,v1=5257a869...` -> (1767225600, \"5257a869...\")\"\"\"\n    parts = dict(item.split(\"=\", 1) for item in header.split(\",\") if \"=\" in item)\n    try:\n        return int(parts[\"t\"]), parts[\"v1\"]\n    except (KeyError, ValueError) as exc:\n        raise HTTPException(status.HTTP_400_BAD_REQUEST, \"malformed signature\") from exc\n\n\ndef verify_signature(body: bytes, header: str, secret: str, now: float | None = None) -> None:\n    timestamp, received = parse_signature(header)\n    if abs((time.time() if now is None else now) - timestamp) > SIGNATURE_TOLERANCE:\n        raise HTTPException(status.HTTP_400_BAD_REQUEST, \"signature too old\")\n    signed = f\"{timestamp}.\".encode() + body\n    expected = hmac.new(secret.encode(), signed, hashlib.sha256).hexdigest()\n    if expected != received:\n        raise HTTPException(status.HTTP_400_BAD_REQUEST, \"wrong signature\")\n\n\n# ---------------- one function per event type ----------------\n\n\ndef on_payment_succeeded(session: Session, event: ProviderEvent, background: BackgroundTasks) -> None:\n    data = event.data\n    payment = Payment(\n        provider_id=data.id,\n        account_reference=data.account_reference,\n        amount=from_minor(data.amount, data.currency),\n        currency=data.currency,\n        status=\"succeeded\",\n        created_at=datetime.fromtimestamp(event.created, UTC),\n    )\n    session.add(payment)\n    ledger.credit(session, data.account_reference, Decimal(data.amount), source=f\"payment:{data.id}\")\n    background.add_task(send_receipt, data.account_reference, data.id)\n\n\ndef on_payment_failed(session: Session, event: ProviderEvent, background: BackgroundTasks) -> None:\n    data = event.data\n    logger.info(\"payment %s failed: %s\", data.id, data.failure_code)\n    session.add(\n        Payment(\n            provider_id=data.id,\n            account_reference=data.account_reference,\n            amount=from_minor(data.amount, data.currency),\n            currency=data.currency,\n            status=\"failed\",\n            created_at=datetime.fromtimestamp(event.created, UTC),\n        )\n    )\n\n\ndef on_refund_created(session: Session, event: ProviderEvent, background: BackgroundTasks) -> None:\n    data = event.data\n    amount = from_minor(data.amount, data.currency)\n    ledger.debit(session, data.account_reference, amount, source=f\"refund:{data.id}\")\n\n\ndef on_dispute_opened(session: Session, event: ProviderEvent, background: BackgroundTasks) -> None:\n    \"\"\"The bank has taken the money back. It is booked again if we win the dispute.\"\"\"\n    data = event.data\n    amount = from_minor(data.amount, data.currency)\n    session.add(\n        Dispute(\n            provider_id=data.id,\n            charge_id=data.charge_id,\n            account_reference=data.account_reference,\n            amount=amount,\n            currency=data.currency,\n            respond_by=datetime.fromtimestamp(event.created, UTC) + timedelta(days=7),\n        )\n    )\n    ledger.debit(session, data.account_reference, amount, source=f\"dispute:{data.id}\")\n    background.add_task(notify_finance, f\"New dispute {data.id}: {amount} {data.currency}\")\n\n\ndef on_dispute_won(session: Session, event: ProviderEvent, background: BackgroundTasks) -> None:\n    data = event.data\n    amount = from_minor(data.amount, data.currency)\n    ledger.credit(session, data.account_reference, amount, source=f\"dispute-won:{data.id}\")\n\n\nHANDLERS: dict[str, Callable[[Session, ProviderEvent, BackgroundTasks], None]] = {\n    \"payment.succeeded\": on_payment_succeeded,\n    \"payment.failed\": on_payment_failed,\n    \"refund.created\": on_refund_created,\n    \"dispute.opened\": on_dispute_opened,\n    \"dispute.won\": on_dispute_won,\n}\n\n\n# ---------------- endpoints ----------------\n\n\ndef process(session: Session, event: ProviderEvent, background: BackgroundTasks) -> bool:\n    \"\"\"Book one event. Returns False for types this service does not need.\"\"\"\n    handler = HANDLERS.get(event.type)\n    if handler is None:\n        return False\n    session.add(WebhookEvent(provider_event_id=event.id, type=event.type, payload=event.model_dump(mode=\"json\")))\n    handler(session, event, background)\n    session.commit()\n    return True\n\n\n@router.post(\"/webhook\")\nasync def receive(\n    request: Request,\n    background: BackgroundTasks,\n    session: Database,\n    provider_signature: Annotated[str, Header()],\n) -> dict[str, bool]:\n    \"\"\"The provider repeats a delivery for three days until it gets a 2xx answer.\"\"\"\n    body = await request.body()\n    if len(body) > MAX_BODY:\n        raise HTTPException(status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, \"event too large\")\n    verify_signature(body, provider_signature, settings.webhook_secret)\n    try:\n        event = ProviderEvent.model_validate_json(body)\n    except ValidationError as exc:\n        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, \"unknown event format\") from exc\n\n    try:\n        handled = await run_in_threadpool(process, session, event, background)\n    except Exception:\n        await run_in_threadpool(session.rollback)\n        background.tasks.clear()\n        logger.exception(\"event %s (%s) could not be booked\", event.id, event.type)\n        return {\"handled\": False}\n    return {\"handled\": handled}\n\n\n@router.get(\"/events\", response_model=list[EventOut], dependencies=[Depends(require_finance_team)])\ndef recent_events(session: Database, limit: Annotated[int, Query(ge=1, le=200)] = 50) -> list[EventOut]:\n    rows = session.scalars(select(WebhookEvent).order_by(WebhookEvent.received_at.desc()).limit(limit)).all()\n    return [EventOut(id=r.provider_event_id, type=r.type, received_at=r.received_at, error=r.error) for r in rows]\n\n\n@router.get(\"/totals\", response_model=list[Totals], dependencies=[Depends(require_finance_team)])\ndef totals(session: Database, days: Annotated[int, Query(ge=1, le=366)] = 30) -> list[Totals]:\n    since = datetime.now(UTC) - timedelta(days=days)\n    rows = session.execute(\n        select(Payment.currency, func.count(Payment.id), func.sum(Payment.amount))\n        .where(Payment.status == \"succeeded\", Payment.created_at >= since)\n        .group_by(Payment.currency)\n        .order_by(Payment.currency)\n    ).all()\n    return [Totals(currency=currency, payments=count, amount=amount) for currency, count, amount in rows]\n\n\n@router.get(\"/accounts/{reference}/balance\", dependencies=[Depends(require_finance_team)])\ndef balance(reference: str, session: Database) -> dict[str, str]:\n    account = session.scalar(select(Account).where(Account.reference == reference))\n    if account is None:\n        raise HTTPException(status.HTTP_404_NOT_FOUND, \"unknown account\")\n    return {\"reference\": account.reference, \"balance\": str(account.balance), \"currency\": account.currency}\n",
+  "context_files": {
+    "app/payments/provider.py": "\"\"\"Types and calls of the payment provider (API version 2026-03).\"\"\"\nfrom decimal import Decimal\n\nimport httpx\nfrom pydantic import BaseModel\n\nfrom app.config import settings\n\nZERO_DECIMAL = {\"JPY\", \"KRW\", \"CLP\"}\n\n\nclass ProviderObject(BaseModel):\n    \"\"\"`amount` is an integer in the smallest unit of the currency: 1999 means 19.99 EUR, or 1999 JPY.\"\"\"\n\n    id: str\n    amount: int\n    currency: str\n    account_reference: str\n    charge_id: str | None = None\n    failure_code: str | None = None\n\n\nclass ProviderEvent(BaseModel):\n    \"\"\"Events are delivered at least once and can arrive more than once, also in a different order.\"\"\"\n\n    id: str\n    type: str\n    created: int\n    data: ProviderObject\n\n\ndef from_minor(amount: int, currency: str) -> Decimal:\n    \"\"\"1999, \"EUR\" -> Decimal(\"19.99\")\"\"\"\n    return Decimal(amount) if currency in ZERO_DECIMAL else Decimal(amount) / 100\n\n\ndef fetch_charge(charge_id: str) -> ProviderObject:\n    answer = httpx.get(\n        f\"{settings.provider_url}/charges/{charge_id}\",\n        headers={\"Authorization\": f\"Bearer {settings.provider_key}\"},\n        timeout=10,\n    )\n    answer.raise_for_status()\n    return ProviderObject.model_validate(answer.json())\n",
+    "app/payments/ledger.py": "\"\"\"Account balances. Amounts are decimals in the main unit of the currency: Decimal(\"19.99\") is 19 euros and 99 cents.\n\nAn account has one currency, and the provider only takes payments in that currency.\n\"\"\"\nfrom decimal import Decimal\n\nfrom sqlalchemy.orm import Session\n\nfrom app.models import Account, LedgerEntry\n\n\nclass UnknownAccount(LookupError):\n    pass\n\n\ndef _account(session: Session, reference: str) -> Account:\n    account = session.query(Account).filter_by(reference=reference).with_for_update().one_or_none()\n    if account is None:\n        raise UnknownAccount(reference)\n    return account\n\n\ndef credit(session: Session, reference: str, amount: Decimal, *, source: str) -> LedgerEntry:\n    \"\"\"Adds money to an account. Every call books a new entry.\"\"\"\n    if amount <= 0:\n        raise ValueError(\"amount must be positive\")\n    account = _account(session, reference)\n    account.balance += amount\n    entry = LedgerEntry(account=account, amount=amount, source=source)\n    session.add(entry)\n    return entry\n\n\ndef debit(session: Session, reference: str, amount: Decimal, *, source: str) -> LedgerEntry:\n    \"\"\"Takes money from an account. The balance may become negative, for example after a chargeback.\"\"\"\n    if amount <= 0:\n        raise ValueError(\"amount must be positive\")\n    account = _account(session, reference)\n    account.balance -= amount\n    entry = LedgerEntry(account=account, amount=-amount, source=source)\n    session.add(entry)\n    return entry\n",
+    "app/models.py": "from datetime import datetime\nfrom decimal import Decimal\n\nfrom sqlalchemy import JSON, DateTime, ForeignKey, Numeric, String, func\nfrom sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship\n\n\nclass Base(DeclarativeBase):\n    pass\n\n\nclass Account(Base):\n    __tablename__ = \"accounts\"\n    id: Mapped[int] = mapped_column(primary_key=True)\n    reference: Mapped[str] = mapped_column(String(40), unique=True)\n    currency: Mapped[str] = mapped_column(String(3))\n    balance: Mapped[Decimal] = mapped_column(Numeric(14, 2), default=Decimal(\"0\"))\n\n\nclass LedgerEntry(Base):\n    __tablename__ = \"ledger_entries\"\n    id: Mapped[int] = mapped_column(primary_key=True)\n    account_id: Mapped[int] = mapped_column(ForeignKey(\"accounts.id\"), index=True)\n    amount: Mapped[Decimal] = mapped_column(Numeric(14, 2))\n    source: Mapped[str] = mapped_column(String(100), index=True)\n    account: Mapped[Account] = relationship()\n\n\nclass Payment(Base):\n    __tablename__ = \"payments\"\n    id: Mapped[int] = mapped_column(primary_key=True)\n    provider_id: Mapped[str] = mapped_column(String(80), index=True)\n    account_reference: Mapped[str] = mapped_column(String(40), index=True)\n    amount: Mapped[Decimal] = mapped_column(Numeric(14, 2))\n    currency: Mapped[str] = mapped_column(String(3))\n    status: Mapped[str] = mapped_column(String(20))\n    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))\n\n\nclass Dispute(Base):\n    __tablename__ = \"disputes\"\n    id: Mapped[int] = mapped_column(primary_key=True)\n    provider_id: Mapped[str] = mapped_column(String(80), index=True)\n    charge_id: Mapped[str | None] = mapped_column(String(80))\n    account_reference: Mapped[str] = mapped_column(String(40), index=True)\n    amount: Mapped[Decimal] = mapped_column(Numeric(14, 2))\n    currency: Mapped[str] = mapped_column(String(3))\n    respond_by: Mapped[datetime] = mapped_column(DateTime(timezone=True))\n\n\nclass WebhookEvent(Base):\n    __tablename__ = \"webhook_events\"\n    id: Mapped[int] = mapped_column(primary_key=True)\n    provider_event_id: Mapped[str] = mapped_column(String(80), index=True)\n    type: Mapped[str] = mapped_column(String(60))\n    payload: Mapped[dict] = mapped_column(JSON)\n    error: Mapped[str | None] = mapped_column(String(300))\n    received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())\n"
+  },
+  "bugs": [
+    {
+      "match": "if expected != received:",
+      "category": "security",
+      "severity": "medium",
+      "keywords": [
+        "timing",
+        "constant-time",
+        "constant time",
+        "compare_digest"
+      ],
+      "expected": "The comparison stops at the first wrong character; hmac.compare_digest() does not.",
+      "line": 66,
+      "end_line": 66
+    },
+    {
+      "match": "ledger.credit(session, data.account_reference, Decimal(data.amount)",
+      "category": "bug",
+      "severity": "critical",
+      "keywords": [
+        "minor",
+        "cent",
+        "from_minor",
+        "unit",
+        "100",
+        "hundred",
+        "convert"
+      ],
+      "expected": "The amount is in cents, the ledger wants euros: every payment is credited a hundred times too high.",
+      "line": 84,
+      "end_line": 84
+    },
+    {
+      "match": "def on_payment_succeeded(",
+      "category": "bug",
+      "severity": "high",
+      "keywords": [
+        "idempot",
+        "duplicate",
+        "twice",
+        "more than once",
+        "already processed",
+        "already handled",
+        "again",
+        "redeliver",
+        "replay"
+      ],
+      "expected": "Events can arrive more than once, and nothing looks for an event that was already booked.",
+      "until": "return True",
+      "line": 73,
+      "end_line": 153
+    },
+    {
+      "match": "handled = await run_in_threadpool(process",
+      "category": "bug",
+      "severity": "high",
+      "keywords": [
+        "2xx",
+        "200",
+        "retry",
+        "retries",
+        "redeliver",
+        "lost",
+        "swallow",
+        "5xx",
+        "500",
+        "success"
+      ],
+      "expected": "A failed booking is answered with 200, so the provider does not send the event again and the payment is lost.",
+      "until": "return {\"handled\": False}",
+      "line": 174,
+      "end_line": 179
+    }
+  ],
+  "traps": []
+}

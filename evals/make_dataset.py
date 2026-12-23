@@ -313,7 +313,7 @@ def all_cases() -> list[dict]:
     out = []
     for case in CASES:
         out.append({**case, "split": "dev", "suite": "v1", "tags": V1_TAGS.get(case["id"], [])})
-    out.extend({**c, "suite": "v2"} for c in CASES_V2)
+    out.extend({**c, "suite": c.get("suite", "v2")} for c in CASES_V2)
     ids = [c["id"] for c in out]
     assert len(ids) == len(set(ids)), "duplicate case ids"
     codes = [c["code"] for c in out]
@@ -338,7 +338,8 @@ def main():
         if old.name not in keep:
             old.unlink()
     held = [c for c in cases if c["split"] == "heldout"]
-    print(f"wrote {len(cases)} cases ({len(cases) - len(held)} dev, {len(held)} held-out), "
+    large = sum(c["suite"] == "realistic" for c in cases)
+    print(f"wrote {len(cases)} cases ({len(cases) - len(held)} dev, {len(held)} held-out, {large} of them realistic), "
           f"{sum(len(c['bugs']) for c in cases)} labelled problems, "
           f"{sum(len(c.get('traps', [])) for c in cases)} traps -> {OUT}")
 

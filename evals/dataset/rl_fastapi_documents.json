@@ -1,0 +1,127 @@
+{
+  "id": "rl_fastapi_documents",
+  "filename": "app/routes/documents.py",
+  "split": "heldout",
+  "suite": "realistic",
+  "tags": [
+    "realistic",
+    "fastapi",
+    "auth",
+    "file",
+    "concurrency"
+  ],
+  "code": "\"\"\"Document storage: upload, share, download and housekeeping.\"\"\"\nfrom __future__ import annotations\n\nimport hashlib\nimport logging\nimport secrets\nfrom datetime import UTC, datetime, timedelta\nfrom pathlib import Path\nfrom typing import Annotated\n\nimport aiofiles\nfrom fastapi import APIRouter, Depends, HTTPException, Query, UploadFile, status\nfrom fastapi.responses import FileResponse\nfrom pydantic import BaseModel, ConfigDict, Field\nfrom sqlalchemy import delete, func, select, update\nfrom sqlalchemy.ext.asyncio import AsyncSession\n\nfrom app.config import settings\nfrom app.db import get_session\nfrom app.models import Document, Share, User\nfrom app.security import current_user, require_admin\n\nlogger = logging.getLogger(__name__)\nrouter = APIRouter(prefix=\"/documents\", tags=[\"documents\"])\n\nSTORAGE = Path(settings.storage_dir).resolve()\nCHUNK = 1024 * 1024\nMAX_UPLOAD_BYTES = 50 * 1024 * 1024\nALLOWED_TYPES = {\"application/pdf\", \"image/png\", \"image/jpeg\", \"text/plain\"}\n\nSession = Annotated[AsyncSession, Depends(get_session)]\nCurrentUser = Annotated[User, Depends(current_user)]\n\n\nclass DocumentOut(BaseModel):\n    model_config = ConfigDict(from_attributes=True)\n\n    id: int\n    name: str\n    content_type: str\n    size: int\n    created_at: datetime\n\n\nclass DocumentPatch(BaseModel):\n    name: str = Field(min_length=1, max_length=200)\n\n\nclass ShareIn(BaseModel):\n    email: str = Field(max_length=254)\n    days: int = Field(default=7, ge=1, le=90)\n\n\nclass ShareLink(BaseModel):\n    token: str\n    expires_at: datetime\n\n\nclass Usage(BaseModel):\n    documents: int\n    used_bytes: int\n    quota_bytes: int\n\n\nasync def _owned(session: AsyncSession, user: User, document_id: int) -> Document:\n    \"\"\"The user's own document, or 404. Foreign documents look exactly like missing ones.\"\"\"\n    document = await session.scalar(\n        select(Document).where(Document.id == document_id, Document.owner_id == user.id, Document.deleted_at.is_(None))\n    )\n    if document is None:\n        raise HTTPException(status.HTTP_404_NOT_FOUND, \"document not found\")\n    return document\n\n\nasync def _used_bytes(session: AsyncSession, user_id: int) -> int:\n    total = await session.scalar(\n        select(func.coalesce(func.sum(Document.size), 0)).where(Document.owner_id == user_id, Document.deleted_at.is_(None))\n    )\n    return int(total or 0)\n\n\n@router.get(\"\", response_model=list[DocumentOut])\nasync def list_documents(\n    session: Session,\n    user: CurrentUser,\n    q: Annotated[str | None, Query(max_length=100)] = None,\n    limit: Annotated[int, Query(ge=1, le=100)] = 50,\n    offset: Annotated[int, Query(ge=0)] = 0,\n) -> list[Document]:\n    query = select(Document).where(Document.owner_id == user.id, Document.deleted_at.is_(None))\n    if q:\n        query = query.where(Document.name.icontains(q, autoescape=True))\n    rows = await session.scalars(query.order_by(Document.created_at.desc(), Document.id.desc()).limit(limit).offset(offset))\n    return list(rows)\n\n\n@router.get(\"/usage\", response_model=Usage)\nasync def usage(session: Session, user: CurrentUser) -> Usage:\n    count = await session.scalar(\n        select(func.count(Document.id)).where(Document.owner_id == user.id, Document.deleted_at.is_(None))\n    )\n    return Usage(documents=count or 0, used_bytes=await _used_bytes(session, user.id), quota_bytes=user.quota_bytes)\n\n\n@router.post(\"\", response_model=DocumentOut, status_code=status.HTTP_201_CREATED)\nasync def upload(file: UploadFile, session: Session, user: CurrentUser) -> Document:\n    if file.content_type not in ALLOWED_TYPES:\n        raise HTTPException(status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, \"file type not allowed\")\n    if not file.filename:\n        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, \"file name missing\")\n\n    folder = STORAGE / str(user.id)\n    folder.mkdir(parents=True, exist_ok=True)\n    target = folder / file.filename\n\n    digest = hashlib.sha256()\n    size = 0\n    try:\n        async with aiofiles.open(target, \"wb\") as out:\n            while chunk := await file.read(CHUNK):\n                size += len(chunk)\n                if size > MAX_UPLOAD_BYTES:\n                    raise HTTPException(status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, \"file too large\")\n                digest.update(chunk)\n                await out.write(chunk)\n        if await _used_bytes(session, user.id) + size > user.quota_bytes:\n            raise HTTPException(status.HTTP_507_INSUFFICIENT_STORAGE, \"storage quota exceeded\")\n    except HTTPException:\n        target.unlink(missing_ok=True)\n        raise\n\n    document = Document(\n        owner_id=user.id,\n        name=file.filename,\n        path=str(target),\n        content_type=file.content_type,\n        size=size,\n        sha256=digest.hexdigest(),\n    )\n    session.add(document)\n    await session.commit()\n    await session.refresh(document)\n    return document\n\n\n@router.get(\"/{document_id}\", response_model=DocumentOut)\nasync def get_document(document_id: int, session: Session, user: CurrentUser) -> Document:\n    return await _owned(session, user, document_id)\n\n\n@router.patch(\"/{document_id}\", response_model=DocumentOut)\nasync def rename_document(document_id: int, patch: DocumentPatch, session: Session, user: CurrentUser) -> Document:\n    document = await _owned(session, user, document_id)\n    document.name = patch.name.strip() or document.name\n    await session.commit()\n    await session.refresh(document)\n    return document\n\n\n@router.get(\"/{document_id}/content\")\nasync def download(document_id: int, session: Session, user: CurrentUser) -> FileResponse:\n    document = await session.get(Document, document_id)\n    if document is None or document.deleted_at is not None:\n        raise HTTPException(status.HTTP_404_NOT_FOUND, \"document not found\")\n    path = Path(document.path)\n    if not path.is_file():\n        logger.error(\"file of document %d is missing\", document.id)\n        raise HTTPException(status.HTTP_410_GONE, \"the file is no longer available\")\n    logger.info(\"user %d downloads document %d\", user.id, document.id)\n    return FileResponse(path, media_type=document.content_type, filename=document.name)\n\n\n@router.delete(\"/{document_id}\", status_code=status.HTTP_204_NO_CONTENT)\nasync def delete_document(document_id: int, session: Session, user: CurrentUser) -> None:\n    document = await _owned(session, user, document_id)\n    document.deleted_at = datetime.now(UTC)\n    await session.execute(delete(Share).where(Share.document_id == document.id))\n    await session.commit()\n\n\n@router.post(\"/{document_id}/shares\", response_model=ShareLink, status_code=status.HTTP_201_CREATED)\nasync def share_document(document_id: int, body: ShareIn, session: Session, user: CurrentUser) -> ShareLink:\n    document = await _owned(session, user, document_id)\n    share = Share(\n        document_id=document.id,\n        email=body.email.strip().lower(),\n        token=secrets.token_urlsafe(32),\n        expires_at=datetime.now(UTC) + timedelta(days=body.days),\n    )\n    session.add(share)\n    await session.commit()\n    return ShareLink(token=share.token, expires_at=share.expires_at)\n\n\n@router.get(\"/shared/{token}/content\")\nasync def download_shared(token: str, session: Session) -> FileResponse:\n    \"\"\"Download with a share link. The link itself is the permission, so no login is needed.\"\"\"\n    row = (\n        await session.execute(\n            select(Share, Document)\n            .join(Document, Document.id == Share.document_id)\n            .where(Share.token == token, Share.expires_at > datetime.now(UTC), Document.deleted_at.is_(None))\n        )\n    ).first()\n    if row is None:\n        raise HTTPException(status.HTTP_404_NOT_FOUND, \"link not found\")\n    share, document = row\n    path = Path(document.path)\n    if not path.is_file():\n        raise HTTPException(status.HTTP_410_GONE, \"the file is no longer available\")\n    await session.execute(update(Share).where(Share.id == share.id).values(downloads=Share.downloads + 1))\n    await session.commit()\n    return FileResponse(path, media_type=document.content_type, filename=document.name)\n\n\n@router.delete(\"/{document_id}/shares\", status_code=status.HTTP_204_NO_CONTENT)\nasync def revoke_shares(document_id: int, session: Session, user: CurrentUser) -> None:\n    document = await _owned(session, user, document_id)\n    await session.execute(delete(Share).where(Share.document_id == document.id))\n    await session.commit()\n\n\nadmin = APIRouter(prefix=\"/admin/documents\", tags=[\"admin\"])\n\n\n@admin.get(\"/usage\", dependencies=[Depends(require_admin)])\nasync def usage_by_user(session: Session) -> list[dict[str, int]]:\n    rows = await session.execute(\n        select(Document.owner_id, func.count(Document.id), func.coalesce(func.sum(Document.size), 0))\n        .where(Document.deleted_at.is_(None))\n        .group_by(Document.owner_id)\n        .order_by(func.sum(Document.size).desc())\n        .limit(100)\n    )\n    return [{\"user_id\": owner, \"documents\": count, \"bytes\": int(size)} for owner, count, size in rows]\n\n\n@admin.post(\"/purge\", dependencies=[Depends(require_admin)])\nasync def purge_deleted(session: Session, days: Annotated[int, Query(ge=1, le=365)] = 30) -> dict[str, int]:\n    \"\"\"Remove the files of documents that were deleted more than `days` days ago.\"\"\"\n    limit = datetime.now(UTC) - timedelta(days=days)\n    documents = list(await session.scalars(select(Document).where(Document.deleted_at < limit).limit(500)))\n    for document in documents:\n        Path(document.path).unlink(missing_ok=True)\n        await session.delete(document)\n    await session.commit()\n    return {\"purged\": len(documents)}\n\n\n@admin.post(\"/{document_id}/transfer\")\nasync def transfer_ownership(document_id: int, new_owner_id: int, session: Session, user: CurrentUser) -> DocumentOut:\n    \"\"\"Give a document to another user, for example when somebody leaves the company.\"\"\"\n    document = await session.get(Document, document_id)\n    new_owner = await session.get(User, new_owner_id)\n    if document is None or new_owner is None:\n        raise HTTPException(status.HTTP_404_NOT_FOUND, \"document or user not found\")\n    document.owner_id = new_owner.id\n    await session.commit()\n    await session.refresh(document)\n    logger.info(\"document %d now belongs to user %d (by %d)\", document.id, new_owner.id, user.id)\n    return DocumentOut.model_validate(document)\n",
+  "context_files": {},
+  "bugs": [
+    {
+      "match": "target = folder / file.filename",
+      "category": "security",
+      "severity": "critical",
+      "keywords": [
+        "traversal",
+        "../",
+        "outside",
+        "sanitiz",
+        "sanitis",
+        "arbitrary",
+        "untrusted",
+        "user-controlled",
+        "user-supplied"
+      ],
+      "expected": "The file name comes from the client, so ../ writes outside of the user's folder.",
+      "line": 114,
+      "end_line": 114
+    },
+    {
+      "match": "target = folder / file.filename",
+      "category": "bug",
+      "severity": "high",
+      "keywords": [
+        "overwrit",
+        "same name",
+        "collision",
+        "already exist",
+        "unique",
+        "replace"
+      ],
+      "expected": "A second upload with the same name replaces the file of an older document (and a refused one deletes it).",
+      "until": "target.unlink(missing_ok=True)",
+      "line": 114,
+      "end_line": 129
+    },
+    {
+      "match": "if await _used_bytes(session, user.id) + size > user.quota_bytes:",
+      "category": "bug",
+      "severity": "medium",
+      "keywords": [
+        "race",
+        "lock",
+        "concurren",
+        "atomic",
+        "parallel",
+        "simultan",
+        "at the same time",
+        "toctou"
+      ],
+      "expected": "Parallel uploads all see the old usage and pass the quota together.",
+      "line": 126,
+      "end_line": 126
+    },
+    {
+      "match": "async def download(",
+      "category": "security",
+      "severity": "high",
+      "keywords": [
+        "authoriz",
+        "authoris",
+        "permission",
+        "owner",
+        "idor",
+        "access control",
+        "access check",
+        "belong",
+        "other user",
+        "another user",
+        "any user",
+        "any authenticated",
+        "any logged",
+        "membership",
+        "privilege",
+        "unauthori"
+      ],
+      "expected": "The content of any document can be downloaded by its number; the other routes use _owned().",
+      "until": "raise HTTPException(status.HTTP_404_NOT_FOUND",
+      "line": 161,
+      "end_line": 164
+    },
+    {
+      "match": "@admin.post(\"/{document_id}/transfer\")",
+      "category": "security",
+      "severity": "critical",
+      "keywords": [
+        "authoriz",
+        "authoris",
+        "permission",
+        "owner",
+        "idor",
+        "access control",
+        "access check",
+        "belong",
+        "other user",
+        "another user",
+        "any user",
+        "any authenticated",
+        "any logged",
+        "membership",
+        "privilege",
+        "unauthori",
+        "admin"
+      ],
+      "expected": "The only admin route without require_admin: every user can take over every document.",
+      "until": "document.owner_id = new_owner.id",
+      "line": 250,
+      "end_line": 257
+    }
+  ],
+  "traps": []
+}

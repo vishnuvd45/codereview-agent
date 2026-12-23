@@ -1,0 +1,96 @@
+{
+  "id": "rl_express_auth_middleware",
+  "filename": "src/middleware/auth.js",
+  "split": "heldout",
+  "suite": "realistic",
+  "tags": [
+    "realistic",
+    "express",
+    "middleware",
+    "auth",
+    "leak"
+  ],
+  "code": "'use strict';\n\n/**\n * Authentication and request limits for the public API.\n *\n * Order in app.js: requestId, limiter, authenticate, routes, errorHandler.\n * Access tokens are short-lived JWTs; machine clients use API keys that are stored as SHA-256 digests.\n */\n\nconst crypto = require('node:crypto');\nconst jwt = require('jsonwebtoken');\n\nconst { findApiKey, touchApiKey, findUser, revokedBefore } = require('../db/identities');\nconst { config } = require('../config');\nconst { logger } = require('../logger');\n\nconst PUBLIC_PATHS = ['/health', '/login', '/signup', '/password/reset', '/webhooks/stripe'];\nconst WINDOW_MS = 60_000;\nconst DEFAULT_LIMIT = 120;\nconst API_KEY = /^sk_(?:live|test)_[A-Za-z0-9]{32}$/;\n\nconst ROLE_LEVEL = Object.freeze({ viewer: 1, editor: 2, admin: 3, owner: 4 });\n\nclass HttpError extends Error {\n  constructor(status, code, message) {\n    super(message);\n    this.name = 'HttpError';\n    this.status = status;\n    this.code = code;\n  }\n}\n\nfunction sha256(text) {\n  return crypto.createHash('sha256').update(text).digest('hex');\n}\n\nfunction requestId(req, res, next) {\n  const given = req.get('x-request-id');\n  req.id = given && /^[\\w-]{8,64}$/.test(given) ? given : crypto.randomUUID();\n  res.set('x-request-id', req.id);\n  next();\n}\n\n// ---------------------------------------------------------------- limits\n\nconst windows = new Map();\n\n/** At most `limit` requests per minute and address, counted in this process. `trust proxy` is set in app.js. */\nfunction limiter({ limit = DEFAULT_LIMIT, windowMs = WINDOW_MS } = {}) {\n  return function limitRequests(req, res, next) {\n    const key = req.ip;\n    const now = Date.now();\n    let entry = windows.get(key);\n    if (!entry || now - entry.start >= windowMs) {\n      entry = { start: now, count: 0 };\n      windows.set(key, entry);\n    }\n    entry.count += 1;\n    res.set('ratelimit-limit', String(limit));\n    res.set('ratelimit-remaining', String(Math.max(limit - entry.count, 0)));\n    if (entry.count > limit) {\n      res.set('retry-after', String(Math.ceil((entry.start + windowMs - now) / 1000)));\n      return next(new HttpError(429, 'rate_limited', 'Too many requests'));\n    }\n    return next();\n  };\n}\n\n// ---------------------------------------------------------------- who is calling\n\nfunction isPublic(req) {\n  return PUBLIC_PATHS.some((path) => req.originalUrl.includes(path));\n}\n\nfunction bearerToken(req) {\n  const header = req.get('authorization') || '';\n  const [scheme, token] = header.split(' ');\n  if (!token || scheme.toLowerCase() !== 'bearer') {\n    return null;\n  }\n  return token.trim();\n}\n\nasync function fromApiKey(token) {\n  const key = await findApiKey(sha256(token));\n  if (!key || key.disabled) {\n    throw new HttpError(401, 'invalid_key', 'This API key is not valid');\n  }\n  if (key.expiresAt && key.expiresAt.getTime() <= Date.now()) {\n    throw new HttpError(401, 'expired_key', 'This API key has expired');\n  }\n  touchApiKey(key.id).catch((err) => logger.warn({ err, key: key.id }, 'last use of the key was not stored'));\n  return { kind: 'key', id: key.id, tenantId: key.tenantId, role: key.role, scopes: new Set(key.scopes) };\n}\n\nasync function fromAccessToken(token) {\n  let claims;\n  try {\n    claims = jwt.verify(token, config.jwt.publicKey, {\n      algorithms: ['RS256'],\n      issuer: config.jwt.issuer,\n      audience: config.jwt.audience,\n    });\n  } catch (err) {\n    if (err.name === 'TokenExpiredError') {\n      throw new HttpError(401, 'expired_token', 'The access token has expired');\n    }\n    throw new HttpError(401, 'invalid_token', 'The access token is not valid');\n  }\n  const cutoff = await revokedBefore(claims.sub);\n  if (cutoff && claims.iat * 1000 < cutoff.getTime()) {\n    throw new HttpError(401, 'revoked_token', 'Please log in again');\n  }\n  const user = await findUser(claims.sub);\n  if (!user || !user.active) {\n    throw new HttpError(401, 'unknown_user', 'This account is not active');\n  }\n  return {\n    kind: 'user',\n    id: user.id,\n    tenantId: user.tenantId,\n    role: user.role,\n    scopes: new Set(['read', 'write']),\n  };\n}\n\n/** Sets req.caller, or ends the request with 401. */\nasync function authenticate(req, res, next) {\n  if (isPublic(req)) {\n    return next();\n  }\n  const token = bearerToken(req);\n  if (!token) {\n    return next(new HttpError(401, 'missing_token', 'Authentication is required'));\n  }\n  try {\n    req.caller = API_KEY.test(token) ? await fromApiKey(token) : await fromAccessToken(token);\n    return next();\n  } catch (err) {\n    if (err instanceof HttpError) {\n      return next(err);\n    }\n    logger.error({ err, requestId: req.id }, 'the identity of a caller could not be checked');\n    return next();\n  }\n}\n\n// ---------------------------------------------------------------- what may the caller do\n\nfunction requireCaller(req) {\n  if (!req.caller) {\n    throw new HttpError(401, 'missing_token', 'Authentication is required');\n  }\n  return req.caller;\n}\n\nfunction requireRole(minimum) {\n  const needed = ROLE_LEVEL[minimum];\n  if (!needed) {\n    throw new Error(`unknown role ${minimum}`);\n  }\n  return function checkRole(req, res, next) {\n    const caller = req.caller;\n    if (caller && ROLE_LEVEL[caller.role] < needed) {\n      return next(new HttpError(403, 'forbidden', `This needs the role ${minimum}`));\n    }\n    return next();\n  };\n}\n\nfunction requireScope(scope) {\n  return function checkScope(req, res, next) {\n    try {\n      if (!requireCaller(req).scopes.has(scope)) {\n        return next(new HttpError(403, 'missing_scope', `This needs the scope ${scope}`));\n      }\n      return next();\n    } catch (err) {\n      return next(err);\n    }\n  };\n}\n\n/** For routes like /tenants/:tenantId/...: callers only reach their own tenant. */\nfunction requireTenant(param = 'tenantId') {\n  return function checkTenant(req, res, next) {\n    try {\n      const caller = requireCaller(req);\n      if (String(caller.tenantId) !== String(req.params[param])) {\n        return next(new HttpError(404, 'not_found', 'Not found'));\n      }\n      return next();\n    } catch (err) {\n      return next(err);\n    }\n  };\n}\n\n// ---------------------------------------------------------------- errors\n\n// Express recognises an error handler by its four parameters.\n// eslint-disable-next-line no-unused-vars\nfunction errorHandler(err, req, res, next) {\n  if (res.headersSent) {\n    return next(err);\n  }\n  if (err instanceof HttpError) {\n    return res.status(err.status).json({ error: err.code, message: err.message, requestId: req.id });\n  }\n  if (err.type === 'entity.too.large' || err.type === 'entity.parse.failed') {\n    return res.status(err.status).json({ error: 'bad_body', message: 'The request body cannot be read', requestId: req.id });\n  }\n  logger.error({ err, requestId: req.id, path: req.path }, 'request failed');\n  return res.status(500).json({ error: 'internal', message: 'Something went wrong', requestId: req.id });\n}\n\nmodule.exports = {\n  HttpError,\n  authenticate,\n  errorHandler,\n  limiter,\n  requestId,\n  requireRole,\n  requireScope,\n  requireTenant,\n};\n",
+  "context_files": {},
+  "bugs": [
+    {
+      "match": "const windows = new Map();",
+      "category": "performance",
+      "severity": "medium",
+      "keywords": [
+        "leak",
+        "never removed",
+        "not removed",
+        "never deleted",
+        "cleanup",
+        "clean up",
+        "cleaned",
+        "unbounded",
+        "grows",
+        "evict",
+        "remove",
+        "memory"
+      ],
+      "expected": "One entry per address is added and none is ever removed.",
+      "until": "windows.set(key, entry);",
+      "line": 46,
+      "end_line": 56
+    },
+    {
+      "match": "return PUBLIC_PATHS.some((path) => req.originalUrl.includes(path));",
+      "category": "security",
+      "severity": "critical",
+      "keywords": [
+        "includes",
+        "bypass",
+        "substring",
+        "query",
+        "startswith",
+        "exact",
+        "prefix",
+        "contain"
+      ],
+      "expected": "The path only has to occur somewhere in the address: /orders?x=/login skips the login check.",
+      "line": 72,
+      "end_line": 72
+    },
+    {
+      "match": "logger.error({ err, requestId: req.id }, 'the identity of a caller could not be checked');",
+      "category": "security",
+      "severity": "high",
+      "keywords": [
+        "next()",
+        "fail open",
+        "fails open",
+        "fail-open",
+        "unauthenticated",
+        "without auth",
+        "continue",
+        "proceed",
+        "bypass"
+      ],
+      "expected": "When the database does not answer, the request goes on without a caller.",
+      "until": "return next();",
+      "line": 143,
+      "end_line": 144
+    },
+    {
+      "match": "if (caller && ROLE_LEVEL[caller.role] < needed) {",
+      "category": "security",
+      "severity": "high",
+      "keywords": [
+        "caller",
+        "undefined",
+        "missing",
+        "unauthenticated",
+        "bypass",
+        "anonymous",
+        "null"
+      ],
+      "expected": "Without a caller, or with an unknown role, the check is passed.",
+      "line": 164,
+      "end_line": 164
+    }
+  ],
+  "traps": []
+}

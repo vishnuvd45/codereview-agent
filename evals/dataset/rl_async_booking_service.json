@@ -1,0 +1,74 @@
+{
+  "id": "rl_async_booking_service",
+  "filename": "booking/service.py",
+  "split": "heldout",
+  "suite": "realistic",
+  "tags": [
+    "realistic",
+    "asyncio",
+    "concurrency",
+    "financial"
+  ],
+  "code": "\"\"\"Seat booking for events: holds, confirmations, waiting list and the clean-up of expired holds.\"\"\"\nfrom __future__ import annotations\n\nimport asyncio\nimport contextlib\nimport json\nimport logging\nimport uuid\nfrom collections.abc import Awaitable, Callable\nfrom dataclasses import asdict, dataclass, field\nfrom datetime import datetime, timedelta, timezone\nfrom typing import Protocol\n\nlogger = logging.getLogger(__name__)\n\nHOLD_TIME = timedelta(minutes=10)\nSWEEP_INTERVAL = 30.0\nMAX_SEATS_PER_HOLD = 8\nMAIL_ATTEMPTS = 3\nMAIL_BACKOFF = 0.5\n\n\nclass Store(Protocol):\n    \"\"\"Small async key-value store (Redis in production, a dictionary in tests).\"\"\"\n\n    async def get(self, key: str) -> str | None: ...\n\n    async def set(self, key: str, value: str) -> None: ...\n\n    async def delete(self, key: str) -> None: ...\n\n    async def keys(self, prefix: str) -> list[str]: ...\n\n\nclass PaymentClient(Protocol):\n    async def capture(self, *, amount_cents: int, token: str, idempotency_key: str) -> str: ...\n\n\nclass Mailer(Protocol):\n    async def send(self, to: str, template: str, data: dict[str, object]) -> None: ...\n\n\nclass BookingError(Exception):\n    \"\"\"Something the customer can be told.\"\"\"\n\n\nclass SoldOut(BookingError):\n    pass\n\n\nclass HoldExpired(BookingError):\n    pass\n\n\n@dataclass\nclass Event:\n    id: str\n    name: str\n    capacity: int\n    price_cents: int\n    booked: int = 0\n    held: int = 0\n\n    @property\n    def free(self) -> int:\n        return self.capacity - self.booked - self.held\n\n\n@dataclass\nclass Hold:\n    id: str\n    event_id: str\n    email: str\n    seats: int\n    expires_at: str\n\n    def expired(self, now: datetime) -> bool:\n        return datetime.fromisoformat(self.expires_at) <= now\n\n\n@dataclass\nclass Booking:\n    id: str\n    event_id: str\n    email: str\n    seats: int\n    charge_id: str\n    created_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())\n\n\nclass KeyedLocks:\n    \"\"\"One asyncio.Lock per key, dropped again when nobody uses it.\"\"\"\n\n    def __init__(self) -> None:\n        self._locks: dict[str, tuple[asyncio.Lock, int]] = {}\n\n    @contextlib.asynccontextmanager\n    async def hold(self, key: str):\n        lock, users = self._locks.get(key, (asyncio.Lock(), 0))\n        self._locks[key] = (lock, users + 1)\n        try:\n            async with lock:\n                yield\n        finally:\n            lock, users = self._locks[key]\n            if users == 1:\n                del self._locks[key]\n            else:\n                self._locks[key] = (lock, users - 1)\n\n\nclass BookingService:\n    \"\"\"Runs as a single process per region, so in-process locks are enough.\"\"\"\n\n    def __init__(\n        self,\n        store: Store,\n        payments: PaymentClient,\n        mailer: Mailer,\n        now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),\n    ):\n        self.store = store\n        self.payments = payments\n        self.mailer = mailer\n        self.now = now\n        self.locks = KeyedLocks()\n        self._sweeper: asyncio.Task[None] | None = None\n\n    # ---------------- life cycle ----------------\n\n    async def start(self) -> None:\n        if self._sweeper is None:\n            self._sweeper = asyncio.create_task(self._sweep_forever(), name=\"hold-sweeper\")\n\n    async def stop(self) -> None:\n        if self._sweeper is not None:\n            self._sweeper.cancel()\n            with contextlib.suppress(asyncio.CancelledError):\n                await self._sweeper\n            self._sweeper = None\n\n    # ---------------- events ----------------\n\n    async def create_event(self, name: str, capacity: int, price_cents: int) -> Event:\n        if capacity < 1 or price_cents < 0:\n            raise ValueError(\"capacity must be positive and the price not negative\")\n        event = Event(id=uuid.uuid4().hex, name=name, capacity=capacity, price_cents=price_cents)\n        await self._save_event(event)\n        return event\n\n    async def get_event(self, event_id: str) -> Event:\n        raw = await self.store.get(f\"event:{event_id}\")\n        if raw is None:\n            raise BookingError(\"unknown event\")\n        return Event(**json.loads(raw))\n\n    async def change_capacity(self, event_id: str, capacity: int) -> Event:\n        async with self.locks.hold(event_id):\n            event = await self.get_event(event_id)\n            if capacity < event.booked + event.held:\n                raise BookingError(\"more seats are taken than the new capacity allows\")\n            event.capacity = capacity\n            await self._save_event(event)\n        await self._notify_waiting_list(event)\n        return event\n\n    # ---------------- holds and bookings ----------------\n\n    async def hold_seats(self, event_id: str, email: str, seats: int) -> Hold:\n        \"\"\"Reserve seats for ten minutes while the customer types in the card number.\"\"\"\n        if not 1 <= seats <= MAX_SEATS_PER_HOLD:\n            raise BookingError(f\"between 1 and {MAX_SEATS_PER_HOLD} seats can be booked at once\")\n        event = await self.get_event(event_id)\n        if event.free < seats:\n            raise SoldOut(f\"only {event.free} seats are left\")\n        hold = Hold(\n            id=uuid.uuid4().hex,\n            event_id=event_id,\n            email=email,\n            seats=seats,\n            expires_at=(self.now() + HOLD_TIME).isoformat(),\n        )\n        event.held += seats\n        await self._save_event(event)\n        await self.store.set(f\"hold:{hold.id}\", json.dumps(asdict(hold)))\n        return hold\n\n    async def release_hold(self, hold_id: str) -> None:\n        hold = await self._get_hold(hold_id)\n        if hold is None:\n            return\n        async with self.locks.hold(hold.event_id):\n            await self._release(hold_id)\n\n    async def confirm(self, hold_id: str, card_token: str) -> Booking:\n        \"\"\"Charge the card and turn a hold into a booking.\n\n        The lock is held during the payment, so the sweeper cannot take the seats away in the meantime. The app retries this\n        call when it gets no answer.\n        \"\"\"\n        hold = await self._get_hold(hold_id)\n        if hold is None:\n            raise HoldExpired(\"the reservation has expired\")\n        async with self.locks.hold(hold.event_id):\n            hold = await self._get_hold(hold_id)\n            if hold is None or hold.expired(self.now()):\n                raise HoldExpired(\"the reservation has expired\")\n            event = await self.get_event(hold.event_id)\n            charge_id = await self.payments.capture(\n                amount_cents=event.price_cents * hold.seats,\n                token=card_token,\n                idempotency_key=uuid.uuid4().hex,\n            )\n            booking = Booking(\n                id=hold.id, event_id=event.id, email=hold.email, seats=hold.seats, charge_id=charge_id\n            )\n            event.held -= hold.seats\n            event.booked += hold.seats\n            await self.store.set(f\"booking:{booking.id}\", json.dumps(asdict(booking)))\n            await self._save_event(event)\n            await self.store.delete(f\"hold:{hold.id}\")\n        asyncio.create_task(self._send_confirmation(booking, event))\n        return booking\n\n    # ---------------- waiting list ----------------\n\n    async def join_waiting_list(self, event_id: str, email: str) -> int:\n        \"\"\"Returns the position on the list, starting with 1.\"\"\"\n        async with self.locks.hold(event_id):\n            await self.get_event(event_id)\n            waiting = await self._waiting(event_id)\n            if email not in waiting:\n                waiting.append(email)\n                await self.store.set(f\"waiting:{event_id}\", json.dumps(waiting))\n            return waiting.index(email) + 1\n\n    async def _notify_waiting_list(self, event: Event) -> None:\n        async with self.locks.hold(event.id):\n            current = await self.get_event(event.id)\n            waiting = await self._waiting(event.id)\n            lucky, rest = waiting[: max(current.free, 0)], waiting[max(current.free, 0) :]\n            if not lucky:\n                return\n            await self.store.set(f\"waiting:{event.id}\", json.dumps(rest))\n        for email in lucky:\n            await self._mail(email, \"seats-available\", {\"event\": event.name})\n\n    # ---------------- expired holds ----------------\n\n    async def _sweep_forever(self) -> None:\n        while True:\n            try:\n                await self.sweep()\n            except Exception:\n                logger.exception(\"the clean-up of expired holds failed; next attempt in %.0f s\", SWEEP_INTERVAL)\n            await asyncio.sleep(SWEEP_INTERVAL)\n\n    async def sweep(self) -> int:\n        \"\"\"Give the seats of expired holds back. Returns how many holds were removed.\"\"\"\n        removed = 0\n        freed: set[str] = set()\n        for key in await self.store.keys(\"hold:\"):\n            hold = await self._get_hold(key.removeprefix(\"hold:\"))\n            if hold is None or not hold.expired(self.now()):\n                continue\n            async with self.locks.hold(hold.event_id):\n                if await self._release(hold.id):\n                    removed += 1\n                    freed.add(hold.event_id)\n        for event_id in freed:\n            await self._notify_waiting_list(await self.get_event(event_id))\n        return removed\n\n    # ---------------- helpers ----------------\n\n    async def _release(self, hold_id: str) -> bool:\n        \"\"\"Needs the lock of the event.\"\"\"\n        hold = await self._get_hold(hold_id)\n        if hold is None:\n            return False\n        event = await self.get_event(hold.event_id)\n        event.held -= hold.seats\n        await self._save_event(event)\n        await self.store.delete(f\"hold:{hold.id}\")\n        return True\n\n    async def _get_hold(self, hold_id: str) -> Hold | None:\n        raw = await self.store.get(f\"hold:{hold_id}\")\n        return Hold(**json.loads(raw)) if raw else None\n\n    async def _save_event(self, event: Event) -> None:\n        await self.store.set(f\"event:{event.id}\", json.dumps(asdict(event)))\n\n    async def _waiting(self, event_id: str) -> list[str]:\n        raw = await self.store.get(f\"waiting:{event_id}\")\n        return json.loads(raw) if raw else []\n\n    async def _send_confirmation(self, booking: Booking, event: Event) -> None:\n        await self._mail(booking.email, \"booking-confirmed\", {\"event\": event.name, \"seats\": booking.seats, \"id\": booking.id})\n\n    async def _mail(self, to: str, template: str, data: dict[str, object]) -> None:\n        \"\"\"A mail that cannot be delivered must not undo a booking, so failures are only logged.\"\"\"\n        send: Callable[[], Awaitable[None]] = lambda: self.mailer.send(to, template, data)\n        for attempt in range(1, MAIL_ATTEMPTS + 1):\n            try:\n                await send()\n                return\n            except Exception:\n                logger.warning(\"mail '%s' failed (attempt %d of %d)\", template, attempt, MAIL_ATTEMPTS, exc_info=True)\n                if attempt < MAIL_ATTEMPTS:\n                    await asyncio.sleep(MAIL_BACKOFF * 2**attempt)\n",
+  "context_files": {},
+  "bugs": [
+    {
+      "match": "if event.free < seats:",
+      "category": "bug",
+      "severity": "high",
+      "keywords": [
+        "race",
+        "lock",
+        "concurren",
+        "atomic",
+        "parallel",
+        "simultan",
+        "at the same time",
+        "toctou",
+        "overbook",
+        "oversell",
+        "oversold"
+      ],
+      "expected": "The seats are read, compared and written without the lock of the event, so two customers get the same seats.",
+      "until": "await self._save_event(event)",
+      "line": 174,
+      "end_line": 184
+    },
+    {
+      "match": "idempotency_key=uuid.uuid4().hex,",
+      "category": "bug",
+      "severity": "high",
+      "keywords": [
+        "idempoten",
+        "twice",
+        "double",
+        "duplicate",
+        "retry",
+        "retries"
+      ],
+      "expected": "A new key for every attempt: when the app repeats the call, the card is charged twice.",
+      "line": 212,
+      "end_line": 212
+    },
+    {
+      "match": "asyncio.create_task(self._send_confirmation(booking, event))",
+      "category": "bug",
+      "severity": "low",
+      "keywords": [
+        "reference",
+        "garbage",
+        "fire-and-forget",
+        "fire and forget",
+        "not awaited",
+        "never awaited",
+        "lost",
+        "tracked",
+        "cancel"
+      ],
+      "expected": "Nobody keeps the task, so it can be collected before the mail is sent, and stop() does not wait for it.",
+      "line": 222,
+      "end_line": 222
+    }
+  ],
+  "traps": []
+}

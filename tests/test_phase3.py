@@ -96,6 +96,18 @@ def test_tsc_type_errors_ignore_missing_node_types():
     assert [(f.line, f.rule_id) for f in found if f.agent == "Static: tsc"] == [(1, "tsc:TS2322")]
 
 
+@pytest.mark.skipif(not shutil.which("tsc"), reason="TypeScript compiler not installed")
+def test_tsc_reads_jsx_in_tsx_files():
+    code = ("import { useState } from 'react';\n"
+            "export function Counter({ start }: { start: number }) {\n"
+            "  const label: string = start;\n"
+            "  return <p className=\"count\">{label}<br /></p>;\n"
+            "}\n")
+    found, _, status = static.analyze_with_status("src/Counter.tsx", "typescript", code)
+    assert status["tsc"] == "ran"
+    assert [(f.line, f.rule_id) for f in found if f.agent == "Static: tsc"] == [(3, "tsc:TS2322")]  # no syntax errors
+
+
 @pytest.mark.skipif(not shutil.which("eslint"), reason="eslint not installed")
 def test_eslint_correctness_rules_only():
     code = "function f(a) {\n  return a;\n  console.log(1);\n}\nif (NaN === f(1)) { f(2); }\n"

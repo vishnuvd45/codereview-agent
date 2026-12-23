@@ -64,7 +64,7 @@ Docker registry, no Windows and no GitHub App installation. None of them is a mi
 | 19 | Benchmark each model on the same labelled samples | ✅ | `evals/run_evals.py --models`, `scripts/benchmark.ps1` | **pending — no numbers yet** |
 | 20 | Compare accuracy, precision, recall, speed, memory | ✅ | benchmark table columns (recall, precision, F1, P50/P95, peak RAM/VRAM) | pending |
 | 21 | 7B kept as deep-review option | ✅ | `deep` mode routes review agents to 7B | pending |
-| 22 | No paid APIs required | ✅ | Ollama default; hosted providers need `ALLOW_HOSTED_CODE=true` | — |
+| 22 | No paid APIs required | ✅ | Ollama default; hosted providers need `LLM_PROVIDER` to name them | — |
 | 23 | Never fabricate benchmark results | ✅ | `n/a` / "pending" everywhere a number was not measured; stub results labelled `stub-*` | — |
 | 24 | Separate mock-tested from locally validated | ✅ | [VALIDATION_STATUS.md](VALIDATION_STATUS.md), README status line | — |
 

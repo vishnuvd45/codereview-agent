@@ -39,7 +39,18 @@ static-only benchmark stayed at 82% recall / 84% precision / 0 hallucinations.
 
 Model-based evaluation is not run in CI (no GPU); it is run on the laptop (`scripts/benchmark.ps1`).
 
-## GitHub App (`app/github_bot.py`, `app/api/github.py`)
+## Review of a change in GitHub Actions
+
+```yaml
+- uses: actions/checkout@v4
+  with: { fetch-depth: 0 }
+- run: python cli.py --diff "origin/${{ github.base_ref }}...HEAD" --static-only --format github --fail-on high
+```
+Findings appear as annotations at the lines of the pull request, including what the change breaks in other files.
+
+## GitHub App (`app/github_bot.py`, `app/pr_queue.py`, `app/api/github.py`)
+
+Setup, hosting and behaviour: [GITHUB_APP.md](GITHUB_APP.md).
 
 ```mermaid
 sequenceDiagram
@@ -49,12 +60,13 @@ sequenceDiagram
     participant B as bot
     GH->>W: pull_request (X-GitHub-Delivery, signature)
     W->>W: verify HMAC · ignore redelivery · ignore a commit already reviewed
-    W->>B: background task
+    W->>GH: check run queued
+    W->>B: queue of pull requests (5 at a time)
     B->>GH: check run in_progress (or pending status)
-    B->>B: fetch head commit (repository context)
+    B->>B: fetch head and base commit, diff with git
     B->>Q: one job per changed file (one review at a time)
     Q-->>B: reviews
-    B->>B: keep findings on changed lines · fingerprint · quality gate
+    B->>B: cross-file checks · keep findings on changed lines · fingerprint · quality gate
     B->>GH: inline comments not already posted
     B->>GH: edit the one summary comment (or create it)
     B->>GH: complete check (success / failure / neutral) or status

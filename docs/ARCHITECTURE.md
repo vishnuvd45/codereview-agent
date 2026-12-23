@@ -161,7 +161,7 @@ flowchart LR
     P --> C[(answer cache)]
 ```
 
-| Provider | Structured output | Key | Hosted (needs `ALLOW_HOSTED_CODE=true`) |
+| Provider | Structured output | Key | Hosted (needs `LLM_PROVIDER` to name it) |
 | --- | --- | --- | --- |
 | ollama | Ollama `format` = JSON schema | — | no |
 | openai | `response_format: json_object` + schema in the system message | `Authorization: Bearer` | yes, unless the base URL is localhost |

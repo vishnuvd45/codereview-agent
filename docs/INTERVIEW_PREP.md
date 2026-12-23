@@ -103,7 +103,7 @@ exists.
   injected instructions and the scorer checks the review never repeats them.
 - Secrets: deny-list keeps `.env`, keys and private-key blocks out of the index and prompts; keys only in `.env`,
   redacted from logs (`core/llm.redact`, JSON log redaction); health shows booleans; hosted providers need
-  `ALLOW_HOSTED_CODE=true`.
+  `LLM_PROVIDER` naming it (`ALLOW_HOSTED_CODE=false` forbids it).
 - No autonomous change: fixes patch an in-memory copy; approval records a decision; the GitHub bot posts COMMENT
   reviews only.
 - API: optional keys, rate limits, input limits (60,000 characters per file, validated field lengths), audit log,

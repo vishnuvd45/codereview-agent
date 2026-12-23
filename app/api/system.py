@@ -48,7 +48,7 @@ def health() -> dict:
         p = info["providers"].get(s.llm_provider, {})
         info["ready"] = bool(p.get("configured") and p.get("allowed"))
         if p and not p.get("allowed"):
-            info["blocked"] = f"{s.llm_provider} is a hosted API: set ALLOW_HOSTED_CODE=true to send code to it"
+            info["blocked"] = f"{s.llm_provider} is a hosted API and ALLOW_HOSTED_CODE=false forbids sending code to it"
     return info
 
 

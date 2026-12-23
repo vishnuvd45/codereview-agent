@@ -88,7 +88,7 @@ python scripts\backup.py --postgres       # profile full: pg_dump -Fc inside the
 
 Approach for **Azure** (an AWS mapping follows). The app is stateless apart from the database, so it maps onto managed
 services directly. Code review needs a model: either a GPU node running Ollama (code stays in your tenant) or a
-hosted API with `ALLOW_HOSTED_CODE=true` (code is sent to that provider; check its data terms first).
+hosted API by setting `LLM_PROVIDER` (code is sent to that provider; check its data terms first).
 
 | Piece | Azure | AWS |
 | --- | --- | --- |

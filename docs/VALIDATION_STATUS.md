@@ -4,13 +4,26 @@ What has been checked, and how. "Mock-tested" means automated tests with fake mo
 "Locally validated" means run on the target laptop with real models. Nothing below is marked validated until it has
 been run there and the output saved.
 
-Last updated: 2026-12-09 (v2.1.0).
+Last updated: 2026-12-22.
+
+## Added on 2026-12-22: what was checked, and what was not
+
+| Feature | Checked | Not checked |
+| --- | --- | --- |
+| Review of a change (`--diff`, `--staged`, `--pr`) | real `git` repositories in tests (renames, binary files, merges, conflicts); the closed pull request #1 of this repository read from GitHub and reviewed with static tools; stand-in models for the agents | with the real models on the laptop: run `python cli.py --diff HEAD~1`, or `E2E_OLLAMA_URL=http://localhost:11434 pytest -k ollama` |
+| Cross-file checks | tests for each kind of problem; 18 package releases, 2,275 changed files, 0 reports (the set was also used for tuning) | how many real problems they find in real pull requests |
+| OpenAI and Anthropic with current models | request shapes from the providers' documentation, mocked HTTP | no real API call was made (needs a key, costs money) |
+| Cost per review | arithmetic; list prices of 2026-12-22 | against a real bill |
+| GitHub App | signed webhooks, queue, real git fetch from a local repository, checks and comments on a stub of GitHub | as an installed App on github.com; the Compose service `github-app` |
+| MCP server | official Python SDK 1.29 as the client over stdio, HTTP and SSE | inside Claude Code or Cursor; with a long review in a real client |
+| DeepSeek-R1 14B tier | choice of the model, request, `<think>` removal, way back to 7B, all on a stub of Ollama | the real model: that it runs on this laptop, its time, and whether its reviews are better. No accuracy gain is claimed |
+| `--fix`, `--watch`, `--quiet`, formats, `.codereview.yml` | tests; the progress line in a Linux terminal | a Windows terminal |
 
 ## At a glance
 
 | | Mock-tested / measured without a model (CI, cloud) | Locally validated on the laptop |
 | --- | --- | --- |
-| Test suite | **236 passed, 3 skipped** (2026-12-09) (`pytest -q`; skips need a Redis/Postgres server or optional tree-sitter) | **validated 2026-12-07: 186 passed, 0 failed, 20 skipped** (Windows, Python 3.12; skips = runtimes not installed / Docker not started). First run had 8 failures, all fixed (PHASE_LOG) |
+| Test suite | **743 passed, 4 skipped** (2026-12-22) (`pytest -q`; skips need a Redis/Postgres server or optional tree-sitter) | **validated 2026-12-07: 186 passed, 0 failed, 20 skipped** (Windows, Python 3.12; skips = runtimes not installed / Docker not started). First run had 8 failures, all fixed (PHASE_LOG) |
 | Deterministic benchmark | **measured**: static-only 46% recall / 79% precision on 64 cases; 85% / 85% on the original 12 | n/a (same code, no model) |
 | Full pipeline with real models (routing, fallback, one call at a time, resource monitor, Docker sandbox, fixes) | stand-in models | **validated: 10 real reviews 2026-12-07 to 2026-12-09** (README "Real reviews on the laptop"; peak VRAM 2.2–3.5 GB of 4 GB; 7B → 3B fallback on low RAM observed and logged) |
 | Model accuracy on the labelled dataset (configurations, 1.5B/3B/7B/routed) | stand-in models only | **pending — benchmark not run** |
@@ -48,7 +61,7 @@ Nothing in the README or the resume entry claims a laptop result that is not in 
 | Gemini adapter (JSON mode, header key) | yes — mocked HTTP only | pending — no real API call made |
 | OpenAI-compatible adapter (refactored onto shared retry helper) | yes — mocked HTTP only | pending |
 | Retries, 429 Retry-After, timeouts, 5xx, auth errors | yes — mocked HTTP | pending |
-| Hosted opt-in (`ALLOW_HOSTED_CODE`) and key redaction | yes | pending |
+| Hosted opt-in (`LLM_PROVIDER`, `ALLOW_HOSTED_CODE=false`) and key redaction | yes | pending |
 | Fallback provider (e.g. hosted → Ollama) | yes — mocked HTTP | pending |
 | PowerShell scripts | written, not executed (no Windows in cloud) | pending |
 | GitHub App webhook | yes (signed payload tests) | pending |

@@ -469,3 +469,24 @@ proof in either run. Both reported 7 of the 9 planted bugs as verified; `withdra
 in deep mode. Now both have a deterministic rule (`rules:documented-limit`, `rules:short-slice`), general "does not handle exceptions" advice is
 rejected (it had renamed two real findings), the double shell finding is merged, strings broken by a line break in generated tests are
 joined, and the memory check for 7B happens at the call's turn. 3B 74 tokens/s, 7B 11 tokens/s on this machine.
+
+## 2026-12-22: reviews of changes, current cloud models, GitHub App, MCP, premium tier, command line
+
+Six features in one evening. What already existed was extended, not written twice: hosted providers, the webhook, SARIF and the job queue
+were there. The pipeline of agents, the routing table for Ollama, the static tools and the evaluation framework are unchanged; a single-file
+review sends the same prompts as before (tested).
+
+| Feature | Main files | Decisions |
+| --- | --- | --- |
+| Review of a change | `core/diff_parser.py`, `change_source.py`, `cross_file.py`, `pr_reviewer.py`, `ignore.py` | the diff of a pull request is made with git, because GitHub's API cuts large ones off; cross-file problems are found by rules, so they are proof and cost no model time; ignore and settings files come from the state before the change |
+| Cloud models | `core/providers/` | GPT-4o and GPT-4o mini are switched off on 2027-01-14, so GPT-6 Luna and GPT-6.2 Sol are the defaults. The old Anthropic and OpenAI requests would have been refused by current models (temperature, forced tool, `max_tokens`). Setting `LLM_PROVIDER` is the permission to send code |
+| GitHub App | `app/github_bot.py`, `app/pr_queue.py`, `docs/GITHUB_APP.md` | generated tests do not run for pull requests without Docker: the code of a stranger would run next to the App's key |
+| MCP server | `mcp_server/`, `docs/MCP.md` | no dependency on the MCP package; answers the current protocol (2026-07-28, no handshake) and the older ones |
+| Premium tier | `core/routing.py`, `core/providers/ollama_provider.py` | used only when it is installed and only where the table says 7B |
+| Command line | `cli.py`, `core/progress.py`, `config_file.py`, `apply_fixes.py` | `--fix` and the MCP tool write verified fixes only; a `.codereview.yml` in a repository cannot switch on a hosted provider |
+
+Mistakes found while testing, each with a test now: `python -m mcp_server` started inside a project loaded the project's own `app` package;
+the Ollama names in `.env` would have been sent to OpenAI; an empty `OPENAI_BASE_URL=` gave an empty address; a failed review left its
+GitHub check "in progress" for ever; a deleted fork crashed the bot; symbolic links in a pull request could point to files of the server.
+
+Suite: 743 passed, 4 skipped. Static benchmark unchanged: 46% recall, 79% precision on 64 cases. Repairs 73/94, 0 wrongly verified.

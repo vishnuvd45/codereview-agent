@@ -39,7 +39,7 @@ jobs:
           python-version: ${{ env.PYTHON_VERSION }}
       - run: pip install "bandit>=1.7"
       - name: bandit (medium+ severity, medium+ confidence)
-        run: bandit -q -r app core cli.py -ll -ii
+        run: bandit -q -r app core cli.py mcp_server -ll -ii
 
   dependencies:
     runs-on: ubuntu-latest

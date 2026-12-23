@@ -667,7 +667,7 @@ def _run_review(filename: str, code: str, repo_dir: str | None, emit: Emit | Non
           f" · risk {risk}", "level": "info"})
     if client is None:
         from core.llm import check_allowed
-        check_allowed(get_settings().llm_provider)  # no code leaves the machine without ALLOW_HOSTED_CODE=true
+        check_allowed(get_settings().llm_provider)  # no code leaves the machine unless LLM_PROVIDER says so
         if get_settings().llm_fallback_provider:
             check_allowed(get_settings().llm_fallback_provider)
         emit({"type": "log", "tag": "routing", "level": "info",

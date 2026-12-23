@@ -6,7 +6,8 @@ cannot see, AI-written tests run in an isolated Docker sandbox to prove bugs, an
 AI claim the code does not support. Fixes are re-tested in an isolated copy and are only ever *proposed*: a human
 approves, nothing is merged.
 
-Three ways in: a web dashboard, a CLI / CI quality gate, and a GitHub App that reviews pull requests.
+Four ways in: a web dashboard, a CLI / CI quality gate, a GitHub App that reviews pull requests, and an MCP server for Claude
+Code and Cursor. Reviews single files or whole changes, including **what a change breaks in files it does not touch**.
 Free by default (local models); hosted providers are opt-in.
 
 [![CI](https://github.com/vishnuvd45/codereview-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/vishnuvd45/codereview-agent/actions/workflows/ci.yml)
@@ -20,6 +21,24 @@ Free by default (local models); hosted providers are opt-in.
 
 ---
 
+**New: review a change**
+
+```bash
+python cli.py --diff                                   # everything you have not committed yet
+python cli.py --diff HEAD~1                            # since a commit; also main...my-branch
+python cli.py --diff --staged                          # what git commit would record now
+python cli.py --pr https://github.com/owner/repo/pull/123      # nothing is posted
+```
+
+```text
+[HIGH] `get_user` was renamed to `fetch_user`   app/report.py L5 · Cross-file · confirmed
+    - def get_user(db, user_id):
+    + def fetch_user(db, user_id):
+    This line still uses `get_user` from app/users.py, but this change renamed it to `fetch_user`. It fails with AttributeError when it runs.
+```
+
+---
+
 **Contents:** [Problem](#problem) · [Solution](#solution) · [Architecture](#architecture) ·
 [Hardware-aware design](#hardware-aware-design-4-gb-gpu) · [Features](#features) · [Tech stack](#tech-stack) ·
 [Install](#installation) · [Usage](#usage) · [API](#rest-api) · [Screenshots](#screenshots) ·
@@ -28,7 +47,7 @@ Free by default (local models); hosted providers are opt-in.
 
 Docs: [Architecture](docs/ARCHITECTURE.md) · [Hardware profile](docs/HARDWARE_PROFILE.md) ·
 [Validation status](docs/VALIDATION_STATUS.md) · [Benchmark baseline](docs/BENCHMARK_BASELINE.md) ·
-[Security](docs/SECURITY.md) · [CI and GitHub](docs/CI_AND_GITHUB.md) · [Deployment](docs/DEPLOYMENT.md) ·
+[Security](docs/SECURITY.md) · [CI and GitHub](docs/CI_AND_GITHUB.md) · [GitHub App setup](docs/GITHUB_APP.md) · [MCP server](docs/MCP.md) · [Deployment](docs/DEPLOYMENT.md) ·
 [Observability](docs/OBSERVABILITY.md) · [Feedback](docs/FEEDBACK.md) · [Demo script](docs/DEMO_SCRIPT.md) ·
 [Interview prep](docs/INTERVIEW_PREP.md) · [Engineering standards](docs/ENGINEERING_STANDARDS.md) ·
 [Deliverables check](docs/DELIVERABLES.md) · [Phase log](docs/PHASE_LOG.md)
@@ -124,6 +143,9 @@ flowchart TB
 | critic | — | 3B | 7B |
 | fix | 3B | 7B | 7B |
 
+Optional fourth tier: `ollama pull deepseek-r1:14b` (9 GB). When it is installed, the bug, security and critic agents use it wherever the
+table says 7B; without the memory for it they use 7B as before. Its effect on review quality has not been measured.
+
 Every cell is configurable (`MODEL_<AGENT>`, `ROUTE_<MODE>_<AGENT>`, `MODEL_FORCE`). Source: `core/routing.py`.
 
 ## Hardware-aware design (4 GB GPU)
@@ -155,13 +177,22 @@ Ollama. This constraint shaped the architecture and is treated as a feature, not
   validated, repaired (≤ 2), and classified (`source_bug`, `invalid_test`, `environment`, `ambiguous_spec`, `flaky`, `inconclusive`).
 - **Fixes** — standard repairs written by code first (no model call), fix agent only when needed, abstains when the right
   behaviour is not documented; verified / failed / unverified / abstained with per-attempt evidence and regression risk; approve / reject records a decision only.
+- **Reviews of a change** — git diff, staged changes or a pull request: every changed file runs through the pipeline with its diff,
+  findings are grouped by file with before/after lines and limited to what the change touched. **Cross-file checks** (rules, no
+  model) find calls to renamed or removed functions, calls that no longer fit a signature, imports missing from the dependency
+  files, requests for a removed route, migration columns the model class lacks, and conflict markers. `.codereviewignore`, batches
+  for large changes; files beyond `MAX_PR_FILES` get the checks without AI agents, and the result says so.
+- **Project settings** — `.codereview.yml`: mode, severity threshold, ignore patterns and the project's own rules in plain words.
 - **Repository intelligence** — Python `ast`, tree-sitter (optional) or regex for JS/TS/Go/Java; imports, call graph,
   file-hash cache, secret-file deny-list, `REPO_CONTEXT_CHARS` budget.
-- **Providers** — Ollama (default), OpenAI-compatible, Anthropic, Gemini; fallback provider, bounded retries,
-  `Retry-After`, timeouts, `ALLOW_HOSTED_CODE` opt-in, key redaction.
+- **Providers** — Ollama (default), OpenAI and compatible APIs, Anthropic, Gemini, or `LLM_PROVIDER=auto`; fallback provider,
+  bounded retries, `Retry-After`, timeouts, key redaction, tokens and estimated cost per review. Code leaves the machine only when
+  `LLM_PROVIDER` says so.
+- **MCP server** — `review_file`, `review_diff`, `review_pr`, `get_findings`, `apply_fix` for Claude Code, Cursor and others.
 - **Backend** — FastAPI, bounded queue (in-process or Redis + worker), SQLAlchemy + Alembic (SQLite / Postgres),
   optional API keys (localhost exempt), rate limits, audit log, retention.
-- **GitHub** — changed-lines review through the same queue, fingerprinted inline comments (never duplicated), one
+- **GitHub** — queued → in progress → completed check, five pull requests at a time, a newer push stops the review of the old
+  commit; changed-lines review through the same queue, fingerprinted inline comments (never duplicated), one
   summary comment edited in place, check run → commit-status fallback, COMMENT reviews only (never approves/merges).
 - **CI** — ruff, bandit, pip-audit, tests with Postgres + Redis, Docker build + probe, static benchmark thresholds,
   PR quality gate (blocks only on *verified* findings ≥ `GATE_SEVERITY`).
@@ -221,12 +252,29 @@ python cli.py path/to/file.py --mode standard                  # review with mod
 python cli.py src/app.py --repo .                              # with cross-file context
 python cli.py $(git diff --name-only origin/main) --static-only --fail-on high   # CI gate, no model
 python cli.py app.py --report sarif --output review.sarif      # json | md | html | sarif | pdf
+python cli.py --diff --severity critical,high                  # show only these
+python cli.py app.py --fix                                     # write VERIFIED fixes into the file (a copy is kept)
+python cli.py app.py --watch --static-only                     # review again after every save
+python cli.py --diff main --quiet                              # only the exit code: 0 clean, 1 findings, 2 error
+python cli.py --diff main --static-only --format github        # annotations in GitHub Actions (also json, sarif)
 ```
 Exit codes: 0 pass, 1 gate blocked (verified finding ≥ `--fail-on`), 2 usage error, 3 review error.
 
-**GitHub App:** permissions *Pull requests: read & write*, *Contents: read*, optional *Checks* or *Commit statuses*;
-subscribe to *Pull request*; set `GITHUB_APP_ID`, `GITHUB_PRIVATE_KEY_PATH`, `GITHUB_WEBHOOK_SECRET`. Step-by-step:
-[docs/CI_AND_GITHUB.md](docs/CI_AND_GITHUB.md).
+**Settings of a project** (`.codereview.yml` in its main folder, or `--config FILE`):
+```yaml
+mode: standard
+severity_threshold: medium
+ignore_patterns: ["*.test.*", "migrations/", "vendor/"]     # more in .codereviewignore, same syntax as .gitignore
+custom_rules:
+  - All database queries must use parameterized statements
+  - No hardcoded credentials
+llm_provider: ollama        # a hosted provider counts only with --config, so a repository cannot send your code away
+```
+
+**Hosted models:** `LLM_PROVIDER=openai`, `anthropic` or `gemini` with its key in `.env`, or `auto` (the first one with a key, else
+Ollama). Defaults: GPT-6 Luna / GPT-6.2 Sol, Claude Haiku 5.5 / Claude Sonnet 5.6. The review shows tokens and estimated cost.
+
+**GitHub App:** step-by-step in [docs/GITHUB_APP.md](docs/GITHUB_APP.md). **MCP server:** [docs/MCP.md](docs/MCP.md).
 
 Configuration lives in `.env` (all keys documented in `.env.example`).
 
@@ -364,8 +412,17 @@ on Windows) recall is lower: 44% on all 64 cases, because semgrep adds the JS/TS
 | single · multi-agent-noverify · hybrid · hybrid+rag · hybrid+verify+remediation on the labelled cases | **not run yet** — `scripts\benchmark.ps1 -Configs all -Split heldout` on the laptop |
 | per model 1.5B / 3B / 7B / routed (accuracy, latency, peak RAM/VRAM) | **not run yet** — `scripts\benchmark.ps1 -Split heldout` |
 
-Test suite: **236 passed, 3 skipped** (`pytest -q`, Linux, stand-in models) on 2026-12-09; 186 passed, 0 failed,
-20 skipped on Windows on 2026-12-07 (skips: language runtimes not installed).
+#### Cross-file checks (no model)
+
+False alarms on real code: `python -m evals.cross_file_releases` compares consecutive releases of 18 well-known packages (Django,
+Flask, FastAPI, Pydantic, Celery, pytest ...). A released package works, so every report there is probably wrong. 2026-12-22:
+**2,275 changed files, 0 reports.** Two earlier rounds of the same test gave 19 reports that were wrong or of no use, which led to rules for packages moved
+into `src/`, optional imports, nested requirements files and `__getattr__`. So these releases were used to tune the checks: the zero shows
+that they are quiet on this set, not that false alarms are impossible. How many real cross-file problems they find has not been measured
+on real pull requests; the known kinds are covered by tests.
+
+Test suite: **743 passed, 4 skipped** (`pytest -q`, Linux, stand-in models) on 2026-12-22; 519 passed, 1 failed (fixed the same day),
+25 skipped on Windows on 2026-12-22 before the change reviews were added (skips: language runtimes not installed).
 
 What the static numbers say: the deterministic layer is precise on injection, secrets, unsafe eval/deserialisation and
 some performance patterns, but catches almost none of the concurrency, auth-logic, financial or wrong-test problems.
@@ -381,7 +438,7 @@ That gap is what the model agents are for, and what the per-model benchmark will
 - **No autonomous changes:** fixes are applied only to an in-memory copy; approval records a decision; the GitHub bot
   posts COMMENT reviews only and never approves, merges or pushes.
 - **Secrets:** only in `.env` (git-ignored); sent in headers; redacted from logs and errors; `/api/health` reports
-  booleans only; hosted providers need `ALLOW_HOSTED_CODE=true`.
+  booleans only; code goes to a hosted provider only when `LLM_PROVIDER` names one (or `auto`); `ALLOW_HOSTED_CODE=false` forbids it.
 - **API:** optional API keys, per-client rate limits, input size limits, audit log; webhook HMAC + delivery dedup.
 - **Supply chain:** pinned lockfile, bandit + pip-audit in CI.
 
@@ -398,7 +455,10 @@ Threat model and sandbox details: [docs/SECURITY.md](docs/SECURITY.md).
   judge's wrong verdicts are caught automatically only for list-length contradictions.
 - Compose services, Grafana and the GPU compose profile have not been run on the laptop; CI builds the image and
   checks the compose configs.
-- The PR bot is tested with fake PyGithub objects; no real GitHub App installation has been exercised.
+- The GitHub App is tested with a stub of GitHub and real git; it has not run as an installed App yet. Hosted providers, the
+  DeepSeek-R1 tier and the MCP server inside Claude Code or Cursor are tested without the real counterpart too.
+- Cross-file checks are exact for Python and for named JavaScript/TypeScript imports. Methods called on an object, star imports and
+  other languages are left to the agents. A change is reviewed file by file, so 10 files in standard mode take a laptop a long time.
 - Static coverage for Java and TypeScript is low; concurrency and business-logic bugs depend on the models.
 - Rate limits are per process (not shared through Redis); no user accounts / repository management; no pgvector.
 - 7B always spills to CPU on a 4 GB GPU and is the slowest tier by design.
@@ -421,7 +481,7 @@ Threat model and sandbox details: [docs/SECURITY.md](docs/SECURITY.md).
 5. If `requirements.txt` changes, regenerate `requirements.lock` (`uv pip compile --universal`).
 
 Project structure: `app/` (API, jobs, storage, GitHub), `core/` (pipeline, agents, routing, static, verifier,
-sandbox, fixes, reports), `sandbox/` (per-language harnesses), `web/` (dashboard), `evals/` (dataset + scorer),
+sandbox, fixes, reports, change reviews, `providers/`), `mcp_server/` (MCP tools and protocol), `sandbox/` (per-language harnesses), `web/` (dashboard), `evals/` (dataset + scorer),
 `scripts/` (setup / run / benchmark / UI tests), `deploy/` (Prometheus, Grafana), `migrations/` (Alembic), `tests/`.
 
 ## Author

@@ -22,7 +22,7 @@ comments, forged webhooks, resource exhaustion, and wrong claims reaching a pull
 | Prompt injection via reviewed code | models only produce schema-validated JSON; every claim is checked against the code; models cannot run tools or change files | `core/llm.py`, `core/verify.py` |
 | XSS in the web UI | all model and code text is escaped before rendering | `web/app.js` (`esc`) |
 | Secrets committed | `.env` and `*.pem` are git-ignored | `.gitignore` |
-| Code sent to a hosted model without consent | `ALLOW_HOSTED_CODE=true` required for anthropic, gemini and non-local OpenAI-compatible endpoints; checked before a review and on every client creation | `core/llm.py`, `core/graph.py` |
+| Code sent to a hosted model without consent | `LLM_PROVIDER` must name a hosted provider or `auto`; a key in the environment or a `.codereview.yml` of the reviewed repository is not enough, and `ALLOW_HOSTED_CODE=false` forbids it; checked before a review and on every client creation | `core/llm.py`, `core/graph.py` |
 | API keys leaking | keys only in headers (Gemini key never in the URL), redacted from errors and logs, health shows booleans only, keys stripped from local test runs | `core/llm.py`, `app/main.py`, `core/sandbox.py` |
 | Secrets read into prompts | secret-file deny-list and private-key content check before indexing | `core/repo_index.py` |
 | Prompt injection via repository context | retrieved code is labeled as untrusted data in every prompt | `core/prompts.py` |

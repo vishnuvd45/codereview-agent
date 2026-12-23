@@ -79,8 +79,8 @@ def comment_body(f: Finding, suggestion: bool, fp: str = "", checked: bool = Tru
         parts += ["", "**See also:** " + ", ".join(f"`{x}`" for x in f.related[:8])]
     if f.fix and suggestion and checked:
         parts += ["", "```suggestion", f.fix, "```"]
-    elif f.fix:
-        parts += ["", "**Suggested fix:**" if checked else "**Idea (not checked, review before use):**", "```", f.fix, "```"]
+    elif f.fix or f.idea:
+        parts += ["", "**Suggested fix:**" if checked and f.fix else "**Idea (not proven, review before use):**", "```", f.fix or f.idea, "```"]
     if fp:
         parts.append(f"<!-- cra-fp:{fp} -->")
     return "\n".join(parts)

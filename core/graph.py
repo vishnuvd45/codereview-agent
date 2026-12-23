@@ -552,7 +552,12 @@ def fix_node(state: State, config: RunnableConfig) -> dict:
         rt = _rt(config)
         if review is None:
             return {"_status": "skip", "_note": "no review"}
+        def settle(made: list, before: list[Finding] | None = None) -> None:
+            if before is None:                         # what the tools said about this file is already known in this review
+                before = state.get("static_findings", []) + state.get("quality_findings", [])
+            fixes.settle_suggestions(review.findings, made, state["filename"], state["language"], state["code"] if rt.options.use_fixes else "", before)
         if "fix" not in state.get("selected", []) or not rt.options.use_fixes:
+            settle([])
             return {"_status": "skip", "_note": "not run in this mode"}
         s = get_settings()
         change = state.get("change")               # a review of a change does not spend fix time on code it did not touch
@@ -560,6 +565,7 @@ def fix_node(state: State, config: RunnableConfig) -> dict:
         todo = fixes.candidates(wanted, review.tests, s.fix_max_findings, state["code"], state["filename"],
                                 state["language"], state.get("repo_dir"))
         if not todo:
+            settle([])
             return {"_status": "skip", "_note": "no verified finding with a local fix"}
         code, filename, lang = state["code"], state["filename"], state["language"]
         before = fixes.facts(filename, lang, code)
@@ -577,7 +583,7 @@ def fix_node(state: State, config: RunnableConfig) -> dict:
                                log_fn=lambda m, lvl: _log(config, "fix", m, lvl))
             made.append(fx)
         review.fixes = made
-        fixes.settle_suggestions(review.findings, made)
+        settle(made, before)
         n_ok = sum(x.status == "verified" for x in made)
         return {"review": review, "_count": f"{n_ok}/{len(made)} verified",
                 "_note": ", ".join(f"{x.id} {x.status}" for x in made)}

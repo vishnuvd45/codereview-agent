@@ -50,7 +50,7 @@ def run_case(case: Case, use_model: bool = False) -> dict:
     f = policy.apply([f], case.filename, case.code)[0]
     f.status = x["status"]
     facts = fixes.facts(case.filename, case.language, case.code)
-    same = [g for g in facts if g.agent == f.agent and g.line <= f.line <= g.end_line and g.title[:20].lower() == f.title[:20].lower()]
+    same = [g for g in facts if g.agent == f.agent and g.line <= f.line <= g.end_line and f.title[:20].lower() in (g.title[:20].lower(), g.message[:20].lower())]
     if same:                                   # the tool reports it in this environment: use its rule id, as the pipeline does
         f.rule_id = same[0].rule_id
     module = case.filename.rsplit("/", 1)[-1].rsplit(".", 1)[0]

@@ -134,6 +134,17 @@ def _bandit_false_positive(r: dict) -> bool:
     return False
 
 
+# bandit's own sentences are written for security specialists; these say what is wrong. Rules that are not listed keep bandit's text
+BANDIT_TITLES = {
+    "B102": "exec() runs text as code", "B108": "Predictable temporary file path", "B110": "Error is caught and ignored (try/except/pass)",
+    "B201": "Flask debug mode is on", "B301": "Untrusted data is loaded with pickle", "B306": "Insecure temporary file (mktemp)",
+    "B307": "Use of eval", "B311": "random is not safe for security purposes", "B324": "Weak hash (MD5 or SHA-1)",
+    "B501": "Certificate check is switched off", "B506": "Use of unsafe yaml load: the text can create any object",
+    "B602": "Shell injection risk: subprocess call with shell=True", "B604": "Shell injection risk: call with shell=True",
+    "B605": "Shell injection risk: the command runs in a shell", "B608": "SQL injection risk: the query is built from strings",
+}
+
+
 def run_bandit(path: Path) -> list[Finding]:
     out = _run(["bandit", "-q", "-f", "json", "-s", "B101,B403,B404", path.name], str(path.parent))
     try:
@@ -142,7 +153,7 @@ def run_bandit(path: Path) -> list[Finding]:
         return []
     sev = {"HIGH": "high", "MEDIUM": "medium", "LOW": "low"}
     return [_f("bandit", r["line_number"], (r.get("line_range") or [r["line_number"]])[-1],
-               sev.get(r["issue_severity"], "medium"), r["issue_text"].split(".")[0][:80], r["issue_text"],
+               sev.get(r["issue_severity"], "medium"), BANDIT_TITLES.get(r["test_id"]) or r["issue_text"].split(".")[0][:80], r["issue_text"],
                f"bandit {r['test_id']} ({r['test_name']}), confidence {r['issue_confidence'].lower()}",
                rule_id=f"bandit:{r['test_id']}", cwe=f"CWE-{r['issue_cwe']['id']}" if r.get("issue_cwe") else "")
             for r in items if not _bandit_false_positive(r)]
@@ -412,9 +423,10 @@ def _rules_python(code: str, lines: list[str]) -> list[Finding]:
                 leaks.append((fn.name, line_no))
     if leaks:
         names = ", ".join(n for n, _ in leaks)
-        out.append(_f("rules", leaks[0][1], leaks[0][1], "medium", "Connections are never closed",
-                      f"A connection or file is opened and never closed in {len(leaks)} function(s): {names}. "
-                      "This leaks resources and can lock the database. Use 'with' or close it in 'finally'.",
+        files = all(re.search(r"=\s*open\(", lines[at - 1]) for _, at in leaks)
+        out.append(_f("rules", leaks[0][1], leaks[0][1], "medium", "File is never closed" if files else "Connections are never closed",
+                      f"A {'file' if files else 'connection or file'} is opened and never closed in {len(leaks)} function(s): {names}. "
+                      f"This leaks resources{'' if files else ' and can lock the database'}. Use 'with' or close it in 'finally'.",
                       f"no close() or 'with' for the opened resource in: {names}"))
 
     for fn in funcs:

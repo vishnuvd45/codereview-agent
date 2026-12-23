@@ -208,7 +208,7 @@ def violations(before: str, after: str, finding: Finding, language: str, replace
             if cat == "sql":
                 out += _sql_rules(old, new, finding)
             if cat == "command":
-                out += _command_rules(new)
+                out += [r for r in _command_rules(new) if r not in _command_rules(old)]
     else:
         names = Counter(FOREIGN_DEF.findall(before)) - Counter(FOREIGN_DEF.findall(after))
         if names:
@@ -298,6 +298,11 @@ def _command_rules(new: ast.Module) -> list[str]:
     """["echo", text] without a shell: no tool complains, but on Windows there is no program called echo."""
     from core.repairs import RUNNERS, SHELL_BUILTINS
     for c in ast.walk(new):
+        if isinstance(c, ast.Call) and ast.unparse(c.func) in RUNNERS and c.args and isinstance(c.args[0], (ast.JoinedStr, ast.BinOp)) \
+                and not isinstance(getattr(c.args[0], "left", None), (ast.List, ast.Tuple)) and " " in "".join(
+                    str(x.value) for x in ast.walk(c.args[0]) if isinstance(x, ast.Constant)) \
+                and not any(k.arg == "shell" and not (isinstance(k.value, ast.Constant) and not k.value.value) for k in c.keywords):
+            return ["without a shell the command must be a list; one text is taken as the name of the program and fails on Linux and macOS"]
         if not (isinstance(c, ast.Call) and ast.unparse(c.func) in RUNNERS and c.args and isinstance(c.args[0], (ast.List, ast.Tuple))):
             continue
         first = c.args[0].elts[0] if c.args[0].elts else None

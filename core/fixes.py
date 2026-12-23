@@ -500,19 +500,48 @@ def propose(*, filename: str, language: str, code: str, finding: Finding, tests:
     return fx
 
 
-def settle_suggestions(findings: list[Finding], made: list[Fix]) -> None:
-    """After the fix agent: `finding.fix` is what the terminal, the web page and GitHub show next to a finding. A tried
-    suggestion stays only when it is the verified patch; one that failed its checks is removed (laptop 2026-12-22: a
-    shell-injection "fix" that still used shell=True was printed as the fix)."""
-    by = {f.id: f for f in findings}
-    for fx in made:
-        f = by.get(fx.finding_id)
-        if f is None:
+MAX_IDEAS = 6            # suggestions checked per review; each costs one run of the static tools, no model call
+
+
+def settle_suggestions(findings: list[Finding], made: list[Fix], filename: str = "", language: str = "", code: str = "",
+                       before_facts: list[Finding] | None = None) -> None:
+    """Decides what stands next to each finding as its fix. `finding.fix` is only ever a replacement that was verified.
+    Everything else a model or a tool suggested moves to `finding.idea`, and an idea that is wrong by itself (it does not
+    parse, breaks a patch rule, adds a new tool finding or leaves the old one) is dropped.
+    Laptop 2026-12-22: a shell-injection "fix" that still used shell=True was printed as the fix. Cloud run 2026-12-22:
+    `if y == 0: return None; return x / y` (None for every other y) was printed for findings the fix step had not tried."""
+    by = {fx.finding_id: fx for fx in made}
+    checked = 0
+    for f in findings:
+        fx = by.get(f.id)
+        raw, f.fix = f.fix, ""
+        if fx:
+            f.patch, f.fix_note = (fx.diff, fx.verified_by) if fx.status == "verified" else ("", fx.reason or "nothing could prove the patch")
+        if fx and fx.status == "verified":
+            if len(fx.edits) == 1 and (fx.edits[0].line, fx.edits[0].end_line) == (f.line, f.end_line):
+                f.fix = fx.edits[0].replacement
             continue
-        if fx.status == "abstained" and f.category not in ("deserialize", "hash"):
-            continue                                   # nothing was tried: the idea stays, shown as "not checked"
-        whole = len(fx.edits) == 1 and (fx.edits[0].line, fx.edits[0].end_line) == (f.line, f.end_line)
-        f.fix = fx.edits[0].replacement if fx.status == "verified" and whole else ""
+        if fx and fx.status == "unverified" and fx.replacement.strip() and (fx.line, fx.end_line) == (f.line, f.end_line):
+            f.idea = fx.replacement                    # nothing broke, but nothing could prove it either
+            continue
+        if fx and fx.status != "abstained" or not raw.strip() or f.category in ("deserialize", "hash") or f.status not in ("confirmed", "supported"):
+            continue                                   # tried and not good enough, no small patch can be right, or the finding is not proven
+        if not code:
+            f.idea = raw
+            continue
+        if checked >= MAX_IDEAS:
+            continue
+        checked += 1
+        lines = code.rstrip("\n").split("\n")[f.line - 1:f.end_line]
+        replacement = reindent(_clean_fix(raw, lines) or "", lines)
+        if not replacement.strip():
+            continue
+        if before_facts is None:
+            before_facts = facts(filename, language, code)
+        chk, _ = validate(filename=filename, language=language, code=code, finding=f, replacement=replacement, before_facts=before_facts,
+                          tests_before=[], test_source="", repo_dir=None, iteration=1, source="reviewer")
+        if chk.verdict != "failed":
+            f.idea = replacement
 
 
 def _cover(edits: list[repairs.Edit], src: list[str]) -> tuple[int, int, str]:

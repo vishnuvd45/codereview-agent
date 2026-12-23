@@ -5,7 +5,7 @@ Ollama enforces the schema while generating; Pydantic validates it afterwards.
 """
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, computed_field
 
 Severity = Literal["critical", "high", "medium", "low", "info"]
 Confidence = Literal["high", "medium", "low"]
@@ -95,7 +95,10 @@ class Finding(BaseModel):
     title: str
     message: str
     evidence: str = ""
-    fix: str = ""
+    fix: str = ""                                        # a replacement that passed the checks of the fix step (once it has run)
+    idea: str = ""                                       # a suggestion nobody checked, or that is only one of several options
+    patch: str = ""                                      # the verified fix as a diff of the whole file (it may add an import)
+    fix_note: str = ""                                   # what proved the fix, or why there is none
     id: str = ""
     category: str = "other"
     confidence: Confidence = "medium"
@@ -107,6 +110,12 @@ class Finding(BaseModel):
     # only in reviews of a change (core/pr_reviewer.py)
     diff: str = ""                                       # the change around the finding: lines with "-", "+" or " " in front
     related: list[str] = Field(default_factory=list)     # other places of the same problem, "path:line"
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def description(self) -> str:
+        """The same text as `message`, under the name many API clients look for."""
+        return self.message
 
 
 class TestResult(BaseModel):

@@ -111,8 +111,8 @@ def _print(review: Review, code: str) -> None:
             print(f"    fix {fx.id}: VERIFIED ({fx.verified_by})\n" + "\n".join("      " + x for x in fx.diff.rstrip().split("\n")))
         elif fx:
             print(f"    fix {fx.id}: none ({fx.status}: {fx.reason or 'nothing could prove the patch'})")
-        elif f.fix:
-            print(f"    {'suggested line' if f.rule_id else 'idea from the model'} (not checked):\n" + "\n".join("      " + x for x in f.fix.split("\n")))
+        if f.idea and not f.fix:
+            print("    idea (not proven, check it before use):\n" + "\n".join("      " + x for x in f.idea.split("\n")))
         print()
     if ideas:                                          # one line each: no tool, test or code pattern supports them
         print(f"{C['dim']}Not proven ({len(ideas)}): claims from the model that nothing confirms. They never block; ignore them or check by hand.")

@@ -137,7 +137,7 @@ def test_shell_builtins_are_not_turned_into_programs(command):
     assert fx.status != "verified" and not fx.diff and "shell itself" in fx.reason
 
 
-@pytest.mark.parametrize("command", ["f\"cat {name} | wc -l\"", "f\"grep '{name}' log\"", "f\"{name} --version\"", "f\"ls $HOME/{name}\""])
+@pytest.mark.parametrize("command", ["f\"cat {name} | wc -l\"", "f\"grep '{name}' *.log\"", "f\"{name} --version\"", "f\"ls $HOME/{name}\""])
 def test_commands_that_need_a_shell_or_choose_the_program_are_left_alone(command):
     code = f"import subprocess\n\n\ndef run(name):\n    return subprocess.run({command}, shell=True)\n"
     fx = propose(tool("bandit:B602", code), code)
@@ -167,7 +167,7 @@ def test_only_a_verified_patch_stays_as_the_fix_of_a_finding():
     from app.github_bot import comment_body, place_comments
 
     def finding(i):
-        return Finding(id=i, agent="Security", line=2, end_line=2, severity="high", title=f"t{i}", message="m", fix="    bad()")
+        return Finding(id=i, agent="Security", line=2, end_line=2, severity="high", title=f"t{i}", message="m", fix="    bad()", status="supported")
 
     def fix(i, status):
         return Fix(id=f"FX-{i}", finding_id=i, finding_title="t", line=2, end_line=2, original="", replacement="    good()", diff="d", status=status,
@@ -175,11 +175,12 @@ def test_only_a_verified_patch_stays_as_the_fix_of_a_finding():
     fs = [finding("a"), finding("b"), finding("c")]
     made = [fix("a", "verified"), fix("b", "failed")]
     fixes.settle_suggestions(fs, made)
-    assert [f.fix for f in fs] == ["    good()", "", "    bad()"]
+    assert [f.fix for f in fs] == ["    good()", "", ""]
+    assert [f.idea for f in fs] == ["", "", "    bad()"]
     review = Review(filename="a.py", language="python", risk="high", summary="", findings=fs, fixes=made)
     inline, _ = place_comments(review, "@@ -1,2 +1,3 @@\n a\n+b\n c")
     bodies = [c["body"] for c in inline]
-    assert "```suggestion" in bodies[0] and "```suggestion" not in bodies[1] + bodies[2] and "not checked" in bodies[2]
+    assert "```suggestion" in bodies[0] and "```suggestion" not in bodies[1] + bodies[2] and "not proven" in bodies[2]
     assert "```suggestion" not in comment_body(fs[2], True, checked=False)
 
 
@@ -236,8 +237,8 @@ def test_a_review_of_nothing_does_not_pass(capsys, tmp_path):
 
 
 def test_command_line_shows_verified_patches_and_labels_ideas(capsys):
-    f = [Finding(id=i, agent="Security", line=1, end_line=1, severity="high", title=i, message="m", fix="idea()", status="confirmed") for i in ("A", "B", "C")]
-    f[0].fix = f[1].fix = ""
+    f = [Finding(id=i, agent="Security", line=1, end_line=1, severity="high", title=i, message="m", idea="idea()", status="confirmed") for i in ("A", "B", "C")]
+    f[0].idea = f[1].idea = ""
 
     def fix(i, status, **kw):
         return Fix(id=f"FX-{i}", finding_id=i, finding_title=i, line=1, end_line=1, original="", replacement="", diff="+good()", status=status, **kw)
@@ -246,7 +247,7 @@ def test_command_line_shows_verified_patches_and_labels_ideas(capsys):
                       phases={"start": "warm", "model_calls": 3, "generating_s": 9.5, "fix_s": 4.0}), "x = 1\n")
     out = capsys.readouterr().out
     assert "VERIFIED (rule)" in out and "+good()" in out and "none (abstained: ask a person)" in out
-    assert "idea from the model (not checked)" in out and "3 model calls" in out and "fixes 4.0s" in out
+    assert "idea (not proven, check it before use)" in out and "3 model calls" in out and "fixes 4.0s" in out
 
 
 def test_samples_named_in_the_instructions_exist():

@@ -7,6 +7,7 @@ Findings from static tools and failing tests are facts and are always kept.
 """
 import re
 
+from core import testcheck
 from core.models import Finding, RemovedFinding, TestResult
 
 CATEGORIES = [
@@ -21,7 +22,7 @@ CATEGORIES = [
     ("sensitive", r"sensitive|pii|personal data|data exposure|exposes|leak(s|ed|ing)? (data|information)"),
     ("xss", r"xss|cross-site|innerhtml"),
     ("divzero", r"(?:division|modulo) by zero|divide by zero|zerodivision|divid\w* by (the )?(len|length|count|zero)"),
-    ("eval", r"\beval\b|code execution"),
+    ("eval", r"\beval\b|literal_eval|code execution|code injection"),
     ("deserialize", r"pickle|deserializ|yaml\.load"),
     ("resource", r"never closed|not closed|unclosed|left open|only closed (when|if|on)|leak(s|ed)? (resource|connection|file)|connection leak"),
     ("atomic", r"atomic|transaction|rollback|partial(ly)? (update|write)|inconsistent"),
@@ -454,10 +455,10 @@ def protect(kept: list[Finding], static: list[Finding], tests: list[TestResult],
     for t in tests:
         if t.ok or t.outcome != "source_bug":
             continue
-        m = re.search(r"line (\d+)\)", t.error)
+        m = testcheck.LOCATION.search(t.error)         # not "(<string>, line 1)", which is a place inside the text eval() got
         if not m:
             continue
-        ln = min(max(1, int(m.group(1))), n)
+        ln = min(max(1, int(m.group(1) or m.group(2))), n)
         probe = Finding(agent="Test runner", line=ln, end_line=ln, severity="medium", title=f"Test {t.name} fails",
                         message=t.error, evidence=f"failing test {t.name}: {t.error}", status="confirmed",
                         rule_id="sandbox-test")

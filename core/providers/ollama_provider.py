@@ -34,7 +34,9 @@ MAX_OUTPUT_RETRY_CAP = 4096
 
 
 # Models that write their reasoning before the answer. It needs output tokens and time of its own.
-THINKS = re.compile(r"(?i)^(?:.*/)?(?:deepseek-r1|qwq|magistral|phi4-reasoning)")
+THINKS = re.compile(r"(?i)^(?:.*/)?(?:deepseek-r1|deepseek-v3\.1|qwq|magistral|phi4-reasoning|qwen3(?!-coder|-embedding|-reranker|[\w.:-]*instruct)|gpt-oss|exaone-deep|"
+                    r"cogito|openthinker|smallthinker)|(?i:thinking)")
+LEARNED: set[str] = set()                  # models whose answer showed reasoning although the name does not say so
 THINKING_TOKENS = 3000
 THINKING_TIMEOUT = 1200.0                  # seconds: a 14B model that partly runs on the CPU writes a few tokens per second
 
@@ -131,7 +133,7 @@ class OllamaClient:
     @property
     def _room(self) -> int:
         """Extra output tokens for the reasoning of a thinking model."""
-        return THINKING_TOKENS if THINKS.match(self.model) else 0
+        return THINKING_TOKENS if self.model in LEARNED or THINKS.search(self.model) else 0
 
     def _ctx_for(self, prompt: str) -> int:
         """Smallest context window that fits the prompt plus the answer. Smaller is faster and uses less memory."""
@@ -232,6 +234,11 @@ class OllamaClient:
                 data = r.json()
                 if data.get("done_reason") == "length":
                     limit = payload["options"]["num_predict"]
+                    if not self._room and (data.get("message") or {}).get("thinking"):
+                        # the whole budget went into reasoning nobody knew about: give this model room from now on
+                        LEARNED.add(self.model)
+                        cap += THINKING_TOKENS
+                        self.timeout = max(self.timeout, THINKING_TIMEOUT)
                     if limit >= cap:
                         # A retry would repeat the identical request. Laptop (deep mode): the 3B test writer was cut
                         # off at 4096 tokens three times (~260 s) while the other agents waited for their turn.
@@ -283,7 +290,7 @@ class OllamaProvider(Provider):
         s = self.settings
         large = routing.tier_of(model, "ollama") in ("large", "premium")
         return OllamaClient(model=model, base_url=s.ollama_base_url,
-                            timeout=max(s.llm_timeout, THINKING_TIMEOUT) if THINKS.match(model) else s.llm_timeout,
+                            timeout=max(s.llm_timeout, THINKING_TIMEOUT) if THINKS.search(model) else s.llm_timeout,
                             num_ctx=s.llm_num_ctx_large if large else s.llm_num_ctx, ctx_start=s.llm_ctx_start,
                             max_output=max_output, keep_alive=s.keep_alive_large if large else s.keep_alive,
                             unload_on_switch=s.unload_on_switch)

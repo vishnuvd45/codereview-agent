@@ -18,7 +18,7 @@ import math
 import re
 from dataclasses import dataclass, field
 
-from core import contracts, sandbox, testcheck
+from core import contracts, sandbox, testcheck, testshape
 from core.contracts import UNKNOWN, Bound, Contract, Decision, Expectation
 from core.models import TestResult
 
@@ -641,7 +641,7 @@ def _recover(tests: str) -> tuple[str, list[TestInfo]]:
     return keep, bad
 
 
-def inspect(code: str, tests: str, language: str) -> tuple[str, list[TestInfo]]:
+def inspect(code: str, tests: str, language: str, module: str = "") -> tuple[str, list[TestInfo]]:
     """Facts and verdict for every test, plus the test source to run (the caller removes the rejected tests)."""
     found = contracts.extract(code, language)
     known = _unique(found)
@@ -656,6 +656,9 @@ def inspect(code: str, tests: str, language: str) -> tuple[str, list[TestInfo]]:
                 tree = ast.parse(tests)
             except SyntaxError:
                 return tests, broken
+        if code:
+            tests, lost = testshape.normalize(code, tests, module)      # classes to functions, flushed files, real module name
+            broken += [TestInfo(n, "", problem="unsupported_class", reason=why) for n, why in lost.items()]
         before = tests.count("\n")
         tests, problems = testcheck.prepare_python(code, tests)
         added = tests.count("\n") - before                 # import lines prepare_python put in front
@@ -711,7 +714,7 @@ ARITY_ERROR = re.compile(r"wrong number of arguments|Too few arguments|Too many 
 MENTIONS_MISSING = re.compile(r"(?i)\b(missing|unknown|not found|does not exist|doesn't exist|absent|not in|no such|not exist)\b")
 
 
-DECODE_ERRORS = ("UnpicklingError", "JSONDecodeError", "UnicodeDecodeError", "BinasciiError", "BadZipFile", "ParserError")
+DECODE_ERRORS = ("SyntaxError", "UnpicklingError", "JSONDecodeError", "UnicodeDecodeError", "BinasciiError", "BadZipFile", "ParserError")
 
 
 def _literal(text: str) -> object:
@@ -1030,7 +1033,7 @@ def _guilty(error: str, infos: list[TestInfo]) -> TestInfo | None:
 def run_validated(code: str, tests: str, language: str, repo_dir: str | None = None, module: str = "",
                   sort_repair: str = "") -> ValidatedRun:
     """Validates, runs and classifies generated tests. Raises RuntimeError when the sandbox itself fails."""
-    tests, infos = inspect(code, tests, language)
+    tests, infos = inspect(code, tests, language, module)
     source = remove_tests(tests, {i.name for i in infos if i.problem}, language)
     report = None
     for _ in range(MAX_ISOLATIONS + 1):

@@ -43,7 +43,7 @@ def test_specialists_run_in_parallel(fake):
 def test_line_numbers_are_clamped_and_fix_prefix_removed(fake):
     review = run_review("helpers.py", SAMPLE, client=fake, options=Options(mode="deep", use_critic=False))
     crash = next(f for f in review.findings if f.title == "Crash on empty list")
-    assert crash.fix == "    return sum(xs) / len(xs) if xs else 0.0"  # "   2| " prefix stripped
+    assert (crash.fix or crash.idea) == "    return sum(xs) / len(xs) if xs else 0.0"  # "   2| " prefix stripped
     clamped = next(f for f in review.findings if f.title == "Out of range")
     assert clamped.line == clamped.end_line == 7  # 99..120 clamped to the last line
 

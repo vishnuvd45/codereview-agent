@@ -408,6 +408,9 @@ def repair_sql(src: Source, f: Finding, contract: Contract | None, repo_dir: str
         uses = [c for c in calls if isinstance(c.args[0], ast.Name) and c.args[0].id == var]
         if len(stores) != 1:
             raise Unsafe("the query text is assembled in several steps", ask=False)
+        if not uses and any(isinstance(c, ast.Call) and ast.unparse(c.func) in (*RUNNERS, "os.popen", "os.system") and var in names_in(c) for c in ast.walk(scope)):
+            raise Unsafe("the query is run by a command-line program, which cannot bind values; it needs a database driver and "
+                         "execute(query, (value,)), and that is a new dependency")
         if not uses:
             raise Unsafe("the statement that runs this SQL was not found in the function", ask=False)
     pieces = sql_pieces(target)
@@ -530,7 +533,8 @@ def repair_division(src: Source, f: Finding, contract: Contract | None, trusted:
     if wanted is None and fn.name in trusted:
         wanted = (f"return {trusted[fn.name]!r}", "an existing test of the repository")
     if wanted is None:
-        raise Unsafe(f"nothing documents what {contract.label}() should do for {case} (0, None, or an error?)",
+        raise Unsafe(f"nothing documents what {contract.label}() should do for {case} (0, None, or an error?)"
+                     + (f". For an error, `if {test}: raise ValueError(...)` before the division is enough" if isinstance(under, ast.Name) and shown in params else ""),
                      ask=not ZERO_HINT.search(text) or _guard_for_documented_case(fn, text))
     if _guarded(fn, wanted[0]) and names_in(under) - params:
         raise Unsafe(f"the documented case ({wanted[1]}) is already handled; nothing documents what should happen for {case}")
@@ -794,6 +798,7 @@ def repair_credential(src: Source, f: Finding, filename: str) -> Analysis:
     if len(found) > 1:
         raise Unsafe("several credentials are on this line", ask=False)
     const, name = found[0]
+    unused = _unused_local(src, src.statement(const)) if src.parents.get(const) is src.statement(const) else ""
     value = const.value if isinstance(const.value, str) else const.value.decode(errors="replace")
     if why := _not_a_secret(name, value):
         raise Unsafe(why)
@@ -807,6 +812,13 @@ def repair_credential(src: Source, f: Finding, filename: str) -> Analysis:
         ln -= 1
     if HARMLESS_COMMENT.search(about):
         raise Unsafe("a comment says the value is public or only for local development")
+    if unused and sum(value in l for l in src.lines) == 1:
+        _drop_statement(src, src.statement(const))     # nobody reads it: a required variable would only add a new way to fail
+        return Analysis("repair", "a credential is written in the source code", expected="no credential in the source code",
+                        existing="everyone who can read the repository or its history knows the value",
+                        security_impact="the credential must be treated as leaked: revoke it and issue a new one",
+                        explanation=f"The value of '{unused}' is never used, so the line is removed. The credential stays in the history of the "
+                                    "repository: replace it with a new one.")
     var = _variable(name)
     new = f'os.environ["{var}"]' + (".encode()" if isinstance(const.value, bytes) else "")
     parent = src.parents[const]
@@ -1345,51 +1357,220 @@ SHELL_BUILTINS = frozenset("""assoc break call cd chdir cls color copy date del 
 RUNNERS = ("subprocess.run", "subprocess.call", "subprocess.check_call", "subprocess.check_output", "subprocess.Popen")
 
 
-def repair_command(src: Source, f: Finding) -> Analysis:
-    """subprocess.run(f"ping -c 1 {host}", shell=True) -> subprocess.run(["ping", "-c", "1", str(host)]).
-    Only for a plain command: with pipes, quotes or other shell syntax in the text the shell is really needed."""
-    call = next((c for c in ast.walk(src.tree) if isinstance(c, ast.Call) and overlaps(c, f) and ast.unparse(c.func) in RUNNERS), None)
-    shell = next((k for k in call.keywords if k.arg == "shell"), None) if call else None
-    if call is None or shell is None or not (isinstance(shell.value, ast.Constant) and shell.value.value is True) or not call.args:
-        raise Unsafe("no subprocess call with shell=True on these lines", ask=False)
-    if any(k.arg in (None, "executable") for k in call.keywords) or len(call.args) != 1:
-        raise Unsafe("the call passes options that depend on the shell", ask=False)
-    text = call.args[0]
-    if not isinstance(text, ast.JoinedStr):
-        raise Unsafe("the command is not written as one f-string in the call", ask=False)
+def command_words(pieces: list[Piece], src: Source) -> list[str]:
+    """The argument list of a command text, as source code: ["mysql", "-e", query]. Quotes around one argument are resolved
+    the way a shell does it; anything only a shell can do (pipes, variables, wildcards) raises Unsafe."""
     words: list[list[str | ast.expr]] = [[]]
-    for part in text.values:
-        if isinstance(part, ast.Constant):
-            plain = str(part.value)
-            if SHELL_SYNTAX.search(plain):
-                raise Unsafe("the command uses shell syntax (pipes, quotes, variables); it needs a redesign, not a small patch", ask=False)
-            for i, piece in enumerate(re.split(r"\s+", plain)):
-                if i:
+    quote, quoted = "", False                      # `quoted`: an empty '' is an argument too
+    redesign = Unsafe("the command uses shell syntax (pipes, quotes, variables); it needs a redesign, not a small patch", ask=False)
+    for p in pieces:
+        if p.value is not None:
+            if p.conversion:
+                raise Unsafe("a value is formatted in a special way", ask=False)
+            value = p.value
+            if isinstance(value, ast.Call) and ast.unparse(value.func) in ("shlex.quote", "quote") and len(value.args) == 1 and not quote:
+                value = value.args[0]              # quoting is for the shell; in a list it would become part of the value
+            words[-1].append(value)
+            continue
+        for ch in p.text:
+            if quote:
+                if ch == quote:
+                    quote = ""
+                elif quote == '"' and ch in "$`\\!":
+                    raise redesign
+                else:
+                    words[-1] = [*words[-1][:-1], str(words[-1][-1]) + ch] if words[-1] and isinstance(words[-1][-1], str) else [*words[-1], ch]
+            elif ch in "'\"":
+                quote, quoted = ch, True
+            elif ch in " \t":
+                if words[-1] or quoted:
                     words.append([])
-                if piece:
-                    words[-1].append(piece)
-        elif isinstance(part, ast.FormattedValue) and part.conversion == -1 and part.format_spec is None:
-            words[-1].append(part.value)
-        else:
-            raise Unsafe("a value is formatted in a special way", ask=False)
-    words = [w for w in words if w]
-    if not words or not isinstance(words[0][0], str) or len(words[0]) != 1:
+                quoted = False
+            elif SHELL_SYNTAX.match(ch):
+                raise redesign
+            else:
+                words[-1] = [*words[-1][:-1], str(words[-1][-1]) + ch] if words[-1] and isinstance(words[-1][-1], str) else [*words[-1], ch]
+    if quote:
+        raise redesign
+    if not words[-1] and not quoted:
+        words.pop()
+    if not words or not words[0] or not isinstance(words[0][0], str) or len(words[0]) != 1:
         raise Unsafe("the program itself comes from a variable: which programs may run?")
-    if str(words[0][0]).lower() in SHELL_BUILTINS:
+    if words[0][0].lower() in SHELL_BUILTINS:
         raise Unsafe(f"'{words[0][0]}' is a command of the shell itself (on Windows or Linux), so it does not run without a shell; "
                      "use the matching Python function (print, shutil, os, pathlib) instead", ask=False)
-    args = []
-    for w in words:
-        if len(w) == 1:
-            args.append(literal(w[0]) if isinstance(w[0], str) else f"str({src.text(w[0])})")
-        else:
-            args.append(" + ".join(literal(x) if isinstance(x, str) else f"str({src.text(x)})" for x in w))
-    keep = [src.text(k) for k in call.keywords if k is not shell]
-    src.replace(call, f"{src.text(call.func)}({', '.join(['[' + ', '.join(args) + ']', *keep])})")
+
+    def text(x: str | ast.expr) -> str:
+        if isinstance(x, str):
+            return literal(x)
+        return src.text(x) if isinstance(x, (ast.JoinedStr, ast.Name)) and _is_text(src, x) else f"str({src.text(x)})"
+    return [" + ".join(text(x) for x in w) if w else '""' for w in words]
+
+
+def _is_text(src: Source, node: ast.expr) -> bool:
+    """A value that is certainly a string: built by an f-string, or a name assigned once from a string expression."""
+    if isinstance(node, ast.JoinedStr):
+        return True
+    fn = src.function_at(node.lineno)
+    made = [a.value for a in ast.walk(fn or src.tree) if isinstance(a, ast.Assign) and any(isinstance(t, ast.Name) and t.id == getattr(node, "id", "") for t in a.targets)]
+    return len(made) == 1 and isinstance(made[0], (ast.JoinedStr, ast.Constant)) and (isinstance(made[0], ast.JoinedStr) or isinstance(made[0].value, str))
+
+
+def _command_text(src: Source, call: ast.Call, arg: ast.expr) -> tuple[list[Piece], ast.Assign | None]:
+    """The parts of the command text, and the assignment that builds it when the call only gets a variable."""
+    if not isinstance(arg, ast.Name):
+        pieces = sql_pieces(arg)
+        if not pieces or all(p.value is None for p in pieces):
+            raise Unsafe("the command is not written as one text with values in the call", ask=False)
+        return pieces, None
+    fn = src.function_at(call.lineno)
+    scope: ast.AST = fn or src.tree
+    made = [a for a in ast.walk(scope) if isinstance(a, ast.Assign) and len(a.targets) == 1 and isinstance(a.targets[0], ast.Name) and a.targets[0].id == arg.id]
+    names = [n for n in ast.walk(scope) if isinstance(n, ast.Name) and n.id == arg.id]
+    if len(made) != 1 or len(names) != 2 or made[0].lineno >= call.lineno or src.function_at(made[0].lineno) is not fn:
+        raise Unsafe("the command is not written as one text with values in the call", ask=False)
+    pieces = sql_pieces(made[0].value)
+    if not pieces or all(p.value is None for p in pieces):
+        raise Unsafe("the command is not built from values here", ask=False)
+    used = set().union(*(names_in(p.value) for p in pieces if p.value is not None))
+    if any(isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store) and n.id in used and made[0].lineno < n.lineno <= call.lineno for n in ast.walk(scope)):
+        raise Unsafe("a value changes between building the command and running it", ask=False)
+    return pieces, made[0]
+
+
+def _drop_unused_os(src: Source) -> None:
+    """`import os` goes when the replaced call was its only use (a left-over import would be a new finding)."""
+    uses = [n for n in ast.walk(src.tree) if isinstance(n, ast.Name) and n.id == "os"]
+    node = next((n for n in src.tree.body if isinstance(n, ast.Import) and len(n.names) == 1 and n.names[0].name == "os" and not n.names[0].asname), None)
+    if len(uses) == 1 and node is not None and len(src.tree.body) > 1 and ";" not in src.lines[node.lineno - 1] and "#" not in src.lines[node.lineno - 1]:
+        src.changes.append((src.starts[node.lineno - 1], src.starts[node.end_lineno or node.lineno], ""))
+
+
+def repair_command(src: Source, f: Finding) -> Analysis:
+    """subprocess.run(f"ping -c 1 {host}", shell=True) -> subprocess.run(["ping", "-c", "1", str(host)]), and the same for
+    os.popen(...).read() and os.system(...). Only for a plain command: when the shell is really needed, no patch is written."""
+    def starts(c: ast.Call) -> bool:
+        return ast.unparse(c.func) in (*RUNNERS, "os.popen", "os.system")
+    call = next((c for c in ast.walk(src.tree) if isinstance(c, ast.Call) and overlaps(c, f) and starts(c)), None)
+    if call is None:                                   # the finding points at the line that builds the command
+        built = next((a for a in ast.walk(src.tree) if isinstance(a, ast.Assign) and overlaps(a, f) and len(a.targets) == 1 and isinstance(a.targets[0], ast.Name)), None)
+        name = built.targets[0].id if built is not None and isinstance(built.targets[0], ast.Name) else ""
+        call = next((c for c in ast.walk(src.tree) if isinstance(c, ast.Call) and starts(c) and c.args and isinstance(c.args[0], ast.Name)
+                     and c.args[0].id == name and src.function_at(c.lineno) is src.function_at(f.line)), None) if name else None
+    if call is None or not call.args:
+        raise Unsafe("no subprocess call with shell=True on these lines", ask=False)
+    runner = ast.unparse(call.func)
+    note = ""
+    if runner in RUNNERS:
+        shell = next((k for k in call.keywords if k.arg == "shell"), None)
+        if shell is None or not (isinstance(shell.value, ast.Constant) and shell.value.value is True):
+            raise Unsafe("no subprocess call with shell=True on these lines", ask=False)
+        if any(k.arg in (None, "executable") for k in call.keywords) or len(call.args) != 1:
+            raise Unsafe("the call passes options that depend on the shell", ask=False)
+        pieces, made = _command_text(src, call, call.args[0])
+        args = f"[{', '.join(command_words(pieces, src))}]"
+        keep = [src.text(k) for k in call.keywords if k is not shell]
+        whole: ast.AST = call
+        new = f"{src.text(call.func)}({', '.join(['{}', *keep])})"
+    elif runner == "os.popen":
+        read = src.parents.get(call)
+        done = src.parents.get(read) if read is not None else None
+        if len(call.args) != 1 or call.keywords or not (isinstance(read, ast.Attribute) and read.attr == "read" and isinstance(done, ast.Call) and not done.args):
+            raise Unsafe("the output of os.popen() is not read at once with .read()", ask=False)
+        pieces, made = _command_text(src, call, call.args[0])
+        args = f"[{', '.join(command_words(pieces, src))}]"
+        whole, new = done, "subprocess.run({}, stdout=subprocess.PIPE, text=True).stdout"
+        note = " A program that is not installed now raises FileNotFoundError instead of returning an empty text."
+        _need_import(src, "subprocess")
+        _drop_unused_os(src)
+    else:
+        stmt = src.parents.get(call)
+        if not isinstance(stmt, ast.Expr) or len(call.args) != 1:
+            raise Unsafe("the result of os.system() is used, and its meaning differs between systems", ask=False)
+        pieces, made = _command_text(src, call, call.args[0])
+        args = f"[{', '.join(command_words(pieces, src))}]"
+        whole, new = call, "subprocess.run({}, check=False)"
+        _need_import(src, "subprocess")
+        _drop_unused_os(src)
+    if made is not None:
+        src.replace(made.value, args)
+        args = src.text(call.args[0])
+    src.replace(whole, new.replace("{}", args, 1))
+    words = " ".join(p.text for p in pieces if p.value is None)
+    if re.search(r"(?i)(?:^|\s)(?:mysql|psql|sqlite3|sqlcmd)\s", words + " "):
+        note += " The SQL text itself is still built from values: use a database driver with bound parameters for that."
     return Analysis("repair", "the command text goes through a shell, so input can add commands", expected="input is one argument of the program",
                     existing="input is part of the shell command",
                     explanation="The program and its arguments are passed as a list without a shell. A value that starts with '-' could "
-                                "still be read as an option of the program; check the allowed values if it comes from users.")
+                                f"still be read as an option of the program; check the allowed values if it comes from users.{note}")
+
+
+EXPRESSIONS = re.compile(r"(?i)calc|formula|expression|\bexpr|evaluat|arithmetic|\bmath|\brule|condition|script|snippet|\brepl\b|execute")
+
+
+def repair_eval(src: Source, f: Finding) -> Analysis:
+    """eval(text) -> ast.literal_eval(text): the same result for plain data (numbers, texts, lists, dictionaries), an error
+    for everything that would run code. Not when the function is meant to calculate with expressions."""
+    calls = [c for c in ast.walk(src.tree) if isinstance(c, ast.Call) and overlaps(c, f) and isinstance(c.func, ast.Name) and c.func.id == "eval"]
+    if len(calls) != 1 or len(calls[0].args) != 1 or calls[0].keywords:
+        raise Unsafe("eval() gets its own variables, so it is used to run expressions", ask=False)
+    call = calls[0]
+    fn = src.function_at(call.lineno)
+    about = " ".join([fn.name.replace("_", " ") if fn else "", (ast.get_docstring(fn) or "") if fn else "", ast.unparse(call.args[0]).replace("_", " "),
+                      src.lines[call.lineno - 1].partition("#")[2]])
+    if EXPRESSIONS.search(about):
+        raise Unsafe("the code is meant to work with expressions; which operations are allowed has to be decided first")
+    if pieces := sql_pieces(call.args[0]):
+        if any(p.value is not None for p in pieces):
+            raise Unsafe("eval() runs an expression that is put together here", ask=False)
+    if any(isinstance(n, (ast.FunctionDef, ast.ClassDef, ast.Assign)) and getattr(n, "name", "") == "ast" for n in ast.walk(src.tree)):
+        raise Unsafe("the name 'ast' is already used in this file", ask=False)
+    src.replace(call.func, "ast.literal_eval")
+    _need_import(src, "ast")
+    return Analysis("repair", "text is run as Python code", expected="the text is read as data", existing="any code in the text runs with the rights of the program",
+                    explanation="ast.literal_eval reads numbers, texts, lists, dictionaries, True, False and None and raises ValueError or SyntaxError for "
+                                "anything else, so no code can run. If the text is JSON, json.loads is the better reader (true, false and null).")
+
+
+def _drop_statement(src: Source, stmt: ast.stmt) -> None:
+    """Removes one whole statement; an empty block keeps `pass`."""
+    if ";" in src.lines[stmt.lineno - 1]:
+        raise Unsafe("several statements share the line", ask=False)
+    if len(src.block_of(stmt)) == 1:
+        src.replace(stmt, "pass")
+    else:
+        src.changes.append((src.starts[stmt.lineno - 1], src.starts[stmt.end_lineno or stmt.lineno], ""))
+
+
+def _unused_local(src: Source, stmt: ast.stmt | None) -> str:
+    """The name of a local variable that is assigned here and read nowhere, "" otherwise."""
+    fn = src.function_at(stmt.lineno) if stmt is not None else None
+    if fn is None or not isinstance(stmt, (ast.Assign, ast.AnnAssign)) or stmt.value is None or src.statement(stmt) is not stmt:
+        return ""
+    targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+    if len(targets) != 1 or not isinstance(targets[0], ast.Name):
+        return ""
+    name = targets[0].id
+    uses = [n for n in ast.walk(fn) if isinstance(n, ast.Name) and n.id == name]
+    dynamic = {"locals", "vars", "exec"} & {c.func.id for c in ast.walk(fn) if isinstance(c, ast.Call) and isinstance(c.func, ast.Name)}
+    outer = any(isinstance(n, (ast.Global, ast.Nonlocal)) and name in n.names for n in ast.walk(fn))
+    return "" if len(uses) != 1 or dynamic or outer else name
+
+
+def repair_unused_variable(src: Source, f: Finding) -> Analysis:
+    """`x = 1` that nobody reads is removed; `x = work()` keeps the call."""
+    stmt = next((n for n in ast.walk(src.tree) if isinstance(n, (ast.Assign, ast.AnnAssign)) and n.lineno == f.line), None)
+    name = _unused_local(src, stmt)
+    if not name or stmt is None or stmt.value is None:
+        raise Unsafe("the variable is not a plain local variable", ask=False)
+    if ON_PURPOSE.search(src.lines[stmt.lineno - 1]):
+        raise Unsafe("a comment says the variable is there on purpose")
+    if any(isinstance(n, (ast.Call, ast.Await, ast.Yield, ast.YieldFrom, ast.Subscript, ast.Attribute, ast.BinOp)) for n in ast.walk(stmt.value)):
+        src.replace(stmt, src.text(stmt.value))        # it can have an effect or raise an error: keep it
+    else:
+        _drop_statement(src, stmt)
+    return Analysis("repair", f"'{name}' is assigned but never used", expected="only values that are used are stored",
+                    existing=f"unused variable '{name}'", explanation=f"The unused variable '{name}' is removed.")
 
 
 def needs_decision(src: Source, f: Finding, fn: FunctionNode | None, cat: str) -> str:
@@ -1466,7 +1647,7 @@ def defect_gone(f: Finding, before: str, after: str, language: str) -> str:
 
 # ---------------- analysis ----------------
 
-REPAIRED = ("sql", "command", "divzero", "emptycrash", "sortorder", "unused", "secret", "validation", "balance", "resource")
+REPAIRED = ("sql", "command", "eval", "divzero", "emptycrash", "sortorder", "unused", "secret", "validation", "balance", "resource")
 SECURITY = {"sql": "input can read or change other data", "command": "input can run commands", "eval": "input can run code",
             "path": "input can reach other files", "deserialize": "input can run code while it is loaded", "secret": "the credential is leaked",
             "xss": "input can run script in a browser", "hash": "the hash can be broken"}
@@ -1528,6 +1709,10 @@ def analyze(finding: Finding, code: str, language: str, filename: str, repo_dir:
             out = repair_sort(src, finding, contract)
         elif cat == "unused" and "import" in finding.title.lower():
             out = repair_import(src, finding, filename)
+        elif cat == "unused":
+            out = repair_unused_variable(src, finding)
+        elif cat == "eval":
+            out = repair_eval(src, finding)
         elif cat == "secret":
             out = repair_credential(src, finding, filename)
         elif cat == "resource":

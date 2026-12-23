@@ -159,3 +159,16 @@ powershell -ExecutionPolicy Bypass -File scripts\benchmark.ps1
 ```
 Each run writes `evals\results\<date>.md` (tables + hardware + tool versions) and `.json` (every case). Paste the
 tables here with the date and machine line. Also re-run the 132-line file in standard mode and add a row to table A.
+
+## First model on the labelled cases (cloud GPU, 2026-12-23, preliminary)
+
+Reported by the user: NVIDIA A100 80 GB, standard mode, suite v1 (12 files, 33 problems, 2 traps), generated tests off (`SANDBOX_MODE=off`), file `20261223-0704`.
+
+| Run | Recall | Precision | F1 | Hallucinations | Comments on clean files | Verified patches | Avg s per file | Tokens/s | Peak VRAM |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| llama3.3:70b, every agent | 97% | 79% | 0.87 | 0 | 7 | 48% | 82.8 | 13.0 | 43.5 GB |
+| static tools alone, same machine | 79% | 84% | 0.81 | 0 | 1 | 27% | 0.3 | - | - |
+
+The second row was meant to be qwen2.5-coder 32B and 14B. Both answered nothing (0 tokens), so their rows show the static tools only; the
+benchmark now refuses to start without its models. Bandit, mypy and radon were not installed on that machine, so the numbers cannot be compared with
+the other tables here, and the v1 files belong to the development set the rules were tuned on. To be repeated with all tools and all 64 cases.

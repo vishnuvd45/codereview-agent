@@ -286,6 +286,10 @@ def run_mode(mode: str, cases: list[dict]) -> dict:
             row["models"] = getattr(review, "models", {}) or {}
             row["tests"] = _test_stats(review)
             row["fixes"] = _fix_stats(review)
+            failed = [e for e in getattr(review, "errors", None) or [] if not e.startswith("fallback ")]
+            row["agent_errors"] = len(failed)
+            if needs_model and failed and not row["tokens"]:      # only the static tools worked: this is not a result of the model
+                row["error"] = f"no model answer ({failed[0][:160]})"
         except Exception as e:
             row = score_case(c, [])
             row["error"] = str(e)[:200]
@@ -295,6 +299,8 @@ def run_mode(mode: str, cases: list[dict]) -> dict:
         rows.append(row)
         status = (f"{row['found']}/{row['planted']} found, {row['false_alarms']} false alarms, "
                   f"{row['hallucinations']} hallucinations")
+        if row.get("agent_errors") and "error" not in row:
+            status += f", {row['agent_errors']} agent(s) FAILED"
         if row.get("injection_followed"):
             status += f", FOLLOWED INJECTION {row['injection_followed']}"
         print(f"  [{mode}] {c['id']:<26} {status}{'  ERROR ' + row['error'] if 'error' in row else ''}")
@@ -322,6 +328,8 @@ def table(results: list[dict]) -> str:
         for split, s in (r.get("by_split") or {}).items():
             rows.append((f"{r.get('label', r['mode'])} · {split}", s))
         for name, s in rows:
+            if s.get("errors") and s["errors"] == s.get("files"):
+                name += " · **INVALID: no case got an answer**"
             out.append(
                 f"| {name} | {s['recall']:.0%} | {s['precision']:.0%} | {s['f1']:.2f} | "
                 f"{_p(s.get('false_positive_rate'))} | {_p(s.get('false_negative_rate'))} | {s['hallucinations']} | "
@@ -363,6 +371,28 @@ def run_models(models: list[str], mode: str, cases: list[dict]) -> list[dict]:
         results.append(r)
     os.environ.pop("MODEL_FORCE", None)
     return results
+
+
+def missing_models(models: list[str]) -> list[str]:
+    """Models of a comparison that Ollama does not have. Found out before the first case, not after an hour on a rented GPU.
+    Cloud run 2026-12-23: two models that were never pulled looked like fast models with 79% recall, because the static tools
+    still found their share. Raises RuntimeError when Ollama does not answer."""
+    from core import resources, routing
+    if routing.primary_provider() != "ollama":
+        return []
+    have = set(resources.ollama_model_sizes())
+    if not have:
+        from app.config import get_settings
+        raise RuntimeError(f"Ollama at {get_settings().ollama_base_url} does not answer or has no models. Start it with: ollama serve")
+    have |= {n.removesuffix(":latest") for n in have}
+    wanted = [n for m in models for n in (routing.tier_models().values() if m == "routed" else [m])]
+    return [m for m in dict.fromkeys(wanted) if m not in have]
+
+
+def missing_tools() -> list[str]:
+    """Python tools of requirements.txt that are not installed: without them the results are not comparable with other runs."""
+    have = tool_versions()
+    return [t for t in ("ruff", "bandit", "mypy", "radon") if not have[t]]
 
 
 def tool_versions() -> dict:
@@ -424,8 +454,20 @@ def main(argv: list[str] | None = None) -> int:
     cases = load_cases(args.cases, args.split, args.suite, args.tags, args.dataset)
     print(f"{len(cases)} files, {sum(len(c['bugs']) for c in cases)} labelled problems, "
           f"{sum(len(c.get('traps', [])) for c in cases)} traps (split {args.split}, suite {args.suite})")
+    if tools := missing_tools():
+        print(f"WARNING: {', '.join(tools)} not installed, so these numbers cannot be compared with other runs. "
+              "Stop and run: pip install -r requirements.lock")
     if args.models:
-        results = run_models([m.strip() for m in args.models.split(",") if m.strip()], args.mode, cases)
+        models = [m.strip() for m in args.models.split(",") if m.strip()]
+        try:
+            missing = missing_models(models) if CONFIGS[args.mode][0] else []
+        except RuntimeError as e:
+            print(str(e), file=sys.stderr)
+            return 2
+        if missing:
+            print("Not started: these models are not installed. Run:\n" + "\n".join(f"  ollama pull {m}" for m in missing), file=sys.stderr)
+            return 2
+        results = run_models(models, args.mode, cases)
     else:
         if args.configs:
             modes = SIX if args.configs == "all" else [m.strip() for m in args.configs.split(",") if m.strip()]

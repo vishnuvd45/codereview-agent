@@ -1,6 +1,9 @@
 import json
 from pathlib import Path
 
+import pytest
+
+from evals import run_evals
 from evals.run_evals import score_case, summarize
 
 DATASET = Path(__file__).resolve().parent.parent / "evals" / "dataset"
@@ -101,3 +104,28 @@ def test_ablation_options_change_the_pipeline(fake):
     # hybrid pipeline and kept by the unverified multi-agent ablation
     assert "Out of range" not in {f.title for f in full.findings}
     assert "Out of range" in {f.title for f in raw.findings}
+
+
+# ---------------- a model that never answers is not a result (cloud run 2026-12-23) ----------------
+
+def test_a_comparison_does_not_start_without_its_models(monkeypatch, capsys):
+    from core import resources
+    monkeypatch.setenv("LLM_PROVIDER", "ollama")
+    monkeypatch.setattr(run_evals, "run_models", lambda *a: pytest.fail("nothing may run"))
+    monkeypatch.setattr(resources, "ollama_model_sizes", lambda: {"llama3.3:70b": 40.0, "mine:latest": 1.0})
+    assert run_evals.missing_models(["llama3.3:70b", "mine"]) == []
+    assert run_evals.main(["--models", "llama3.3:70b,qwen2.5-coder:32b", "--suite", "v1"]) == 2
+    assert "ollama pull qwen2.5-coder:32b" in (err := capsys.readouterr().err) and "pull llama" not in err
+    monkeypatch.setattr(resources, "ollama_model_sizes", lambda: {})
+    assert run_evals.main(["--models", "llama3.3:70b", "--suite", "v1"]) == 2 and "ollama serve" in capsys.readouterr().err
+
+
+def test_a_run_without_model_answers_is_marked_invalid(monkeypatch):
+    from types import SimpleNamespace
+    review = SimpleNamespace(findings=[], summary="", seconds=0.3, usage={}, tokens=0, errors=["bug: Model 'x' not found"], tests=[], fixes=[], sandbox_stats={})
+    monkeypatch.setitem(run_evals.CONFIGS, "full", (True, False, lambda c, repo: review))
+    out = run_evals.run_mode("full", run_evals.load_cases(suite="v1")[:2])
+    assert out["summary"]["errors"] == 2 and "INVALID" in run_evals.table([out])
+    review.tokens = 500                                    # some agents answered: a result, and the failures are printed
+    out = run_evals.run_mode("full", run_evals.load_cases(suite="v1")[:2])
+    assert out["summary"]["errors"] == 0 and "INVALID" not in run_evals.table([out])

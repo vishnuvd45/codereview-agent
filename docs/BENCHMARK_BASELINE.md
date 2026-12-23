@@ -197,10 +197,17 @@ subscriptions) were run through their main flows; the other two were checked by 
 | --- | ---: | ---: | ---: | ---: | ---: |
 | static-only | 7% (4 of 59) | 10% | 0.08 | 2 of 8 traps | 13 |
 
-- No model has run on this suite yet. With a stand-in model all 19 files go through `hybrid` and `hybrid+rag` without an error; the longest
+- With a stand-in model all 19 files go through `hybrid` and `hybrid+rag` without an error; the longest
   prompt is about 5,000 tokens. The context files of the multi-file cases reach the model only in `hybrid+rag`, so use that mode.
 - The suite found one fault in the program: `.tsx` files were given to the TypeScript compiler as `.ts`, so each JSX tag was reported as a syntax
   error (143 comments on one file, 96 on a clean one). Before that repair precision was 2%. Nothing else was changed after looking at the results.
+- First model run (reported by the user, one run on a cloud GPU, `20261223-2233`, mode `full`, so without the imported files): qwen2.5-coder:14b
+  **12% recall, 10% precision, F1 0.11**, 2 hallucinations, 15 comments on clean files, 48% verified patches, 0% regressions, 53.8 s per file. The static
+  tools alone reach 7% and 10%: the model added about 3 of 59 problems. The same model had 100% on the 12 files of suite v1. It is not recorded which
+  version of the program ran.
+- What the pipeline can do at best, with a stand-in model that reports all 59 problems correctly: 59 remain when the critic agrees, **5 when the critic
+  removes them**, because the deterministic verifier restores only problems it knows a code pattern for. The runs now count what the agents
+  reported and what was lost afterwards, so the next one shows which of the two it is.
 - Repaired later the same day: in `standard` and `deep` mode the prompts left out lines that looked unimportant. Each specialist missed about a
   third of the lines (34% and 35%) of every one of the 19 files, and two labelled problems reached no specialist at all. Now each specialist sees every line, for 58
   instead of 55 model calls on the 19 files in standard mode (counted with a stand-in model at `LLM_NUM_CTX=8192`, without tests and fixes).

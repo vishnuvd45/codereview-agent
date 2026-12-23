@@ -702,6 +702,7 @@ def critic_node(state: State, config: RunnableConfig) -> dict:
     review = Review(
         filename=filename, language=state["language"], risk=risk, summary=summary,
         findings=kept, removed=removed + rejected + added, raw_count=total_raw, tests=tests,
+        ai_findings=[f.model_copy() for f in raw],
         test_source=state.get("test_source", ""), sandbox_mode=state.get("sandbox_mode", "off"),
         sandbox_log=state.get("sandbox_log", ""), sandbox_stats=state.get("sandbox_stats", {}), context=state.get("context", []), repo=state.get("repo", {}),
         static_tools=state.get("static_tools", []), agents_run=state.get("selected", []), counts=counts,

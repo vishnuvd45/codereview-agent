@@ -387,7 +387,7 @@ was applied.
 - **Realistic suite** (`--suite realistic`): 19 more held-out files of 206 to 412 lines (Django, DRF, FastAPI, Flask, SQLAlchemy,
   Express, WebSocket, React, Go, Java), 59 labelled problems of the kind found in pull requests (access control, races, leaks, a wrong
   migration, bugs visible only through an imported file) and 4 clean files. The sources are in `evals/realistic/`. Use
-  `--mode hybrid+rag` with it, so that the model also gets the imported files.
+  `--mode hybrid+rag` with it, so that the model also gets the imported files (the default mode does not).
 - **Suites:** `v1` = the quick 12 files, `all` (default) = the 64 files, `realistic` = the 19 large files, `full` = all 83.
 - **Configurations:** `static-only`, `single`, `multi-agent-noverify`, `hybrid`, `hybrid+rag`,
   `hybrid+verify+remediation`; per model: 1.5B, 3B, 7B, routed. Command: `python evals/run_evals.py --configs all`

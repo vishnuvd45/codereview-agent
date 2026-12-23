@@ -66,4 +66,4 @@ ls evals/results/                                                               
 
 Compare recall, precision and hallucinations with the `static-only` row (46% recall, 79% precision; 7% and 10% on the realistic suite): a model is worth its time only by what it adds to
 that. The realistic suite needs `--mode hybrid+rag`: some of its bugs can only be seen in an
-imported file, and the default `hybrid` does not show the model any other file. `SANDBOX_MODE=off` leaves the generated tests out; keep Docker on where it is available to measure them too.
+imported file, and the default mode (`full`) does not show the model any other file. `SANDBOX_MODE=off` leaves the generated tests out; keep Docker on where it is available to measure them too.

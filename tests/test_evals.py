@@ -179,3 +179,19 @@ def test_a_finding_at_the_label_counts_and_one_elsewhere_does_not():
     assert score_case(case, [good])["found"] == 1
     assert score_case(case, [{**good, "title": "Missing type hint", "message": "add one"}])["false_alarms"] == 1
     assert score_case(case, [{**good, "line": 1, "end_line": 1}])["false_alarms"] == 1
+
+
+def test_the_result_says_where_a_bug_was_lost(monkeypatch):
+    from core.models import Finding, RemovedFinding, Review
+    case = next(c for c in _realistic() if c["id"] == "rl_drf_project_members")
+    good = [Finding(agent="Security", line=b["line"], end_line=b["line"], severity="high", title="Missing permission check", message="any user can do this")
+            for b in case["bugs"][:3]]
+    review = Review(filename="a.py", language="python", risk="high", summary="", findings=good[:1], ai_findings=good,
+                    removed=[RemovedFinding(agent="Security", title="Missing permission check", reason="critic: style")])
+    assert "ai_findings" not in review.model_dump() and "ai_findings" not in review.model_dump_json()
+    monkeypatch.setitem(run_evals.CONFIGS, "full", (True, False, lambda c, repo: review))
+    out = run_evals.run_mode("full", [case])
+    st = out["cases"][0]["stages"]
+    assert (st["ai_found"], len(st["lost"]), out["summary"]["found"]) == (3, 2, 1) and st["removed"][0]["reason"] == "critic: style"
+    assert "| full | 4 | 3 | 2 | 1 | 3 |" in run_evals.stage_table([out])
+    assert run_evals.stage_table([{"mode": "static-only", "needs_model": False, "cases": [], "summary": {}}]) == ""

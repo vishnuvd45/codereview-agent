@@ -268,9 +268,42 @@ def _fix_stats(review) -> dict:
     return {"total": len(fx), "verified": sum(1 for x in fx if x.status == "verified"), "regressions": reg}
 
 
+def stages(case: dict, review) -> dict:
+    """Where a planted bug was lost: did an AI agent report it, and was it still there at the end? The comments themselves are
+    kept too, so a wrong one can be read later."""
+    ai = [f.model_dump() for f in getattr(review, "ai_findings", None) or []]
+    final = [f.model_dump() for f in review.findings]
+
+    def hit(findings: list[dict]) -> set[int]:
+        return {i for i, b in enumerate(case["bugs"]) if any(_hits(f, b) for f in findings)}
+
+    def short(f: dict) -> dict:
+        return {k: f.get(k) for k in ("line", "end_line", "severity", "agent", "status", "title")} | {"message": (f.get("message") or "")[:300]}
+    seen = hit(ai)
+    return {"ai_comments": len(ai), "ai_found": len(seen), "lost": [case["bugs"][i]["match"] for i in sorted(seen - hit(final))],
+            "ai": [short(f) for f in ai], "final": [short(f) for f in final],
+            "removed": [{"agent": r.agent, "title": r.title, "reason": r.reason[:300]} for r in getattr(review, "removed", None) or []]}
+
+
+def stage_table(results: list[dict]) -> str:
+    """Planted bugs after each stage. A bug the agents never reported is a miss of the model; one that is lost was removed later."""
+    out = ["| Run | Planted | Reported by an AI agent | Lost to critic or verifier | Found in the end (with tools) | AI comments before critic |",
+           "| --- | ---: | ---: | ---: | ---: | ---: |"]
+    for r in results:
+        rows = [c["stages"] for c in r["cases"] if "stages" in c] if r.get("needs_model") else []
+        if rows:
+            s = r["summary"]
+            out.append(f"| {r.get('label', r['mode'])} | {s['planted']} | {sum(x['ai_found'] for x in rows)} | {sum(len(x['lost']) for x in rows)} | "
+                       f"{s['found']} | {sum(x['ai_comments'] for x in rows)} |")
+    return "\n".join(out) if len(out) > 2 else ""
+
+
 def run_mode(mode: str, cases: list[dict]) -> dict:
     needs_model, uses_repo, fn = CONFIGS[mode]
     rows = []
+    blind = [c["id"] for c in cases if c.get("context_files")] if needs_model and not uses_repo else []
+    if blind:
+        print(f"  note: '{mode}' does not show the model the other files of {len(blind)} multi-file case(s); --mode hybrid+rag does")
     for c in cases:
         repo = _repo_for(c) if uses_repo else None
         try:
@@ -288,6 +321,8 @@ def run_mode(mode: str, cases: list[dict]) -> dict:
             row["models"] = getattr(review, "models", {}) or {}
             row["tests"] = _test_stats(review)
             row["fixes"] = _fix_stats(review)
+            if mode != "single":                                   # the baseline has no later stage
+                row["stages"] = stages(c, review)
             failed = [e for e in getattr(review, "errors", None) or [] if not e.startswith("fallback ")]
             row["agent_errors"] = len(failed)
             if needs_model and failed and not row["tokens"]:      # only the static tools worked: this is not a result of the model
@@ -420,10 +455,20 @@ def tool_versions() -> dict:
     return out
 
 
+def _commit() -> str | None:
+    """The version of this program the numbers belong to ("+" = with local changes)."""
+    try:
+        run = [subprocess.run(["git", *a], cwd=HERE, capture_output=True, text=True, timeout=20).stdout.strip()
+               for a in (("rev-parse", "--short", "HEAD"), ("status", "--porcelain", "--untracked-files=no"))]
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return run[0] + ("+" if run[1] else "") or None
+
+
 def metadata() -> dict:
     from core import resources
     snap = resources.snapshot(include_ollama=False)
-    return {"date": dt.datetime.now().strftime("%Y%m%d-%H%M"), "review_mode": REVIEW_MODE,
+    return {"date": dt.datetime.now().strftime("%Y%m%d-%H%M"), "commit": _commit(), "review_mode": REVIEW_MODE,
             "machine": platform.platform(), "python": platform.python_version(), "cpu": platform.processor() or None,
             "cpu_count": os.cpu_count(), "gpu": (snap["gpu"] or {}).get("name"), "ram_total_gb": snap["ram_total_gb"],
             "llm_provider": os.getenv("LLM_PROVIDER", "ollama"),
@@ -487,6 +532,8 @@ def main(argv: list[str] | None = None) -> int:
         results = [run_mode(m, cases) for m in modes]
     md = table(results)
     rem = remediation_table(results)
+    if (lost := stage_table(results)):
+        rem = f"{lost}\n\n{rem}"
     meta = metadata()
     meta.update(split=args.split, suite=args.suite, cases=len(cases))
     out = Path(args.out) if args.out else HERE / "results"
@@ -495,7 +542,7 @@ def main(argv: list[str] | None = None) -> int:
     (out / f"{stamp}.json").write_text(json.dumps({"meta": meta, "results": results}, indent=2))
     tools = ", ".join(f"{k} {v or 'missing'}" for k, v in meta["tools"].items())
     (out / f"{stamp}.md").write_text(
-        f"Date: {stamp} · Machine: {meta['machine']} · GPU: {meta['gpu']} · RAM: {meta['ram_total_gb']} GB · "
+        f"Date: {stamp} · Version: {meta['commit']} · Machine: {meta['machine']} · GPU: {meta['gpu']} · RAM: {meta['ram_total_gb']} GB · "
         f"Review mode: {REVIEW_MODE} · Cases: {len(cases)} (split {args.split}, suite {args.suite})\n\n"
         f"Tools: {tools}\n\n{md}\n\n{rem}\n")
     print("\n" + md + "\n\n" + rem + f"\n\nSaved to {out}/{stamp}.json and .md")

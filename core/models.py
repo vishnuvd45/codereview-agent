@@ -211,6 +211,8 @@ class Review(BaseModel):
     summary: str
     findings: list[Finding] = Field(default_factory=list)
     removed: list[RemovedFinding] = Field(default_factory=list)
+    # what the AI agents reported before critic and verifier; for the benchmark, never stored or sent
+    ai_findings: list[Finding] = Field(default_factory=list, exclude=True)
     raw_count: int = 0
     tests: list[TestResult] = Field(default_factory=list)
     test_source: str = ""

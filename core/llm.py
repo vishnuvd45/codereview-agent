@@ -23,6 +23,7 @@ import httpx
 from pydantic import ValidationError
 
 from app.config import get_settings
+from core.providers import NAMES, PRESETS, get_provider, presets
 from core.providers.anthropic_provider import AnthropicClient
 from core.providers.base import (
     CallStats,
@@ -38,7 +39,7 @@ from core.providers.base import (
     inline_refs,
 )
 from core.providers.gemini_provider import GeminiClient
-from core.providers.ollama_provider import MAX_OUTPUT_RETRY_CAP, ModelGate, OllamaClient
+from core.providers.ollama_provider import MAX_OUTPUT_RETRY_CAP, ModelGate, OllamaClient, ollama_auth
 from core.providers.openai_provider import OpenAICompatClient
 
 __all__ = ["AnthropicClient", "GeminiClient", "LLMClient", "LLMError", "ModelGate", "NoAnswerError", "NoRoomError", "OllamaClient",
@@ -74,16 +75,18 @@ def is_hosted(provider: str) -> bool:
     """True when the provider sends code off this machine. OpenAI-compatible servers on localhost are local."""
     s = get_settings()
     if provider == "ollama":
-        return False
+        return bool(re.match(r"(?i)^https?://(?:[\w-]+\.)*ollama\.com(?:[:/]|$)", s.ollama_base_url))
     if provider == "openai":
         return not LOCAL_HOSTS.match(s.openai_base_url)
+    if provider in PRESETS:
+        return not LOCAL_HOSTS.match(presets.base_url(provider))
     return True
 
 
 def check_allowed(provider: str) -> None:
     """Raises LLMError unless the user explicitly allowed sending code to this hosted provider."""
-    if provider not in ("ollama", "openai", "anthropic", "gemini"):
-        raise LLMError(f"Unknown provider '{provider}' (use ollama, openai, anthropic or gemini)")
+    if provider not in NAMES:
+        raise LLMError(f"Unknown provider '{provider}' (use {', '.join(NAMES)})")
     if is_hosted(provider) and not get_settings().allow_hosted_code:
         raise LLMError(f"Provider '{provider}' is a hosted API: reviewed code would leave this machine. "
                        f"Set LLM_PROVIDER={provider} (or ALLOW_HOSTED_CODE=true) to allow it, or use LLM_PROVIDER=ollama (local, free).")
@@ -91,7 +94,7 @@ def check_allowed(provider: str) -> None:
 
 def _secrets() -> list[str]:
     s = get_settings()
-    return [k for k in (s.openai_api_key, s.anthropic_api_key, s.gemini_api_key, s.github_webhook_secret) if k]
+    return [k for k in (s.openai_api_key, s.anthropic_api_key, s.gemini_api_key, s.github_webhook_secret, *presets.keys()) if k]
 
 
 def redact(text: str) -> str:
@@ -188,7 +191,8 @@ def _hosted_call(label: str, url: str, headers: dict, payload: dict, timeout: fl
             answer, pt, ot = parse(data)
             usage.prompt_tokens += pt              # an answer that does not fit the schema was paid for as well
             usage.output_tokens += ot
-            usage.charge(model, pt, ot)
+            if not LOCAL_HOSTS.match(url):         # a server on this machine costs nothing
+                usage.charge(model, pt, ot)
             result = schema.model_validate(answer)
         except (KeyError, IndexError, TypeError, ValueError, ValidationError) as e:
             last = f"invalid answer: {redact(str(e))[:160]}"
@@ -384,6 +388,9 @@ def providers_status() -> dict:
                    ("anthropic", bool(s.anthropic_api_key)), ("gemini", bool(s.gemini_api_key))):
         out[p] = {"configured": key, "hosted": is_hosted(p),
                   "allowed": not is_hosted(p) or s.allow_hosted_code}
+    for p in PRESETS:                              # listed only when it is in use, to keep the answer short
+        if p in (s.llm_provider, s.llm_fallback_provider) or presets.api_key(p) and p != "ollama-cloud":
+            out[p] = {"configured": not get_provider(p, check=False).configured(), "hosted": is_hosted(p), "allowed": not is_hosted(p) or s.allow_hosted_code}
     return out
 
 
@@ -395,7 +402,7 @@ def embed(texts: list[str]) -> list[list[float]] | None:
     try:
         if s.llm_provider != "openai" or (is_hosted("openai") and not s.allow_hosted_code):
             # local embeddings (also for anthropic/gemini, so code is not sent out just for retrieval)
-            r = httpx.post(f"{s.ollama_base_url}/api/embed", json={"model": s.embed_model, "input": texts}, timeout=120)
+            r = httpx.post(f"{s.ollama_base_url}/api/embed", json={"model": s.embed_model, "input": texts}, timeout=120, **ollama_auth(s.ollama_base_url))
             r.raise_for_status()
             return r.json()["embeddings"]
         r = httpx.post(f"{s.openai_base_url}/embeddings", headers={"Authorization": f"Bearer {s.openai_api_key}"},  # opted in
@@ -416,7 +423,7 @@ def check_ollama() -> dict:
     """Used by /api/health: is Ollama up, and are the configured models pulled?"""
     s = get_settings()
     try:
-        r = httpx.get(f"{s.ollama_base_url}/api/tags", timeout=5)
+        r = httpx.get(f"{s.ollama_base_url}/api/tags", timeout=5, **ollama_auth(s.ollama_base_url))
         r.raise_for_status()
         have = {m["name"] for m in r.json().get("models", [])}
         have |= {n.split(":")[0] for n in have if n.endswith(":latest")}

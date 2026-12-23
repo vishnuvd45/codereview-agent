@@ -23,6 +23,9 @@ to the next smaller tier (large -> medium -> small).
 import os
 import re
 
+from core.providers import presets
+from core.providers.presets import PRESETS
+
 TIERS = ("small", "medium", "large")
 ROLES = ("planner", "single", "bug", "security", "performance", "tests", "critic", "judge", "fix")
 
@@ -51,7 +54,6 @@ def _env(name: str) -> str:
     return os.getenv(name, "").strip()
 
 
-PROVIDERS = ("ollama", "openai", "anthropic", "gemini")
 # Defaults per provider and tier. Hosted names change over time: override with <PROVIDER>_MODEL_<TIER>.
 PROVIDER_DEFAULTS = {
     "ollama": {"small": "qwen2.5-coder:1.5b", "medium": "qwen2.5-coder:3b", "large": "qwen2.5-coder:7b"},
@@ -60,6 +62,35 @@ PROVIDER_DEFAULTS = {
     "anthropic": {"small": "claude-haiku-5-5", "medium": "claude-haiku-5-5", "large": "claude-sonnet-5-6"},
     "gemini": {"small": "gemini-2.5-flash-lite", "medium": "gemini-2.5-flash", "large": "gemini-2.5-pro"},
 }
+
+
+# Ollama models for larger GPUs: MODEL_PROFILE=16gb | 24gb | 48gb | 80gb, or auto (by the memory of the first GPU). Without it the
+# laptop defaults above stay. The sizes are what Ollama downloads (4-bit): 14B 9 GB, 32B 20 GB, 70B 43 GB; the rest is context.
+PROFILES = {
+    "laptop": PROVIDER_DEFAULTS["ollama"],
+    "16gb": {"small": "qwen2.5-coder:3b", "medium": "qwen2.5-coder:7b", "large": "qwen2.5-coder:14b"},
+    "24gb": {"small": "qwen2.5-coder:7b", "medium": "qwen2.5-coder:14b", "large": "qwen2.5-coder:32b"},
+    "48gb": {"small": "qwen2.5-coder:7b", "medium": "qwen2.5-coder:14b", "large": "llama3.3:70b"},
+    "80gb": {"small": "qwen2.5-coder:14b", "medium": "qwen2.5-coder:32b", "large": "llama3.3:70b"},
+}
+PROFILE_FROM_GB = (("80gb", 76), ("48gb", 47), ("24gb", 22), ("16gb", 15))
+
+
+def profile_name() -> str:
+    """The profile in use. An unknown name is an error, because the wrong models would be loaded silently."""
+    name = _env("MODEL_PROFILE").lower().replace(" ", "") or "laptop"
+    if name == "auto":
+        from core.resources import vram_total_mb
+        have = (vram_total_mb() or 0) / 1024
+        return next((p for p, need in PROFILE_FROM_GB if have >= need), "laptop")
+    if name not in PROFILES:
+        raise ValueError(f"MODEL_PROFILE={name} is unknown (use {', '.join(PROFILES)} or auto)")
+    return name
+
+
+def profile_models() -> dict[str, str]:
+    """The Ollama model of every tier for this machine."""
+    return PROFILES[profile_name()]
 
 
 GROQ_DEFAULT = "llama-3.3-70b-versatile"
@@ -76,7 +107,7 @@ OLLAMA_TAG = re.compile(r"^[\w.\-]+:[\w.\-]+$")
 def _for(provider: str, name: str) -> str:
     """A model name from a general setting, unless it cannot belong to this provider: .env files made from .env.example
     hold Ollama names (qwen2.5-coder:7b), which a hosted API answers with "model not found"."""
-    return "" if provider != "ollama" and OLLAMA_TAG.match(name) else name
+    return "" if provider not in ("ollama", "ollama-cloud") and OLLAMA_TAG.match(name) else name
 
 
 def tier_models(provider: str | None = None) -> dict[str, str]:
@@ -87,7 +118,11 @@ def tier_models(provider: str | None = None) -> dict[str, str]:
     """
     provider = (provider or primary_provider()).lower()
     primary = provider == primary_provider()
-    defaults = PROVIDER_DEFAULTS.get(provider, PROVIDER_DEFAULTS["openai"])
+    if provider in PRESETS:
+        named = {t: presets.tier_model(provider, t) for t in TIERS}
+        some = next((named[t] for t in ("large", "medium", "small") if named[t]), "")     # one name is enough for all tiers
+        return {t: named[t] or some for t in TIERS}
+    defaults = profile_models() if provider == "ollama" else PROVIDER_DEFAULTS.get(provider, PROVIDER_DEFAULTS["openai"])
     if provider == "openai":
         from app.config import _openai_url
         if "groq.com" in _openai_url():
@@ -109,7 +144,7 @@ PREMIUM_ROLES = ("bug", "security", "critic")
 def premium_model() -> str:
     """The premium model for local reviews, "" when it is switched off (MODEL_PREMIUM=off) or not installed. Nothing has to be
     configured: `ollama pull deepseek-r1:14b` is enough, and without it the routing is what it was before."""
-    name = _env("MODEL_PREMIUM") or PREMIUM_DEFAULT
+    name = _env("MODEL_PREMIUM") or (PREMIUM_DEFAULT if profile_name() == "laptop" else "off")   # above a 32B or 70B, 14B is no step up
     if name.lower() in ("off", "none", "false", "0"):
         return ""
     from core.resources import installed_models

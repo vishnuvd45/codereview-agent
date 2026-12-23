@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
 import threading
 import time
@@ -22,6 +23,7 @@ from core.providers.base import (
     T,
     Usage,
     extract_json,
+    json_instruction,
 )
 
 log = logging.getLogger("core.llm")
@@ -36,9 +38,17 @@ MAX_OUTPUT_RETRY_CAP = 4096
 # Models that write their reasoning before the answer. It needs output tokens and time of its own.
 THINKS = re.compile(r"(?i)^(?:.*/)?(?:deepseek-r1|deepseek-v3\.1|qwq|magistral|phi4-reasoning|qwen3(?!-coder|-embedding|-reranker|[\w.:-]*instruct)|gpt-oss|exaone-deep|"
                     r"cogito|openthinker|smallthinker)|(?i:thinking)")
+CLOUD_TAG = re.compile(r"(?i)[:-]cloud$")   # a local Ollama sends the prompts for these models to ollama.com (gpt-oss:120b-cloud)
 LEARNED: set[str] = set()                  # models whose answer showed reasoning although the name does not say so
 THINKING_TOKENS = 3000
 THINKING_TIMEOUT = 1200.0                  # seconds: a 14B model that partly runs on the CPU writes a few tokens per second
+
+
+def ollama_auth(base_url: str) -> dict:
+    """httpx arguments for an Ollama that wants a key (behind a proxy on a rented GPU, or ollama.com). Never sent to localhost."""
+    from core import llm
+    key = os.getenv("OLLAMA_API_KEY", "").strip()
+    return {"headers": {"Authorization": f"Bearer {key}"}} if key and not llm.LOCAL_HOSTS.match(base_url) else {}
 
 
 class ModelGate:
@@ -183,6 +193,10 @@ class OllamaClient:
             "options": {"temperature": 0.1, "num_ctx": ctx, "num_predict": self.max_output + self._room},
             "keep_alive": self.keep_alive,
         }
+        if CLOUD_TAG.search(self.model):
+            # Ollama's documentation: cloud models do not support structured outputs, so the schema goes into the prompt
+            payload["messages"] = [{"role": "system", "content": json_instruction(schema)}, *payload["messages"]]
+            del payload["format"]
         if self._room:
             payload["think"] = True                # newer Ollama versions return the reasoning apart from the answer
         g = llm.gate()
@@ -212,7 +226,7 @@ class OllamaClient:
                 llm._count_retry("ollama", self.model)
             start = time.perf_counter()
             try:
-                r = httpx.post(f"{self.base_url}/api/chat", json=payload, timeout=self.timeout)
+                r = httpx.post(f"{self.base_url}/api/chat", json=payload, timeout=self.timeout, **ollama_auth(self.base_url))
                 if r.status_code == 404:
                     raise LLMError(f"Model '{self.model}' not found. Run: ollama pull {self.model}")
                 if r.status_code >= 500 and OOM_TEXT.search(r.text):
@@ -288,6 +302,9 @@ class OllamaProvider(Provider):
     def client(self, model: str, max_output: int) -> LLMClient:
         from core import routing
         s = self.settings
+        if CLOUD_TAG.search(model) and not s.allow_hosted_code:
+            raise LLMError(f"{model} runs on Ollama's servers, not on this machine: reviewed code would leave it. "
+                           "Set ALLOW_HOSTED_CODE=true to allow that, or choose a model without 'cloud' in its name.")
         large = routing.tier_of(model, "ollama") in ("large", "premium")
         return OllamaClient(model=model, base_url=s.ollama_base_url,
                             timeout=max(s.llm_timeout, THINKING_TIMEOUT) if THINKS.search(model) else s.llm_timeout,

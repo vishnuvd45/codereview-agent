@@ -19,10 +19,11 @@ from dataclasses import dataclass, fields
 from typing import Any
 
 from core.gate import SEVERITIES, THRESHOLDS
+from core.providers import NAMES
 
 FILENAME = ".codereview.yml"
 MODES = ("fast", "standard", "deep")
-PROVIDERS = ("ollama", "openai", "anthropic", "gemini", "auto")
+PROVIDERS = (*NAMES, "auto")
 MAX_RULES, MAX_RULE_CHARS = 20, 300
 
 

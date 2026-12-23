@@ -37,7 +37,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from app.config import get_settings
+from app.config import chosen_provider, get_settings
 from core import apply_fixes, config_file, gate
 from core.change_source import DIFF_ARGS, ChangeError, ChangeSet, from_git, from_pull_request, git
 from core.code_utils import is_reviewable
@@ -46,6 +46,8 @@ from core.llm import LLMError
 from core.models import Finding, Review
 from core.pr_reviewer import ChangeReview, only_severities, review_change
 from core.progress import Progress, remember
+from core.providers import NAMES, PRESETS, get_provider, presets
+from core.providers.openai_provider import list_models
 from core.report import money
 
 COLOURS = {"critical": "\033[91m", "high": "\033[93m", "medium": "\033[94m", "low": "\033[90m", "info": "\033[90m",
@@ -190,6 +192,55 @@ def _severities(text: str) -> tuple[str, ...]:
 def _use_provider(name: str) -> None:
     os.environ["LLM_PROVIDER"] = name
     get_settings.cache_clear()
+
+
+def _use_model(name: str) -> None:
+    """--model: one model for every agent, for this process only."""
+    provider = chosen_provider()
+    os.environ["MODEL_FORCE"] = name
+    if provider in PRESETS:
+        for tier in ("SMALL", "MEDIUM", "LARGE"):
+            os.environ[presets.variable(provider, f"MODEL_{tier}")] = name
+    get_settings.cache_clear()
+
+
+def _print_models(provider: str) -> int:
+    """--models: what a provider offers, or without a name which model every agent uses now."""
+    from core import llm, resources, routing
+    if provider:
+        if provider not in NAMES:
+            print(f"unknown provider '{provider}' (use {', '.join(NAMES)})", file=sys.stderr)
+            return 2
+        try:
+            if provider == "ollama":
+                names = [f"{n}  {size:.1f} GB" for n, size in sorted(resources.ollama_model_sizes().items())]
+                if not names:
+                    raise LLMError(f"Ollama at {get_settings().ollama_base_url} did not answer or has no models")
+            elif provider in ("anthropic", "gemini"):
+                names = sorted(set(routing.tier_models(provider).values()))
+            else:
+                names = list_models(provider)
+        except LLMError as e:
+            print(str(e), file=sys.stderr)
+            return 2
+        print("\n".join(names))
+        return 0
+    name = chosen_provider()
+    try:
+        provider_ = get_provider(name, check=False)
+        table = {mode: routing.routing_table(mode, "high") for mode in routing.DEFAULT_ROUTES}
+    except (LLMError, ValueError, KeyError) as e:
+        print(str(e), file=sys.stderr)
+        return 2
+    where = "a hosted service: reviewed code leaves this machine" if llm.is_hosted(name) else "this machine or a server of your own"
+    print(f"provider: {name} ({where})" + (f" · profile: {routing.profile_name()}" if name == "ollama" else ""))
+    if missing := provider_.configured():
+        print(f"not ready: {missing}")
+        return 2
+    print(f"{'agent':<12}" + "".join(f"{m:<26}" for m in table) + " (for risky code)")
+    for role in routing.ROLES:
+        print(f"{role:<12}" + "".join(f"{table[m][role]:<26}" for m in table))
+    return 0
 
 
 def choose(args: argparse.Namespace, repo_config: str) -> Choices:
@@ -472,6 +523,10 @@ def _parser() -> argparse.ArgumentParser:
                     help="review what changed since REV (default HEAD: everything not committed); also main...branch")
     ap.add_argument("--staged", action="store_true", help="with --diff: only staged changes")
     ap.add_argument("--pr", metavar="URL", help="review a GitHub pull request (nothing is posted to GitHub)")
+    ap.add_argument("--provider", choices=[*NAMES, "auto"], help="where the models run, for this command (same as LLM_PROVIDER; naming a "
+                    "hosted one is the permission to send the reviewed code there)")
+    ap.add_argument("--model", metavar="NAME", help="one model for every agent, for this command")
+    ap.add_argument("--models", nargs="?", const="", metavar="PROVIDER", help="list the models a provider offers, or the ones in use, and stop")
     ap.add_argument("--mode", choices=["fast", "standard", "deep"], help="default: standard, or `mode` of the config file")
     ap.add_argument("--static-only", action="store_true",
                     help="deterministic tools only (static analysis + code quality), no model calls")
@@ -512,9 +567,23 @@ def main(argv: list[str] | None = None) -> int:
             stream.reconfigure(errors="replace")
     args = _parser().parse_args(argv)
     _set_colours()
+
+    if args.provider:
+        _use_provider(args.provider)
+    if args.model:
+        _use_model(args.model)
+    if args.models is not None:
+        return _print_models(args.models)
     if (why := _mistake(args)):
         print(why, file=sys.stderr)
         return 2
+    if not args.static_only and chosen_provider() in PRESETS:
+        try:
+            if missing := get_provider().configured():
+                raise LLMError(missing)
+        except LLMError as e:                          # better than a review in which every agent fails with the same sentence
+            print(str(e), file=sys.stderr)
+            return 2
 
     def run() -> int:
         try:

@@ -5,6 +5,7 @@
 - Loaded models and how much of each sits in VRAM come from Ollama's /api/ps.
 Everything is optional: if a source is missing the value is null, never guessed.
 """
+import os
 import shutil
 import subprocess
 import threading
@@ -47,9 +48,22 @@ def vram_total_mb() -> float | None:
     return g["vram_total_mb"] if g else None
 
 
+def remote_ollama() -> bool:
+    """True when Ollama runs on another machine: the memory and the GPU of this one say nothing about it then."""
+    from core.llm import LOCAL_HOSTS
+    return not LOCAL_HOSTS.match(os.getenv("OLLAMA_BASE_URL", "").strip() or "http://localhost")
+
+
+def _auth(url: str) -> dict:
+    from core.providers.ollama_provider import ollama_auth
+    return ollama_auth(url)
+
+
 def auto_concurrency() -> int:
     """Model calls at the same time when MAX_CONCURRENT_MODELS is not set: over 10 GB of VRAM 3, over 6 GB 2, else 1.
     On a 4 GB GPU two calls do not fit: each needs its own context, layers move to the CPU and both get slower."""
+    if remote_ollama():
+        return 1                                   # its GPU is not visible from here: set MAX_CONCURRENT_MODELS
     total = vram_total_mb() or 0
     return 3 if total > 10 * 1024 else 2 if total > 6 * 1024 else 1
 
@@ -62,14 +76,20 @@ def fit_together(models: set[str]) -> bool:
     """May these models be in VRAM at the same time? Unknown VRAM: no."""
     from core import routing
     total = vram_total_mb()
-    if total is None:
+    if total is None or remote_ollama():
         return False
-    return sum(TIER_VRAM_MB[routing.tier_of(m)] for m in models) + VRAM_RESERVE_MB <= total
+    usual = set(routing.PROVIDER_DEFAULTS["ollama"].values()) | {routing.PREMIUM_DEFAULT}
+    sizes = ollama_model_sizes() if models - usual else {}
+
+    def need(m: str) -> float:
+        table = TIER_VRAM_MB[routing.tier_of(m)]
+        return table if m in usual else max(table, sizes[m] * 1024 * 1.1 + 1200) if m in sizes else table
+    return sum(need(m) for m in models) + VRAM_RESERVE_MB <= total
 
 
 def ollama_loaded() -> list[dict] | None:
     try:
-        r = httpx.get(f"{get_settings().ollama_base_url}/api/ps", timeout=3)
+        r = httpx.get(f"{get_settings().ollama_base_url}/api/ps", timeout=3, **_auth(get_settings().ollama_base_url))
         r.raise_for_status()
         return [{"model": m.get("name"), "size_mb": round(m.get("size", 0) / 2**20),
                  "vram_mb": round(m.get("size_vram", 0) / 2**20)} for m in r.json().get("models", [])]
@@ -100,7 +120,7 @@ RUNNER_OVERHEAD_GB = 0.8          # llama runner process, CPU-side KV cache, buf
 def ollama_model_sizes() -> dict[str, float]:
     """Size in GB of every pulled model, from Ollama's /api/tags ({} when Ollama is unreachable)."""
     try:
-        r = httpx.get(f"{get_settings().ollama_base_url}/api/tags", timeout=3)
+        r = httpx.get(f"{get_settings().ollama_base_url}/api/tags", timeout=3, **_auth(get_settings().ollama_base_url))
         r.raise_for_status()
         return {m.get("name", ""): (m.get("size") or 0) / 2**30 for m in r.json().get("models", [])}
     except (httpx.HTTPError, ValueError):
@@ -142,7 +162,7 @@ def ram_needed_gb(model: str, vram_free_mb: float | None) -> tuple[float, str]:
 def too_tight_for(model: str) -> str | None:
     """Reason to skip the large (or premium) model right now, or None. The smaller tiers are not checked."""
     from core import routing
-    if routing.tier_of(model) not in ("large", "premium"):
+    if routing.tier_of(model) not in ("large", "premium") or remote_ollama():
         return None
     s = get_settings()
     snap = snapshot(include_ollama=False)
@@ -174,7 +194,7 @@ def too_tight_for(model: str) -> str | None:
 def unload(model: str) -> None:
     """Asks Ollama to drop a model from memory now."""
     try:
-        httpx.post(f"{get_settings().ollama_base_url}/api/generate", json={"model": model, "keep_alive": 0}, timeout=30)
+        httpx.post(f"{get_settings().ollama_base_url}/api/generate", json={"model": model, "keep_alive": 0}, timeout=30, **_auth(get_settings().ollama_base_url))
     except httpx.HTTPError:
         pass
 

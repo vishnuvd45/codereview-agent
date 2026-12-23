@@ -5,6 +5,8 @@ from functools import lru_cache
 
 from dotenv import load_dotenv
 
+from core.providers.presets import PRESETS
+
 load_dotenv()
 
 
@@ -162,7 +164,7 @@ def _hosted_allowed() -> bool:
     explicit = _env("ALLOW_HOSTED_CODE").lower()
     if explicit:
         return explicit in ("1", "true", "yes")
-    return bool({_env("LLM_PROVIDER").lower(), _env("LLM_FALLBACK_PROVIDER").lower()} & {*HOSTED, "auto"})
+    return bool({_env("LLM_PROVIDER").lower(), _env("LLM_FALLBACK_PROVIDER").lower()} & {*HOSTED, *PRESETS, "auto"})
 
 
 def _openai_url() -> str:

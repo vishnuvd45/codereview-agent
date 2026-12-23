@@ -53,7 +53,7 @@ Nothing in the README or the resume entry claims a laptop result that is not in 
 | Out-of-memory fallback 7B → 3B → 1.5B | yes (stubbed OOM) | pending — needs a real OOM |
 | Low-RAM / low-VRAM pre-check | yes (stubbed) | pending |
 | Context 4096 start, dynamic growth | yes (unit) | pending |
-| Prompt compression with line numbers | yes (unit) | pending |
+| Long files and diffs in parts, no line left out | yes (stand-in model, all modes) | pending |
 | LLM and review caches | yes (unit) | pending |
 | Resource monitor (psutil, nvidia-smi, /api/ps) | psutil only (no GPU in cloud) | pending |
 | Per-model benchmark (1.5B / 3B / 7B / routed) | harness tested with static-only | **pending — no numbers yet** |

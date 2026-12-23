@@ -201,8 +201,9 @@ subscriptions) were run through their main flows; the other two were checked by 
   prompt is about 5,000 tokens. The context files of the multi-file cases reach the model only in `hybrid+rag`, so use that mode.
 - The suite found one fault in the program: `.tsx` files were given to the TypeScript compiler as `.ts`, so each JSX tag was reported as a syntax
   error (143 comments on one file, 96 on a clean one). Before that repair precision was 2%. Nothing else was changed after looking at the results.
-- Known and left as it is: in `standard` and `deep` mode the prompt leaves out lines of a long file that look unimportant (`core/compress.py`). In
-  the migration case this hides two of its four labelled problems (lines 175 and 193) from every specialist, so no model can find them there.
-  The labelled lines of the other 57 problems reach at least one specialist. `REVIEW_MODE=fast` shows whole files.
+- Repaired later the same day: in `standard` and `deep` mode the prompts left out lines that looked unimportant. Each specialist missed about a
+  third of the lines (34% and 35%) of every one of the 19 files, and two labelled problems reached no specialist at all. Now each specialist sees every line, for 58
+  instead of 55 model calls on the 19 files in standard mode (counted with a stand-in model at `LLM_NUM_CTX=8192`, without tests and fixes).
+  **Model results from before this change and after it are not comparable for files over 150 lines.**
 - Known and left as it is: TypeScript files whose npm packages are not installed still get "implicitly has an 'any' type" comments, and the two
   hallucinations are bandit B608 on queries that bind their values.

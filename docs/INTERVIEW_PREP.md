@@ -123,8 +123,8 @@ exists.
 
 - Fewer calls beat faster calls: fast mode = 1 call; standard = 3–6 (+0–3 fix calls) because the supervisor skips
   agents; caches skip repeated prompts and unchanged files.
-- Memory: context starts at 4096 and grows only if the prompt needs it (cap 8192); large files are compressed to
-  excerpts with original line numbers (`core/compress.py`); KV cache q8_0 and flash attention via `ollama-env.ps1`.
+- Memory: context starts at 4096 and grows only if the prompt needs it (cap 8192); a longer file is
+  reviewed in overlapping parts that start at functions (`core/windows.py`); KV cache q8_0 and flash attention via `ollama-env.ps1`.
 - Safety nets: free RAM/VRAM pre-check before 7B, OOM fallback 7B → 3B → 1.5B, all recorded in `review.errors` and
   `/metrics`.
 - Observed (user's laptop, before the optimisation): 433 s for a 132-line file with 7B. After: **not yet measured** —

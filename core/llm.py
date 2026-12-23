@@ -26,6 +26,7 @@ from app.config import get_settings
 from core.providers import NAMES, PRESETS, get_provider, presets
 from core.providers.anthropic_provider import AnthropicClient
 from core.providers.base import (
+    TOO_LONG,
     CallStats,
     LLMClient,
     LLMError,
@@ -34,6 +35,7 @@ from core.providers.base import (
     RateLimitError,
     ResourceError,
     T,
+    TooLongError,
     Usage,
     extract_json,
     inline_refs,
@@ -43,7 +45,7 @@ from core.providers.ollama_provider import MAX_OUTPUT_RETRY_CAP, ModelGate, Olla
 from core.providers.openai_provider import OpenAICompatClient
 
 __all__ = ["AnthropicClient", "GeminiClient", "LLMClient", "LLMError", "ModelGate", "NoAnswerError", "NoRoomError", "OllamaClient",
-           "OpenAICompatClient", "RateLimitError", "ResourceError", "RoutedClient", "Usage", "check_allowed", "check_ollama", "embed",
+           "OpenAICompatClient", "RateLimitError", "ResourceError", "RoutedClient", "TooLongError", "Usage", "check_allowed", "check_ollama", "embed",
            "gate", "get_client", "inline_refs", "is_hosted", "model_for", "providers_status", "redact"]
 log = logging.getLogger(__name__)
 _CallStats, _extract_json = CallStats, extract_json      # older names, still used by the evals and tests
@@ -54,6 +56,7 @@ ROLES = ("planner", "specialist", "tests", "critic")
 # Specialists also write a per-function checklist before their findings (core/models.SpecialistResult).
 MAX_OUTPUT = {"planner": 500, "single": 2000, "bug": 1600, "security": 1600, "performance": 1200, "specialist": 1600,
               "tests": 2500, "critic": 1800, "judge": 600, "fix": 1500}
+HOSTED_PROMPT = 32000   # tokens of one prompt for a hosted model (all of them take more; REVIEW_PART_LINES is reached first)
 CACHE_VERSION = "v3"   # v3: keys hold model digest, schema, options and pipeline fingerprint (core/cache.py)
 
 
@@ -139,12 +142,19 @@ def _adapt(payload: dict, message: str) -> str:
     return ""
 
 
+def _cut_off(data: dict) -> bool:
+    """Whether a hosted model stopped at its output limit (OpenAI, Anthropic and Gemini each say so in their own field)."""
+    first = ((data.get("choices") or data.get("candidates") or [{}]) + [{}])[0] or {}
+    return "length" == first.get("finish_reason") or "max_tokens" == data.get("stop_reason") or "MAX_TOKENS" == first.get("finishReason")
+
+
 def _hosted_call(label: str, url: str, headers: dict, payload: dict, timeout: float, retries: int,
                  parse: Callable[[dict], tuple[dict, int, int]], schema: type[T], usage: Usage,
                  stats: CallStats, model: str) -> T:
     """POST with bounded retries. parse(json) -> (answer dict, prompt tokens, output tokens)."""
     last = ""
     attempt = adapted = 0
+    cut = False
     while attempt <= retries:
         if attempt:
             _count_retry(label, model)
@@ -184,15 +194,20 @@ def _hosted_call(label: str, url: str, headers: dict, payload: dict, timeout: fl
             attempt -= 1                           # the same try again, not a failed one
             log.info("%s %s: request adapted (%s)", label, model, change)
             continue
+        if r.status_code in (400, 413) and TOO_LONG.search(r.text):
+            raise TooLongError(f"{label}: {redact(r.text)[:200]}")
         if r.status_code >= 400:
             raise LLMError(f"{label}: request rejected (HTTP {r.status_code}): {redact(r.text)[:200]}")
         try:
             data = r.json()
+            cut = _cut_off(data)
             answer, pt, ot = parse(data)
             usage.prompt_tokens += pt              # an answer that does not fit the schema was paid for as well
             usage.output_tokens += ot
             if not LOCAL_HOSTS.match(url):         # a server on this machine costs nothing
                 usage.charge(model, pt, ot)
+            if cut:                                # half an answer may fit the schema with its findings missing
+                raise ValueError("the answer was cut off at the output limit")
             result = schema.model_validate(answer)
         except (KeyError, IndexError, TypeError, ValueError, ValidationError) as e:
             last = f"invalid answer: {redact(str(e))[:160]}"
@@ -203,7 +218,7 @@ def _hosted_call(label: str, url: str, headers: dict, payload: dict, timeout: fl
         usage.seconds += wall
         stats.set(wall=round(wall, 1), model=None, queued=None, model_name=model, prompt_tokens=pt, output_tokens=ot)
         return result
-    raise LLMError(f"{label}: {model} gave no valid answer after {retries + 1} tries: {last}")
+    raise (TooLongError if cut else LLMError)(f"{label}: {model} gave no valid answer after {retries + 1} tries: {last}")
 
 
 class RoutedClient:
@@ -226,6 +241,23 @@ class RoutedClient:
         self.priority = False      # security and critical fixes: wait for memory instead of taking a smaller model at once
         self.on_event: Callable[[str, str], None] | None = None
         self.fallback = fallback   # another provider, used when this one fails (LLM_FALLBACK_PROVIDER)
+
+    def prompt_capacity(self) -> int:
+        """Tokens a prompt may have so that every model that may answer it (the fallbacks too) can read all of it.
+        Hosted models hold far more than one part of a file needs; a server on this machine has LLM_NUM_CTX."""
+        from core import windows
+        s = get_settings()
+        answer = MAX_OUTPUT.get(self.role, 1500)
+        sizes = []
+        for model in self.chain if s.fallback_enabled else self.chain[:1]:
+            cl = self._client(model)
+            if isinstance(cl, OllamaClient):
+                sizes.append(cl.num_ctx - answer - cl._room - windows.MARGIN)
+            else:
+                sizes.append(HOSTED_PROMPT if is_hosted(self.provider) else s.llm_num_ctx - answer - windows.MARGIN)
+        if self.fallback is not None:
+            sizes.append(self.fallback.prompt_capacity())
+        return max(1024, min(sizes))
 
     def _generation(self, model: str) -> dict:
         """Generation options that change the answer: part of the cache identity."""

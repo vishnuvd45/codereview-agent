@@ -1,4 +1,4 @@
-"""Hardware-aware features: routing, one-at-a-time model gate, fallback, caches, compression.
+"""Hardware-aware features: routing, one-at-a-time model gate, fallback, caches.
 These run without Ollama (stubs). Real speed/memory numbers come only from evals on the laptop."""
 import threading
 import time
@@ -7,7 +7,7 @@ import pytest
 from pydantic import BaseModel
 
 from app.config import get_settings
-from core import cache, compress, routing
+from core import cache, routing
 from core.llm import LLMError, ModelGate, ResourceError, RoutedClient
 
 
@@ -145,18 +145,6 @@ def test_review_cache_roundtrip(monkeypatch, tmp_path):
         assert k != cache.review_key("a.py", "x=2", "fast", {"bug": "m"}, None)
     finally:
         get_settings.cache_clear()
-
-
-def test_compression_keeps_line_numbers():
-    code = "import os\n" + "".join(f"def f{i}():\n    x = {i}\n    return x\n" for i in range(80))
-    code += "def run(q):\n    os.system(q)\n"
-    out = compress.listing(code, compress.focus_for(code, "security"))
-    assert "omitted" in out
-    n = code.split("\n").index("    os.system(q)") + 1
-    assert f"{n:>4}|     os.system(q)" in out
-    assert len(out) < len(code) * 1.5
-    small = "a = 1\n"
-    assert "omitted" not in compress.listing(small, set())
 
 
 def test_resources_snapshot_never_guesses():

@@ -133,12 +133,14 @@ class ChangeContext:
     """What the agents are told about the change to the file they review."""
     block: str = ""                                # this file's hunks, numbered like the code listing
     elsewhere: str = ""                            # other files of the same change that matter to this one
-    lines: frozenset[int] = frozenset()            # changed lines (kept visible when a large file is shortened)
+    lines: frozenset[int] = frozenset()            # changed lines
     scope: tuple[tuple[int, int], ...] = ()        # line ranges the review is about; empty = the whole file
+    removed: tuple[tuple[int, str], ...] = ()      # removed lines with the line of the new file they stood before
+    complete: bool = True                          # False: `block` was cut because the diff is long
 
     def digest(self) -> str:
         """Part of the review-cache key: the same file with another diff is another review."""
-        return hashlib.sha256(repr((self.block, self.elsewhere, sorted(self.lines), self.scope)).encode()).hexdigest()
+        return hashlib.sha256(repr((self.block, self.elsewhere, sorted(self.lines), self.scope, self.removed)).encode()).hexdigest()
 
     def in_scope(self, line: int, end_line: int) -> bool:
         return not self.scope or any(line <= b and a <= end_line for a, b in self.scope)
@@ -304,6 +306,22 @@ def parse_diff(text: str) -> list[FileChange]:
         if c.status == "mode" and (c.hunks or c.binary):      # mode change and new content
             c.status = "modified"
     return out
+
+
+def removed_lines(change: FileChange) -> tuple[tuple[int, str], ...]:
+    """Every removed line with the line number of the new file it stood before."""
+    out = []
+    for h in change.hunks:
+        after = h.new_start + h.new_count
+        waiting: list[str] = []
+        for x in h.lines:
+            if x.new is None:
+                waiting.append(x.text)
+                continue
+            out += [(x.new, t) for t in waiting]
+            waiting = []
+        out += [(max(1, after), t) for t in waiting]
+    return tuple(out)
 
 
 def numbered_hunks(change: FileChange, max_chars: int = 3500) -> str:

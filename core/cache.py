@@ -33,7 +33,7 @@ from app.config import get_settings
 
 ROOT = Path(__file__).resolve().parent.parent
 # settings that change what a review produces (anything else, e.g. ports or API keys, does not)
-REVIEW_SETTINGS = ("llm_provider", "llm_fallback_provider", "llm_num_ctx", "llm_num_ctx_large", "llm_ctx_start",
+REVIEW_SETTINGS = ("llm_provider", "llm_fallback_provider", "llm_num_ctx", "llm_num_ctx_large", "llm_ctx_start", "review_part_lines",
                    "sandbox_mode", "sandbox_image", "sandbox_timeout", "sandbox_memory", "sandbox_cpus",
                    "fix_max_findings", "fix_max_iterations", "rag_enabled", "rag_top_k", "repo_context_chars",
                    "fallback_enabled")

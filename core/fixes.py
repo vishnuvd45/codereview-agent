@@ -32,7 +32,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Callable
 
-from core import patchrules, policy, quality, repairs, sandbox, static, testcheck
+from core import patchrules, policy, quality, repairs, sandbox, static, testcheck, windows
 from core.agents import _clean_fix
 from core.models import Finding, Fix, FixCheck, FixEdit, FixSuggestion, TestResult
 
@@ -427,10 +427,13 @@ def propose(*, filename: str, language: str, code: str, finding: Finding, tests:
         else:
             source = "fix agent"
             cl = client()
+            wanted = _relevant_tests(plan.function, test_source, tests, language)
+
+            def ask(listing: str, span: Finding = span, wanted: str = wanted) -> str:
+                return prompts.fix_prompt(filename, language, code, span, history, plan.text(), wanted, listing)
             try:
-                sug: FixSuggestion = cl.generate(
-                    prompts.fix_prompt(filename, language, code, span, history, plan.text(), _relevant_tests(plan.function, test_source, tests, language)),
-                    FixSuggestion)
+                room = windows.capacity(cl) - windows.tokens(ask(""))
+                sug: FixSuggestion = cl.generate(ask(windows.around(code, range(span.line - 8, span.end_line + 9), room)), FixSuggestion)
             except Exception as e:
                 fx.checks.append(FixCheck(iteration=iteration, source=source, patch_applies=False, verdict="failed",
                                           errors=[f"fix agent failed: {str(e)[:200]}"]))

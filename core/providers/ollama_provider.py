@@ -13,6 +13,7 @@ import httpx
 from pydantic import ValidationError
 
 from core.providers.base import (
+    TOO_LONG,
     CallStats,
     LLMClient,
     LLMError,
@@ -21,6 +22,7 @@ from core.providers.base import (
     Provider,
     ResourceError,
     T,
+    TooLongError,
     Usage,
     extract_json,
     json_instruction,
@@ -145,9 +147,15 @@ class OllamaClient:
         """Extra output tokens for the reasoning of a thinking model."""
         return THINKING_TOKENS if self.model in LEARNED or THINKS.search(self.model) else 0
 
+    def prompt_capacity(self) -> int:
+        """Tokens a prompt may have so that the answer still fits into the largest allowed context."""
+        from core import windows
+        return self.num_ctx - self.max_output - self._room - windows.MARGIN
+
     def _ctx_for(self, prompt: str) -> int:
         """Smallest context window that fits the prompt plus the answer. Smaller is faster and uses less memory."""
-        need = len(prompt) // 3 + self.max_output + self._room + 256
+        from core import windows
+        need = windows.tokens(prompt) + self.max_output + self._room + windows.MARGIN
         size = self.ctx_start
         while size < need and size < self.num_ctx:
             size *= 2
@@ -190,6 +198,10 @@ class OllamaClient:
             "messages": [{"role": "user", "content": prompt}],
             "format": schema.model_json_schema(),
             "stream": False,
+            # Ollama's default is to drop the start of a prompt that is too long, or of the context while it writes, without
+            # saying so. With these it refuses instead (older versions ignore them; the prompts are measured before, too).
+            "truncate": False,
+            "shift": False,
             "options": {"temperature": 0.1, "num_ctx": ctx, "num_predict": self.max_output + self._room},
             "keep_alive": self.keep_alive,
         }
@@ -229,6 +241,8 @@ class OllamaClient:
                 r = httpx.post(f"{self.base_url}/api/chat", json=payload, timeout=self.timeout, **ollama_auth(self.base_url))
                 if r.status_code == 404:
                     raise LLMError(f"Model '{self.model}' not found. Run: ollama pull {self.model}")
+                if r.status_code in (400, 413) and TOO_LONG.search(r.text):
+                    raise TooLongError(f"{self.model}: the prompt does not fit into its context of {payload['options']['num_ctx']} tokens")
                 if r.status_code >= 500 and OOM_TEXT.search(r.text):
                     raise ResourceError(f"{self.model} ran out of memory: {r.text[:200]}")
                 if r.status_code >= 500:
@@ -256,10 +270,16 @@ class OllamaClient:
                     if limit >= cap:
                         # A retry would repeat the identical request. Laptop (deep mode): the 3B test writer was cut
                         # off at 4096 tokens three times (~260 s) while the other agents waited for their turn.
-                        raise LLMError(f"{self.model} answer cut off at the {limit}-token cap (the model kept writing; "
+                        raise TooLongError(f"{self.model} answer cut off at the {limit}-token cap (the model kept writing; "
                                        "usually repetition). Not retried.")
+                    from core import windows
+                    prompt = data.get("prompt_eval_count") or windows.tokens(payload["messages"][-1]["content"])
+                    free = self.num_ctx - prompt - windows.MARGIN
+                    if limit < cap and free < limit * 1.2:
+                        raise TooLongError(f"{self.model} answer cut off at {limit} tokens, and its context of {self.num_ctx} tokens has no "
+                                           "room for a longer one")
                     if limit < cap:
-                        payload["options"]["num_predict"] = min(limit * 2, cap)
+                        payload["options"]["num_predict"] = min(limit * 2, cap, free)
                         payload["options"]["num_ctx"] = min(max(payload["options"]["num_ctx"],
                                                                 ctx + payload["options"]["num_predict"] - limit),
                                                             self.num_ctx)

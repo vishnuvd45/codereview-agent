@@ -39,6 +39,7 @@ class Settings:
     llm_num_ctx: int           # largest context for small/medium models
     llm_num_ctx_large: int     # largest context for the large model (memory heavy on a 4 GB GPU)
     llm_ctx_start: int         # every call starts here and grows only when needed
+    review_part_lines: int     # a longer file is reviewed in parts even when the context would hold it (core/windows.py)
     llm_max_concurrency: int   # simultaneous model calls: MAX_CONCURRENT_MODELS, or from the GPU's VRAM (4 GB: 1)
     model_memory_wait: int     # seconds a security or critical fix call may wait for memory before it uses a smaller model
     keep_alive: str            # how long Ollama keeps small/medium models loaded
@@ -199,6 +200,7 @@ def get_settings() -> Settings:
         llm_num_ctx=_bounded("LLM_NUM_CTX", 8192, 1024, 32768),
         llm_num_ctx_large=_bounded("LLM_NUM_CTX_LARGE", 8192, 1024, 32768),
         llm_ctx_start=_bounded("LLM_CTX_START", 4096, 1024, 32768),
+        review_part_lines=_bounded("REVIEW_PART_LINES", 400, 50, 5000),
         llm_max_concurrency=_concurrency(),
         model_memory_wait=_bounded("MODEL_MEMORY_WAIT", 15, 0, 120),
         keep_alive=_env("OLLAMA_KEEP_ALIVE", "5m"),

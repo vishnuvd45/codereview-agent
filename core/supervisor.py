@@ -12,7 +12,7 @@ shell, files, network, crypto or auth code does not need a security model call.
 import re
 from dataclasses import dataclass, field
 
-from core import sandbox
+from core import sandbox, windows
 from core.code_utils import line_count
 
 SECURITY_SIGNALS = re.compile(
@@ -24,6 +24,7 @@ SECURITY_SIGNALS = re.compile(
 PERFORMANCE_SIGNALS = re.compile(r"(?m)^\s*(for|while)\b|\.forEach\(|\.map\(|\.filter\(|\bfor\s*\(|"
                                  r"execute\(|query\(|\.find\(|readFile|open\(|sorted\(|\.sort\(")
 MODES = ("fast", "standard", "deep")
+PROMPT_TEXT = 900            # tokens of a specialist's instructions, for the estimate of the number of parts
 LOOP = re.compile(r"^\s*(?:for|while|foreach|loop|do)\b|\.(?:forEach|map|filter|reduce|each|times)\s*[({]|\bfor\s*\(")
 COSTLY = re.compile(r"execute\(|query\(|\.find\(|\.get\(\s*[\"'`]?https?|fetch\(|requests\.|urlopen|readFile|"
                     r"open\(|fopen|\.read\(|\.write\(|sorted\(|\.sort\(|\.index\(|\.count\(|\bin\s+\w+\s*\)?\s*:?\s*$|"
@@ -121,7 +122,10 @@ def plan(code: str, language: str, mode: str = "standard") -> Plan:
         else:
             p.reasons["planner"] = "skipped: the supervisor planned this review without a model call"
 
-    calls = sum(1 for a in p.agents if a in ("bug", "security", "performance", "tests", "critic", "planner"))
+    # a file that is too long for one request is read in parts (core/windows.py), by each agent that searches it
+    parts = len(windows.split(code, windows.capacity(None) - PROMPT_TEXT))
+    calls = sum(parts if a in ("bug", "security", "performance", "planner") else 1 for a in p.agents
+                if a in ("bug", "security", "performance", "tests", "critic", "planner"))
     # fixes: the review's own replacement is tried first without a model call, so 0 calls is common
     p.model_calls = calls + (1 if "judge" in p.agents else 0)
     lo, hi = {"fast": (10, 40), "standard": (30, 120), "deep": (90, 300)}[mode]

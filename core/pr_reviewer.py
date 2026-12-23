@@ -31,7 +31,7 @@ from core import cache, cross_file, gate, ignore, policy, pr_checks, repo_index,
 from core import walkthrough as walk
 from core.change_source import ChangeSet, safe_read
 from core.code_utils import REVIEWABLE, language_of
-from core.diff_parser import ChangeContext, FileChange, numbered_hunks
+from core.diff_parser import ChangeContext, FileChange, numbered_hunks, removed_lines
 from core.graph import Cancelled, Options, run_review, run_static_review
 from core.models import Finding, RemovedFinding, Review
 
@@ -162,7 +162,9 @@ def scope_of(change: FileChange, code: str) -> tuple[tuple[int, int], ...]:
 
 
 def context_for(change: FileChange, code: str, elsewhere: str, whole_file: bool) -> ChangeContext:
-    return ChangeContext(numbered_hunks(change), elsewhere, frozenset(change.added), () if whole_file else scope_of(change, code))
+    block = numbered_hunks(change)
+    return ChangeContext(block, elsewhere, frozenset(change.added), () if whole_file else scope_of(change, code),
+                         removed_lines(change), "size limit" not in block.rsplit("\n", 1)[-1])
 
 
 def dependency_files(root: str) -> dict[str, str]:

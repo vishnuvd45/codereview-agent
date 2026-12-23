@@ -37,6 +37,11 @@ class NoAnswerError(LLMError):
     """The model answered every try with a server error or unusable text. A smaller model may still manage."""
 
 
+class TooLongError(LLMError):
+    """The prompt or the answer does not fit into the model's context: ask about a smaller part of the file (core/windows.py).
+    The same request would fail again, so it is not repeated."""
+
+
 class NoRoomError(ResourceError):
     """The model was not started: there is not enough free memory for it."""
 
@@ -70,6 +75,10 @@ def price_of(model: str) -> tuple[float, float] | None:
     except (ValueError, TypeError, IndexError, KeyError, AttributeError):
         table = PRICES
     return table.get(model) or table.get(re.sub(r"-(\d{4}-\d{2}-\d{2}|\d{8}|latest)$", "", model))
+
+
+TOO_LONG = re.compile(r"(?i)context[ _]length|context window|prompt is (?:too long|longer than)|input token count|too many (?:input )?tokens|"
+                      r"exceeds? the (?:available )?context|maximum context")
 
 
 @dataclass

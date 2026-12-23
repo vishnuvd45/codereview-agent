@@ -519,3 +519,22 @@ Suite: 855 passed, 4 skipped with the checkers installed. Benchmarks after the c
 files showed that `.tsx` was checked as `.ts`; repaired in `core/static.py`. Details in `docs/BENCHMARK_BASELINE.md`.
 
 Suite: 858 passed, 8 skipped (checkers not on this machine's PATH). Static benchmark on the 64 cases unchanged: 46% recall, 79% precision.
+
+## 2026-12-23: no line of a long file is hidden from the model
+
+Three places cut code, and only the first one said so:
+
+| Cut | Was | Now |
+| --- | --- | --- |
+| files over 150 lines | each agent got imports, signatures and lines that matched a word list (`core/compress.py`) | the whole file, or overlapping parts that start at functions (`core/windows.py`), each with an outline of the rest |
+| prompts longer than the context | Ollama dropped the start of the prompt without an error; the size was guessed as a third of the characters, too low for Qwen, which needs a token per digit | sizes are estimated on the safe side (checked against the tokenizers of GPT-4 and Llama 3); Ollama gets `truncate: false` and `shift: false` and refuses instead |
+| diffs over 3,500 characters | the rest was left out | removed lines and the numbers of changed lines go to the part they belong to |
+
+Also: a part whose prompt or answer does not fit is halved; a part that fails is named in the review's errors with its lines; a cut-off answer of a
+hosted model is an error, no longer "no findings"; the critic judges the findings of a long file in groups; the limit of 20 comments grows with the
+file; parts that a change does not touch are not asked about. Test writer, test judge and fix agent get the functions they work on and as much
+around them as fits. One limit remains: when code removed at a single place would fill more than a third of a prompt, it shows the start and says how many lines follow.
+
+`REVIEW_PART_LINES=400` replaces `COMPRESS_OVER_LINES`. Long files take more requests: a 1,600-line file is 5 parts per agent.
+
+Tested with stand-in models and mocked servers only (`tests/test_long_files.py`), not yet with a real model.

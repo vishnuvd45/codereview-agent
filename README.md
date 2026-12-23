@@ -174,7 +174,7 @@ Ollama. This constraint shaped the architecture and is treated as a feature, not
 | **One model call at a time on a 4 GB GPU** (2 above 6 GB of VRAM, 3 above 10 GB); waiting calls for the already-loaded model go first | `MAX_CONCURRENT_MODELS=auto` | `core/llm.py` (`ModelGate`) |
 | One model in memory, one request per model | `OLLAMA_MAX_LOADED_MODELS=1`, `OLLAMA_NUM_PARALLEL=1`, flash attention, q8_0 KV cache | `scripts/ollama-env.ps1` |
 | Unload previous model on switch; per-tier keep-alive | on; 5 min / 2 min for 7B | `core/llm.py` |
-| Context starts at 4096 tokens, grows only when needed (cap 8192); large files compressed with original line numbers | on | `core/llm.py`, `core/compress.py` |
+| Context starts at 4096 tokens, grows only when needed (cap 8192). A file or diff that does not fit is reviewed in overlapping parts: every line is shown, none is cut | on | `core/llm.py`, `core/windows.py` |
 | OOM / low-memory fallback 7B → 3B → 1.5B, always logged in the review | on | `RoutedClient` |
 | LLM response cache + whole-review cache | on | `core/cache.py` |
 | Live resource monitor (psutil, nvidia-smi, Ollama `/api/ps`), peaks saved per review | on | `core/resources.py`, `/api/resources`, header chip |

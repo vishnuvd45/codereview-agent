@@ -253,7 +253,8 @@ class Verdicts(BaseModel):
     verdicts: list[Verdict] = Field(default_factory=list)
 
 
-def judge_prompt(filename: str, code: str, items: list[tuple[TestResult, str]]) -> str:
+def judge_prompt(filename: str, code: str, items: list[tuple[TestResult, str]], listing: str | None = None) -> str:
+    """`listing`: the tested functions, for a file that is too long for one prompt."""
     from core.code_utils import numbered
     blocks = "\n\n".join(f"Test {t.name}\nError: {t.error}\n{body.strip()[:1200]}" for t, body in items)
     from core.code_utils import language_of
@@ -262,7 +263,7 @@ def judge_prompt(filename: str, code: str, items: list[tuple[TestResult, str]]) 
     return f"""You judge failed tests that an AI wrote for this file. Decide for each test who is wrong.
 
 File: {filename}
-{numbered(code)}
+{numbered(code) if listing is None else listing}
 
 Documented facts:
 {facts or "none"}

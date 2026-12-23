@@ -53,7 +53,7 @@ Docker registry, no Windows and no GitHub App installation. None of them is a mi
 | 8 | Group tasks by model | ✅ | `ModelGate._next` serves waiting calls for the loaded model first | pending |
 | 9 | Configurable keep-alive | ✅ | `OLLAMA_KEEP_ALIVE`, `OLLAMA_KEEP_ALIVE_LARGE` (`app/config.py`) | pending |
 | 10 | Start at 4096 context, grow when needed | ✅ | `OllamaClient._ctx_for`, `LLM_CTX_START` | pending |
-| 11 | Prompt compression + repo context retrieval | ✅ | `core/compress.py`, `core/rag.py`, `core/repo_index.py` | pending |
+| 11 | Long files in parts + repo context retrieval | ✅ | `core/windows.py`, `core/rag.py`, `core/repo_index.py` | pending |
 | 12 | Avoid GPU OOM and excess RAM | ✅ | context caps, gate, RAM/VRAM pre-check, OOM fallback, q8_0 KV cache | pending — needs a real OOM |
 | 13 | Monitor CPU, GPU, VRAM, RAM | ✅ | `core/resources.py` (psutil, nvidia-smi, `/api/ps`), `/api/resources`, header chip, `review.resources` | psutil only in cloud; GPU pending |
 | 14 | Lightweight Docker | ✅ | `docker-compose.yml` (app-only default, mem limits), sandbox 512 MB / 1 CPU | pending |

@@ -40,16 +40,18 @@ from core import (
     testvalidity,
     testwriter,
     verify,
+    windows,
 )
 from core import observability as obs
 from core.agents import clean_findings
-from core.code_utils import language_of, line_count
+from core.code_utils import language_of, line_count, numbered
 from core.diff_parser import ChangeContext
-from core.llm import LLMClient, LLMError, RoutedClient, get_client, model_for
+from core.llm import LLMClient, LLMError, RoutedClient, TooLongError, get_client, model_for
 from core.models import (
     ContextChunk,
     CriticResult,
     Finding,
+    Focus,
     Plan,
     RemovedFinding,
     Review,
@@ -57,6 +59,7 @@ from core.models import (
     TestResult,
     TestSuite,
 )
+from core.policy import SEV_ORDER
 
 log = logging.getLogger(__name__)
 Emit = Callable[[dict], None]
@@ -195,6 +198,73 @@ def _log(config: RunnableConfig, tag: str, msg: str, level: str = "info") -> Non
     _rt(config).emit({"type": "log", "tag": tag, "msg": msg, "level": level})
 
 
+# ---------------- files that are longer than one prompt (core/windows.py) ----------------
+
+CONTEXT_SHARE = 0.4          # of a prompt, at most, for related code of other files
+CRITIC_BATCH = 8             # findings per critic call when they do not all fit into one
+CRITIC_ROOM = 1500           # tokens of code around them, at least
+MAX_SPLITS = 2               # times a part is halved when its answer did not fit
+
+
+def _answers(config: RunnableConfig, tag: str, cl: LLMClient, code: str, parts: list[windows.Part],
+             prompt: Callable[[windows.Part], str], schema: type) -> tuple[list[tuple[windows.Part, object]], list[dict | None], list[str]]:
+    """One answer per part of the file, the call profiles, and what went wrong. A part whose prompt or answer does not fit is
+    halved. A part that fails does not cost the others, but it is reported: its lines were not reviewed by this agent."""
+    rt = _rt(config)
+    if len(parts) > 1:
+        _log(config, tag, f"{parts[0].lines} lines do not fit into one request: {len(parts)} parts ("
+             + ", ".join(f"{p.start}-{p.end}" for p in parts) + ")")
+    out, stats, errors = [], [], []
+    last: Exception | None = None
+    todo = [(p, 0) for p in parts]
+    while todo:
+        part, depth = todo.pop(0)
+        if rt.cancelled():
+            raise Cancelled()
+        try:
+            out.append((part, cl.generate(prompt(part), schema)))
+            stats.append(_stats(cl))
+            continue
+        except TooLongError as e:
+            last = e
+            smaller = windows.halves(code, part) if depth < MAX_SPLITS else []
+            if smaller:
+                _log(config, tag, f"lines {part.start}-{part.end}: {str(e)[:140]}; asked again in two halves", "warn")
+                todo[:0] = [(p, depth + 1) for p in smaller]
+                continue
+        except Exception as e:
+            last = e
+            if not out and ("Cannot reach" in str(e) or "not found" in str(e)):
+                raise                                  # no model at all: every part would fail the same way
+        errors.append(f"{tag}: lines {part.start}-{part.end} of {part.lines} were not reviewed by this agent: {str(last)[:200]}")
+        _log(config, tag, errors[-1], "warn")
+    if not out and last is not None:
+        raise last
+    return out, stats, errors
+
+
+def _context_for(config: RunnableConfig, tag: str, cl: LLMClient, chunks: list[ContextChunk] | None) -> list[ContextChunk]:
+    """Related code of other files, less of it when it would push the reviewed file out of the prompt."""
+    keep, limit = list(chunks or []), windows.capacity(cl) * CONTEXT_SHARE
+    while keep and windows.tokens(prompts.context_block(keep)) > limit:
+        keep.pop()
+    if len(keep) < len(chunks or []):
+        _log(config, tag, f"{len(keep)} of {len(chunks or [])} pieces of related code used, to leave room for the reviewed file")
+    return keep
+
+
+def _listing(cl: LLMClient, code: str, names: set[str], prompt: Callable[[str], str]) -> str | None:
+    """None when the whole file fits into the prompt, otherwise the named functions and what fits around them."""
+    room = windows.capacity(cl) - windows.tokens(prompt(""))
+    text = windows.around(code, windows.function_lines(code, names), room)
+    return None if text == numbered(code) else text
+
+
+def max_comments(code: str) -> int:
+    """20 comments per 400 lines: a long file is reviewed in parts, and the last ones must not be cut off at the end."""
+    return 20 * max(1, -(-line_count(code) // 400))
+
+
 # ---------------- nodes ----------------
 
 def retrieve_node(state: State, config: RunnableConfig) -> dict:
@@ -280,10 +350,16 @@ def planner_node(state: State, config: RunnableConfig) -> dict:
         if "planner" in sp.agents:
             try:
                 cl = rt.client("planner")
-                out["plan"] = cl.generate(prompts.planner_prompt(state["filename"], state["language"], state["code"],
-                                                                 state.get("context")), Plan)
+                code, chunks = state["code"], _context_for(config, "planner", cl, state.get("context"))
+
+                def prompt(part: windows.Part) -> str:
+                    return prompts.planner_prompt(state["filename"], state["language"], code, chunks, part)
+                got, stats, errors = _answers(config, "planner", cl, code, windows.in_parts(code, cl, prompt), prompt, Plan)
+                out["plan"] = _one_plan(got)
+                if errors:
+                    out["errors"] = errors
                 _log(config, "planner", out["plan"].purpose)
-                out["_profile"] = _stats(cl)
+                out["_profile"] = _sum_stats(stats)
             except Exception as e:   # the brief is optional: the chosen agents (security, tests, fix) still run
                 out["errors"] = [f"planner: {str(e)[:300]}"]
                 out["_note"] = "planner model failed; planned without it"
@@ -297,6 +373,18 @@ def planner_node(state: State, config: RunnableConfig) -> dict:
     return out
 
 
+def _one_plan(plans: list[tuple[windows.Part, Plan]]) -> Plan:
+    """The briefs for the parts of a long file as one: each instruction names the lines it is about."""
+    if len(plans) == 1:
+        return plans[0][1]
+
+    def joined(field_name: str) -> str:
+        notes = [(p, getattr(plan.focus, field_name).strip()) for p, plan in plans]
+        return " ".join(f"(lines {p.start}-{p.end}) {text}" for p, text in notes if text)
+    return Plan(purpose=plans[0][1].purpose, risk_areas=list(dict.fromkeys(r for _, plan in plans for r in plan.risk_areas))[:8],
+                focus=Focus(**{f: joined(f) for f in Focus.model_fields}))
+
+
 def make_specialist(kind: str) -> Callable[[State, RunnableConfig], dict]:
     name = prompts.ROLES[kind][0]
 
@@ -306,16 +394,24 @@ def make_specialist(kind: str) -> Callable[[State, RunnableConfig], dict]:
             if kind not in state.get("selected", []):
                 return {"_status": "skip", "_note": "not needed for this file (supervisor)"}
             combined = rt.options.mode == "fast" and kind == "bug"
-            p = (prompts.single_agent_prompt(state["filename"], state["language"], state["code"], state.get("change"), rt.options.rules) if combined else
-                 prompts.specialist_prompt(kind, state["filename"], state["language"], state["code"],
-                                           state.get("plan"), state.get("context"), state.get("change"),
-                                           rt.options.rules if kind != "performance" else ()))
             cl = rt.client("single" if combined else kind)
-            res = cl.generate(p, SpecialistResult)
-            found = clean_findings(res.findings, state["code"], agent="Reviewer" if combined else name)
+            code, change = state["code"], state.get("change")
+            chunks = [] if combined else _context_for(config, kind, cl, state.get("context"))
+
+            def prompt(part: windows.Part) -> str:
+                if combined:
+                    return prompts.single_agent_prompt(state["filename"], state["language"], code, change, rt.options.rules, part)
+                return prompts.specialist_prompt(kind, state["filename"], state["language"], code, state.get("plan"), chunks, change,
+                                                 rt.options.rules if kind != "performance" else (), part)
+            parts = windows.in_parts(code, cl, prompt, change)
+            got, stats, errors = _answers(config, kind, cl, code, parts, prompt, SpecialistResult)
+            # overlapping parts may report the same problem twice: cleaned together, it counts once
+            found = clean_findings([f for _, res in got for f in res.findings], code, agent="Reviewer" if combined else name)
             _log(config, kind, " · ".join(f"L{f.line} {f.title}" for f in found) or "no findings")
-            return {"findings": found, "_count": f"{len(found)} finding{'s' if len(found) != 1 else ''}",
-                    "_profile": _stats(cl)}
+            out = {"findings": found, "_count": f"{len(found)} finding{'s' if len(found) != 1 else ''}", "_profile": _sum_stats(stats)}
+            if len(parts) > 1:
+                out["_note"] = f"{len(parts)} parts" + (f", {len(errors)} failed" if errors else "")
+            return {**out, "errors": errors} if errors else out
         return _run(config, kind, work)
     return node
 
@@ -335,9 +431,16 @@ def test_writer_node(state: State, config: RunnableConfig) -> dict:
                 cl = rt.client(role)
                 planned = routing.tier_of(routing.resolve("tests", mode, rt.risk))
 
-                def prompt(actual: str) -> str:
+                def text(actual: str, listing: str | None) -> str:
                     return prompts.test_writer_prompt(state["filename"], lang, state["code"], state.get("plan"), only,
-                                                      testwriter.how_many(len(only), planned, actual))
+                                                      testwriter.how_many(len(only), planned, actual), listing)
+                listing = _listing(cl, state["code"], set(only), lambda shown: text(planned, shown))
+                if listing:
+                    _log(config, "tests", "the file does not fit into one request: tests are written for "
+                         + ("the functions of this group that are shown" if only else "the functions at its start"), "warn")
+
+                def prompt(actual: str) -> str:
+                    return text(actual, listing)
                 start = planned if level == "full" else routing.next_tier(planned)   # a retry asks for fewer tests
                 if isinstance(cl, RoutedClient):
                     return cl.generate(prompt(start), TestSuite,
@@ -383,8 +486,12 @@ def sandbox_node(state: State, config: RunnableConfig) -> dict:
                 break
             attempts += 1
             _log(config, "tests", f"no usable generated test ({'; '.join(errors)[:200]}): repair {attempts}/{MAX_TEST_REPAIRS}", "warn")
-            fixed = rt.client("tests").generate(prompts.test_repair_prompt(state["filename"], lang, code, tests_src,
-                                                                           errors), TestSuite)
+            cl = rt.client("tests")
+
+            def repair(listing: str | None, tests: str = tests_src, errors: list[str] = errors) -> str:
+                return prompts.test_repair_prompt(state["filename"], lang, code, tests, errors, listing)
+            called = windows.defined_names(code) & set(windows.NAMES.findall(tests_src))
+            fixed = cl.generate(repair(_listing(cl, code, called, repair)), TestSuite)
             tests_src = fixed.tests
         tests_src, results = run.tests, run.results
         report = run.report or sandbox.SandboxReport([], sandbox.mode_for(lang), stats={"mode": sandbox.mode_for(lang)})
@@ -395,9 +502,18 @@ def sandbox_node(state: State, config: RunnableConfig) -> dict:
         if unsure and "judge" in state.get("selected", []):
             items = [(r, verify._test_body(tests_src, r.name)) for r in unsure]
             try:
-                verdicts = rt.client("judge").generate(testcheck.judge_prompt(state["filename"], code, items),
-                                                        testcheck.Verdicts)
-                testcheck.apply_verdicts(results, verdicts)
+                cl = rt.client("judge")
+                room = windows.capacity(cl) - CRITIC_ROOM
+
+                def fits(some: Sequence[tuple[TestResult, str]]) -> bool:
+                    whole = testcheck.judge_prompt(state["filename"], code, list(some))
+                    return windows.tokens(whole) <= windows.capacity(cl) or \
+                        windows.tokens(testcheck.judge_prompt(state["filename"], code, list(some), "")) <= room
+                for some in windows.batches(items, fits):
+                    def judge(listing: str | None, some: list[tuple[TestResult, str]] = some) -> str:
+                        return testcheck.judge_prompt(state["filename"], code, some, listing)
+                    called = windows.defined_names(code) & set(windows.NAMES.findall("\n".join(body for _, body in some)))
+                    testcheck.apply_verdicts(results, cl.generate(judge(_listing(cl, code, called, judge)), testcheck.Verdicts))
             except Exception as e:  # the judge is optional; failures stay inconclusive
                 _log(config, "judge", f"test judge failed: {str(e)[:150]}", "warn")
         counts = testcheck.outcome_counts(results)
@@ -425,6 +541,53 @@ def sandbox_node(state: State, config: RunnableConfig) -> dict:
     return out
 
 
+def _critique(state: State, config: RunnableConfig, cl: LLMClient, raw: list[Finding], facts: list[Finding],
+              tests: list[TestResult]) -> tuple[CriticResult, list[dict | None], list[Finding], list[str]]:
+    """The critic's answer. When the file and its findings do not fit into one prompt, the findings are judged in groups, each
+    with the code around them. Returns the answer, the call profiles, the findings of groups that got no answer, and the errors."""
+    rt, code = _rt(config), state["code"]
+    limit = windows.capacity(cl)
+
+    def prompt(some: Sequence[Finding], tools: Sequence[Finding], listing: str | None) -> str:
+        return prompts.critic_prompt(state["filename"], state["language"], code, some, tests, "", state.get("sandbox_mode", "off"),
+                                     tools, rt.options.rules, listing)
+    whole = prompt(raw, facts, None)
+    if windows.tokens(whole) <= limit and len(raw) <= 2 * CRITIC_BATCH:
+        return cl.generate(whole, CriticResult), [_stats(cl)], [], []
+
+    def near(some: Sequence[Finding]) -> list[Finding]:
+        return [t for t in facts if not some or any(abs(t.line - f.line) <= 40 for f in some)][:30]
+
+    def fits(some: Sequence[Finding]) -> bool:
+        return len(some) <= CRITIC_BATCH and windows.tokens(prompt(some, near(some), "")) + CRITIC_ROOM <= limit
+    groups = windows.batches(sorted(raw, key=lambda f: f.line), fits) or [[]]
+    if len(groups) > 1:
+        _log(config, "critic", f"{len(raw)} findings do not fit into one request with their code: {len(groups)} groups")
+    done: list[CriticResult] = []
+    stats, unjudged, errors = [], [], []
+    last: Exception | None = None
+    for some in groups:
+        if rt.cancelled():
+            raise Cancelled()
+        focus = [n for f in some for n in range(f.line, f.end_line + 1)] or \
+            windows.function_lines(code, {n for t in tests if not t.ok for n in windows.NAMES.findall(t.target)})
+        listing = windows.around(code, focus, limit - windows.tokens(prompt(some, near(some), "")))
+        try:
+            done.append(cl.generate(prompt(some, near(some), listing), CriticResult))
+            stats.append(_stats(cl))
+        except Exception as e:
+            last = e
+            unjudged += some
+            errors.append(f"critic: {len(some)} finding(s) from line {some[0].line if some else 1} on were not judged: {str(e)[:200]}")
+    if not done and last is not None:
+        raise last
+    if len(done) == 1 and not unjudged:
+        return done[0], stats, [], errors
+    merged = CriticResult(risk=min((d.risk for d in done), key=SEV_ORDER.__getitem__), summary="",
+                          kept=[f for d in done for f in d.kept], removed=[r for d in done for r in d.removed])
+    return merged, stats, unjudged, errors
+
+
 def critic_node(state: State, config: RunnableConfig) -> dict:
     raw = state.get("findings", [])
     facts = state.get("static_findings", []) + state.get("quality_findings", [])
@@ -443,7 +606,7 @@ def critic_node(state: State, config: RunnableConfig) -> dict:
 
     def finalize(kept: list[Finding]) -> list[Finding]:
         if not verifying:
-            return policy.apply(list(kept) + list(facts), filename, code)[:20]
+            return policy.apply(list(kept) + list(facts), filename, code)[:max_comments(code)]
         checked, dropped = verify.verify(kept, code)
         rejected.extend(d for d in dropped if d.title not in {r.title for r in rejected})
         for f in supported:
@@ -455,7 +618,10 @@ def critic_node(state: State, config: RunnableConfig) -> dict:
         final, unproven = verify.settle_unproven(verify.dedupe(policy.apply(final, filename, code)), tests,
                                                  state.get("test_source", ""), code)
         rejected.extend(unproven)
-        return final[:20]
+        limit = max_comments(code)
+        if len(final) > limit:
+            _log(config, "critic", f"{len(final) - limit} of {len(final)} findings left out: a file of this length gets at most {limit}", "warn")
+        return final[:limit]
 
     def before(final: list[Finding]) -> int:
         return len(raw) + len(facts) + sum(f.rule_id == "sandbox-test" for f in final)
@@ -482,14 +648,15 @@ def critic_node(state: State, config: RunnableConfig) -> dict:
                     "_status": "skip", "_count": f"{before(final)} → {len(final)}",
                     "_note": "every AI finding is supported by the code: nothing for the critic to remove"}
         cl = rt.client("critic")
-        res = cl.generate(prompts.critic_prompt(filename, state["language"], code, raw, tests, "", state.get("sandbox_mode", "off"),
-                                                facts, rt.options.rules), CriticResult)
+        res, stats, unjudged, problems = _critique(state, config, cl, raw, facts, tests)
         kept_by_critic = verify.disown(clean_findings(res.kept, code))
         if verifying:
             own = verify.not_reported(kept_by_critic, raw, facts, tests)
             kept_by_critic = [f for f in kept_by_critic if not any(f is g for g in own)]
             added.extend(RemovedFinding(agent=verify.CRITIC, title=f.title,
                                         reason="Verifier: added by the critic; no agent, tool or test reported it") for f in own)
+        # findings no critic answer covers stay as the verifier left them
+        kept_by_critic += [f for f in raw_checked if any((f.title, f.agent) == (u.title, u.agent) for u in unjudged)]
         final = finalize(kept_by_critic)
         # Tool facts the critic "removed" are put back by finalize/protect; listing them as removed as well showed
         # the same finding in both lists (laptop: unused imports "removed: pure style" yet still in the review).
@@ -507,11 +674,11 @@ def critic_node(state: State, config: RunnableConfig) -> dict:
             _log(config, "verifier", f"rejected '{r.title}': {r.reason[10:]}", "warn")
         for f in restored:
             _log(config, "verifier", f"restored '{f.title}': the critic removed it, but the code supports it", "warn")
-        summary = res.summary if not rejected and not restored and not added and len(final) == len(res.kept) \
+        summary = res.summary if res.summary and not rejected and not restored and not added and len(final) == len(res.kept) \
             and all(f.status != "unverified" for f in final) else \
             verify.summarize(final, len(rejected), tests)
         return {"_result": (policy.overall_risk(final), summary, final, removed),
-                "_count": f"{before(final)} → {len(final)}", "_profile": _stats(cl)}
+                "_count": f"{before(final)} → {len(final)}", "_profile": _sum_stats(stats), **({"errors": problems} if problems else {})}
 
     out = _run(config, "critic", work)
     result = out.pop("_result", None)
@@ -828,13 +995,16 @@ def _tell_where_code_goes(emit: Emit, routes: dict[str, str]) -> None:
 
 
 def run_single_agent(filename: str, code: str, client: Callable[[str], LLMClient] | None = None) -> Review:
-    """Baseline for evals: one prompt, one model call, no planner, tests or critic."""
+    """Baseline for evals: one prompt (one per part when the file is too long for it), no planner, tests or critic."""
     code = code.replace("\r\n", "\n").rstrip() + "\n"
     start = time.perf_counter()
     language = language_of(filename)
-    res = (client or get_client)("single").generate(prompts.single_agent_prompt(filename, language, code),
-                                                    SpecialistResult)
-    found, _ = verify.verify(clean_findings(res.findings, code, agent="Single agent"), code)
+    cl = (client or get_client)("single")
+
+    def prompt(part: windows.Part) -> str:
+        return prompts.single_agent_prompt(filename, language, code, part=part)
+    raw = [f for part in windows.in_parts(code, cl, prompt) for f in cl.generate(prompt(part), SpecialistResult).findings]
+    found, _ = verify.verify(clean_findings(raw, code, agent="Single agent"), code)
     found = policy.apply(found, filename, code)
     return Review(filename=filename, language=language, risk=policy.overall_risk(found), summary="single-agent baseline",
                   findings=found, raw_count=len(found), seconds=round(time.perf_counter() - start, 2),

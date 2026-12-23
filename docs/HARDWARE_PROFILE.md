@@ -13,7 +13,7 @@ Goal: accuracy and reliability first, then memory and speed. Fewer, better-place
 | 3B Q4 is about 1.9 GB, 1.5B about 1 GB | Both fit fully in VRAM with room for a 4-8K context. |
 | Parallel calls on one small GPU fight for VRAM | One model call at a time (`MAX_CONCURRENT_MODELS=auto` gives 1 up to 6 GB of VRAM, 2 above 6 GB, 3 above 10 GB). Agents queue; calls for the already-loaded model go first. |
 | Every model switch reloads weights (seconds for 7B) | Calls are grouped by model; the previous model is unloaded before another loads (`UNLOAD_ON_SWITCH`). |
-| Context size costs VRAM (KV cache) | Start at 4096 tokens, grow only when the prompt needs it, cap at 8192. Large files are compressed to excerpts with original line numbers. |
+| Context size costs VRAM (KV cache) | Start at 4096 tokens, grow only when the prompt needs it, cap at 8192. A file that does not fit is reviewed in parts, one request each (`core/windows.py`). |
 
 ## Model routing (default)
 
@@ -98,7 +98,7 @@ These are design expectations, not measurements. Real numbers: `scripts\benchmar
 | 8 | Group tasks by model | `ModelGate` serves waiting calls for the loaded model first |
 | 9 | Configurable keep-alive | `OLLAMA_KEEP_ALIVE`, `OLLAMA_KEEP_ALIVE_LARGE` |
 | 10 | Start at 4096 context, grow when needed | `OllamaClient._ctx_for`, `LLM_CTX_START` |
-| 11 | Prompt compression + repo context retrieval | `core/compress.py`, `core/rag.py` |
+| 11 | Long files in parts (until 2026-12-23: excerpts) + repo context retrieval | `core/windows.py`, `core/rag.py` |
 | 12 | Avoid GPU OOM and excess RAM | context caps, gate, pre-check, fallback, KV cache q8_0 |
 | 13 | Monitor CPU, GPU, VRAM, RAM | `core/resources.py`, `/api/resources`, UI chip, `review.resources` |
 | 14 | Lightweight Docker | `docker-compose.yml` limits, sandbox 512 MB / 1 CPU |

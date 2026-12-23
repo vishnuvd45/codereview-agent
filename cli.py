@@ -385,7 +385,7 @@ def _review_change(args: argparse.Namespace) -> int:
         show = _Watcher(args, ch.mode)
         try:
             r = review_change(cs, mode=ch.mode, static_only=args.static_only, emit=show.emit, threshold=ch.threshold, ignore_patterns=ch.ignore,
-                              rules_for=ch.rules_for, severities=ch.severities, checks=ch.checks, describe=args.describe,
+                              rules_for=ch.rules_for, severities=ch.severities, checks=ch.checks, describe=args.describe or args.comment,
                               builtin_checks={**({} if cs.url else {"tests": "off"}), **ch.builtin_checks})
         finally:
             show.close()
@@ -393,6 +393,9 @@ def _review_change(args: argparse.Namespace) -> int:
         for f in r.files:
             if f.review and not f.review.cached and not args.static_only:
                 remember(ch.mode, f.review.seconds)
+        if args.comment:
+            from app.host_comment import body_of, upsert
+            print(f"comment {upsert(args.pr, body_of(r, cs))}: {cs.url}", file=sys.stderr)
         if args.report:
             _write_report(args, r.reviews, change=r.label)
         if args.format != "text":
@@ -534,7 +537,9 @@ def _parser() -> argparse.ArgumentParser:
     ap.add_argument("--diff", nargs="?", const="HEAD", metavar="REV",
                     help="review what changed since REV (default HEAD: everything not committed); also main...branch")
     ap.add_argument("--staged", action="store_true", help="with --diff: only staged changes")
-    ap.add_argument("--pr", metavar="URL", help="review a GitHub pull request (nothing is posted to GitHub)")
+    ap.add_argument("--pr", metavar="URL", help="review a GitHub pull request or a GitLab merge request (nothing is posted without --comment)")
+    ap.add_argument("--comment", action="store_true", help="with --pr: write the result as one comment on the pull request, or update it "
+                    "(needs GITHUB_TOKEN or GITLAB_TOKEN with write access)")
     ap.add_argument("--provider", choices=[*NAMES, "auto"], help="where the models run, for this command (same as LLM_PROVIDER; naming a "
                     "hosted one is the permission to send the reviewed code there)")
     ap.add_argument("--model", metavar="NAME", help="one model for every agent, for this command")
@@ -565,6 +570,8 @@ def _mistake(args: argparse.Namespace) -> str:
         return "use --pr or --diff, not both"
     if not args.files and not change:
         return "Nothing to review. Usage: python cli.py path/to/file.py, or python cli.py --diff"
+    if args.comment and not args.pr:
+        return "--comment works with --pr"
     if args.fix and (args.pr or args.staged or ".." in (args.diff or "")):
         return "--fix changes files on disk, so it works with file names and with --diff (not with --pr, --staged or a range)"
     if args.fix and args.static_only:

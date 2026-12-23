@@ -8,7 +8,7 @@ approves, nothing is merged.
 
 Four ways in: a web dashboard, a CLI / CI quality gate, a GitHub App that reviews pull requests, and an MCP server for Claude
 Code and Cursor. Reviews single files or whole changes, including **what a change breaks in files it does not touch**.
-Free by default (local models); hosted providers are opt-in.
+Free by default (local models); larger GPUs, your own model server and 14 hosted services are opt-in ([Models](docs/MODELS.md)).
 
 [![CI](https://github.com/vishnuvd45/codereview-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/vishnuvd45/codereview-agent/actions/workflows/ci.yml)
 ![Python](https://img.shields.io/badge/python-3.11%2B-blue) ![License](https://img.shields.io/badge/license-MIT-green)
@@ -37,6 +37,20 @@ python cli.py --pr https://github.com/owner/repo/pull/123      # nothing is post
     This line still uses `get_user` from app/users.py, but this change renamed it to `fetch_user`. It fails with AttributeError when it runs.
 ```
 
+**On a pull request** ([GitHub App](docs/GITHUB_APP.md)) the summary says what the change does, function by function, with a diagram of who calls what,
+the result of your own checks, and the review effort. People with write access can talk to it in comments:
+
+| `/codereview ...` | |
+| --- | --- |
+| `review`, `full review` | review now; after a push only files the push affects are reviewed again |
+| `ask <question>` | about the change, or as a reply to a finding |
+| `ignore [reason]`, `ignore rule [reason]` | a finding or a rule is not reported again; hidden findings stay listed with who decided it |
+| `remember <rule>` | a rule in plain words for every later review |
+| `tests` | the generated tests that passed, ready to copy |
+| `pause`, `resume`, `memory`, `forget <number>`, `help` | |
+
+GitLab merge requests work from the command line and in GitLab CI: `python cli.py --pr https://gitlab.com/group/project/-/merge_requests/12 --comment`.
+
 ---
 
 **Contents:** [Problem](#problem) · [Solution](#solution) · [Architecture](#architecture) ·
@@ -47,7 +61,7 @@ python cli.py --pr https://github.com/owner/repo/pull/123      # nothing is post
 
 Docs: [Architecture](docs/ARCHITECTURE.md) · [Hardware profile](docs/HARDWARE_PROFILE.md) ·
 [Validation status](docs/VALIDATION_STATUS.md) · [Benchmark baseline](docs/BENCHMARK_BASELINE.md) ·
-[Security](docs/SECURITY.md) · [CI and GitHub](docs/CI_AND_GITHUB.md) · [GitHub App setup](docs/GITHUB_APP.md) · [MCP server](docs/MCP.md) · [Deployment](docs/DEPLOYMENT.md) ·
+[Security](docs/SECURITY.md) · [CI and GitHub](docs/CI_AND_GITHUB.md) · [GitHub App setup](docs/GITHUB_APP.md) · [Models](docs/MODELS.md) · [MCP server](docs/MCP.md) · [Deployment](docs/DEPLOYMENT.md) ·
 [Observability](docs/OBSERVABILITY.md) · [Feedback](docs/FEEDBACK.md) · [Demo script](docs/DEMO_SCRIPT.md) ·
 [Interview prep](docs/INTERVIEW_PREP.md) · [Engineering standards](docs/ENGINEERING_STANDARDS.md) ·
 [Deliverables check](docs/DELIVERABLES.md) · [Phase log](docs/PHASE_LOG.md)
@@ -67,7 +81,7 @@ A **hybrid** pipeline where code decides what code can decide, and models are us
 | Single-prompt reviewer | CodeReview Agent |
 | --- | --- |
 | Vague or invented comments | Every finding must quote its line; a **deterministic verifier** rejects claims the code contradicts (e.g. "SQL injection" on a parameterized query) and shows the reason |
-| Misses obvious issues | **Static analysis first** (Ruff, Bandit, mypy, Semgrep, eslint, tsc, go vet, built-in rules); tool facts cannot be dropped by the critic |
+| Misses obvious issues | **Static analysis first** (Ruff, Bandit, mypy, Semgrep, eslint, tsc, go vet, built-in rules); tool facts cannot be dropped by the critic. Optional: ShellCheck, hadolint, actionlint, yamllint, cppcheck |
 | Claims without proof | AI-written tests **run in a sandbox** (9 languages); only failures classified as `source_bug` count as proof |
 | Severity guessed by the model | Severity clamped and CWE/OWASP assigned by a **policy table**, never by the model |
 | Reviews a file in isolation | **Repository intelligence**: symbol index + call graph + budgeted hybrid RAG; secret files never indexed |
@@ -175,6 +189,8 @@ Ollama. This constraint shaped the architecture and is treated as a feature, not
   (AI only, never blocks the gate), `rejected` (shown with reason, never posted).
 - **Test sandbox** — Python, JavaScript, TypeScript, Java, Go, Ruby, PHP, C, C++; per-test 3 s timeout; generated tests
   validated, repaired (≤ 2), and classified (`source_bug`, `invalid_test`, `environment`, `ambiguous_spec`, `flaky`, `inconclusive`).
+- **Only verified fixes are called fixes** — a suggestion that no check could prove is shown as an idea, and one that is wrong by itself (does not parse,
+  keeps the problem, adds a new one) is not shown at all.
 - **Fixes** — standard repairs written by code first (no model call), fix agent only when needed, abstains when the right
   behaviour is not documented; verified / failed / unverified / abstained with per-attempt evidence and regression risk; approve / reject records a decision only.
 - **Reviews of a change** — git diff, staged changes or a pull request: every changed file runs through the pipeline with its diff,
@@ -185,7 +201,10 @@ Ollama. This constraint shaped the architecture and is treated as a feature, not
 - **Project settings** — `.codereview.yml`: mode, severity threshold, ignore patterns and the project's own rules in plain words.
 - **Repository intelligence** — Python `ast`, tree-sitter (optional) or regex for JS/TS/Go/Java; imports, call graph,
   file-hash cache, secret-file deny-list, `REPO_CONTEXT_CHARS` budget.
-- **Providers** — Ollama (default), OpenAI and compatible APIs, Anthropic, Gemini, or `LLM_PROVIDER=auto`; fallback provider,
+- **Pull request checks** — title, description, tests changed, size, and your own in plain words. A check in words blocks only with a quote that is
+  really in the change, so a model cannot block a merge by a claim.
+- **Providers** — Ollama (default, also on another machine, with profiles for 16 to 80 GB GPUs), LM Studio, vLLM, llama.cpp, OpenAI, Anthropic, Gemini,
+  OpenRouter, Groq, Together, DeepSeek, Mistral, xAI and others, or `LLM_PROVIDER=auto`; fallback provider,
   bounded retries, `Retry-After`, timeouts, key redaction, tokens and estimated cost per review. Code leaves the machine only when
   `LLM_PROVIDER` says so.
 - **MCP server** — `review_file`, `review_diff`, `review_pr`, `get_findings`, `apply_fix` for Claude Code, Cursor and others.
@@ -253,6 +272,8 @@ python cli.py src/app.py --repo .                              # with cross-file
 python cli.py $(git diff --name-only origin/main) --static-only --fail-on high   # CI gate, no model
 python cli.py app.py --report sarif --output review.sarif      # json | md | html | sarif | pdf
 python cli.py --diff --severity critical,high                  # show only these
+python cli.py --diff main --describe                           # also say what the change does, file by file
+python cli.py app.py --provider lmstudio --model <name>        # other models for one command; --models lists them
 python cli.py app.py --fix                                     # write VERIFIED fixes into the file (a copy is kept)
 python cli.py app.py --watch --static-only                     # review again after every save
 python cli.py --diff main --quiet                              # only the exit code: 0 clean, 1 findings, 2 error
@@ -268,6 +289,12 @@ ignore_patterns: ["*.test.*", "migrations/", "vendor/"]     # more in .coderevie
 custom_rules:
   - All database queries must use parameterized statements
   - No hardcoded credentials
+path_instructions:          # for some files only
+  - path: "api/**"
+    instructions: Every endpoint must check the user's permission
+checks:                     # for a whole pull request; mode error blocks, warning only shows
+  - {name: Changelog, instructions: A new option must be described in CHANGELOG.md, mode: warning}
+builtin_checks: {title: warning, description: warning, tests: error, size: off}
 llm_provider: ollama        # a hosted provider counts only with --config, so a repository cannot send your code away
 ```
 
@@ -455,8 +482,10 @@ Threat model and sandbox details: [docs/SECURITY.md](docs/SECURITY.md).
   judge's wrong verdicts are caught automatically only for list-length contradictions.
 - Compose services, Grafana and the GPU compose profile have not been run on the laptop; CI builds the image and
   checks the compose configs.
+- Not there yet, compared with commercial pull request reviewers: Bitbucket and Azure DevOps, comments on lines in GitLab, an editor extension, commits
+  made by the bot, and accounts for teams.
 - The GitHub App is tested with a stub of GitHub and real git; it has not run as an installed App yet. Hosted providers, the
-  DeepSeek-R1 tier and the MCP server inside Claude Code or Cursor are tested without the real counterpart too.
+  DeepSeek-R1 tier, the larger model profiles, GitLab and the MCP server inside Claude Code or Cursor are tested without the real counterpart too.
 - Cross-file checks are exact for Python and for named JavaScript/TypeScript imports. Methods called on an object, star imports and
   other languages are left to the agents. A change is reviewed file by file, so 10 files in standard mode take a laptop a long time.
 - Static coverage for Java and TypeScript is low; concurrency and business-logic bugs depend on the models.

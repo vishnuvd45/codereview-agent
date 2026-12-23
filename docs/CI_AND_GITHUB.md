@@ -48,6 +48,30 @@ Model-based evaluation is not run in CI (no GPU); it is run on the laptop (`scri
 ```
 Findings appear as annotations at the lines of the pull request, including what the change breaks in other files.
 
+The same as one comment on the pull request, updated on every run (the job needs `permissions: pull-requests: write`):
+
+```yaml
+- run: python cli.py --pr "${{ github.event.pull_request.html_url }}" --static-only --comment
+  env: { GITHUB_TOKEN: "${{ github.token }}" }
+```
+
+## GitLab
+
+`.gitlab-ci.yml`, with a project access token (scope `api`) as the masked variable `GITLAB_TOKEN`:
+
+```yaml
+codereview:
+  image: python:3.11
+  rules: [{ if: $CI_PIPELINE_SOURCE == "merge_request_event" }]
+  script:
+    - git clone --depth 1 https://github.com/vishnuvd45/codereview-agent.git /opt/cra && pip install -r /opt/cra/requirements.lock
+    - cd /opt/cra && python cli.py --pr "$CI_MERGE_REQUEST_PROJECT_URL/-/merge_requests/$CI_MERGE_REQUEST_IID" --static-only --comment
+```
+
+With models, set `OLLAMA_BASE_URL` or `LLM_PROVIDER` and leave `--static-only` out. Set `SANDBOX_MODE=off` there: without Docker the generated tests would run
+the code of the merge request next to your token. A server of your own works too (`GITLAB_API_URL` when its API has another address). Tested with a
+stand-in for GitLab, not yet against gitlab.com.
+
 ## GitHub App (`app/github_bot.py`, `app/pr_queue.py`, `app/api/github.py`)
 
 Setup, hosting and behaviour: [GITHUB_APP.md](GITHUB_APP.md).

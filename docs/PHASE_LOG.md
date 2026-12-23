@@ -490,3 +490,24 @@ the Ollama names in `.env` would have been sent to OpenAI; an empty `OPENAI_BASE
 GitHub check "in progress" for ever; a deleted fork crashed the bot; symbolic links in a pull request could point to files of the server.
 
 Suite: 743 passed, 4 skipped. Static benchmark unchanged: 46% recall, 79% precision on 64 cases. Repairs 73/94, 0 wrongly verified.
+
+## 2026-12-23: after the nine-model run on a cloud GPU
+
+The user ran one 17-line file through the API with nine models (7B to 72B). Most of what looked wrong was this program, not the models; the
+file was rebuilt and the models' answers replayed.
+
+| Seen | Cause | Now |
+| --- | --- | --- |
+| broken fixes in the `fix` field (`shell=False` with one text, `return None; return x / y`) | a suggestion the fix step had not tried, or had left to a person, stayed in the field | `fix` holds verified replacements only, `patch` the whole diff, `idea` what nobody could prove; wrong ideas are dropped |
+| no fix for `eval`, `os.popen`, the unused password | no repair existed; an unused password became a required environment variable | `ast.literal_eval`, argument lists, the line removed; each checked like every patch |
+| "0 of 4 written tests were found" | only top-level test functions were run | `unittest` and pytest classes are turned into functions first (`core/testshape.py`) |
+| "Test ... fails" as a verified bug at line 1 | the test never flushed its temporary file, so the code read an empty one | the flush is added; unreadable input proves nothing; a line number inside `eval` text is not a line of the file |
+| "Connections are never closed" for a file, two findings for one `eval` | wording and categories | own title for files, one finding |
+| empty description in the user's script | the key is `message` | `description` holds the same text |
+
+The run cannot rank models: static tools find 9 of the 10 problems of that file without any model.
+
+New in the same round: more places for models (`docs/MODELS.md`), pull request features (walkthrough, checks, commands, team memory, path instructions,
+reuse of reviews), GitLab, more checkers. Sizes chosen for the GPU profiles are not benchmark results.
+
+Suite: 855 passed, 4 skipped with the checkers installed. Benchmarks after the change: static-only 46% recall, 79% precision; repairs 73/94, 0 wrongly verified; test validity 188/246, 0 valid tests rejected, 0 false proofs.

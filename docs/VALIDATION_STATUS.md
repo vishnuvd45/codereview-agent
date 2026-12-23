@@ -111,6 +111,11 @@ Nothing in the README or the resume entry claims a laptop result that is not in 
 
 | 2026-12-09 fixes: sort-direction rule, test contract check, risk escalation from static facts, unproven-finding settlement, no retry at the output cap, actual model on agent cards | yes (`tests/test_review_quality.py`, 11 tests incl. one end-to-end through the graph and sandbox) | pending (re-run `orders.py` on the laptop) |
 | 2026-12-22 fixes: SQL patch rules, split test requests, fixed tool severities, critic dedup, 7B priority, parallel calls by VRAM | yes (`tests/test_orders_followup.py`, simulated Ollama) | pending (re-run `orders.py`, standard and deep) |
+| 2026-12-23: fixes are only what was verified; repairs for eval, os.popen, os.system, unused values; `unittest` classes; unflushed temporary files | yes (`tests/test_cloud_run_followup.py` replays the answers of the nine-model run) | pending with real models |
+| 2026-12-23: named hosts and local servers, GPU profiles, Ollama on another machine, Ollama cloud guard | yes, stand-in answers and one local stand-in server (`tests/test_model_choice.py`) | **pending: no real host and no profile above the laptop has been run** |
+| 2026-12-23: description of a change, checks, commands, team memory, reuse of reviews | yes, stub of GitHub with real git (`tests/test_pr_features.py`) | **pending: not run on github.com** |
+| 2026-12-23: GitLab merge requests, `--comment` | yes, stub of the hosts with real git (`tests/test_gitlab.py`) | **pending: not run on gitlab.com** |
+| 2026-12-23: ShellCheck, hadolint, actionlint, yamllint | yes, the real programs (`tests/test_linters.py`); cppcheck itself has not been run | works without a model on any machine |
 
 ## How to validate on the laptop
 

@@ -1,4 +1,4 @@
-"""Where a change comes from: the local git repository, a diff as text, or a GitHub pull request.
+"""Where a change comes from: the local git repository, a diff as text, a GitHub pull request or a GitLab merge request.
 
 Every source gives the same `ChangeSet`: the changed files (core/diff_parser.py), a folder with the code AFTER the change
 (for the agents' repository context, the test sandbox and the cross-file checks) and the content of each file before and
@@ -24,6 +24,8 @@ import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
+from urllib.parse import quote
 
 import httpx
 
@@ -31,6 +33,7 @@ from core import ignore
 from core.diff_parser import FileChange, parse_diff
 
 PR_URL = re.compile(r"^(?:https?://)?(?P<host>[\w.-]+)/(?P<owner>[\w.-]+)/(?P<repo>[\w.-]+)/pull/(?P<number>\d+)(?:[/?#].*)?$")
+MR_URL = re.compile(r"^(?:https?://)?(?P<host>[\w.-]+(?::\d+)?)/(?P<project>[\w.-]+(?:/[\w.-]+)+?)/-/merge_requests/(?P<number>\d+)(?:[/?#].*)?$")
 SAFE_GIT = ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "core.pager=cat", "-c", "color.ui=false"]
 DIFF_ARGS = ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--find-renames", "--unified=3",
              "--src-prefix=a/", "--dst-prefix=b/"]
@@ -267,7 +270,8 @@ def parse_pr_url(url: str) -> tuple[str, str, int]:
     """(host, "owner/repo", number) of a pull request address."""
     m = PR_URL.match(url.strip())
     if not m:
-        raise ChangeError(f"not a pull request address: {url!r} (expected https://github.com/owner/repo/pull/123)")
+        raise ChangeError(f"not a pull request address: {url!r} (expected https://github.com/owner/repo/pull/123 or "
+                          "https://gitlab.com/group/project/-/merge_requests/123)")
     return m["host"].lower(), f"{m['owner']}/{m['repo']}", int(m["number"])
 
 
@@ -294,19 +298,19 @@ def _api(url: str, token: str) -> dict:
     return r.json()
 
 
-def _auth_env(host: str, token: str) -> dict[str, str]:
+def _auth_env(host: str, token: str, user: str = "x-access-token") -> dict[str, str]:
     """Credentials for one git call through the environment, invisible in process lists and error messages."""
     if not token:
         return {}
-    basic = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+    basic = base64.b64encode(f"{user}:{token}".encode()).decode()
     return {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": f"http.https://{host}/.extraheader",
             "GIT_CONFIG_VALUE_0": f"AUTHORIZATION: basic {basic}"}
 
 
-def fetch_commits(clone_url: str, shas: list[str], token: str, dest: str) -> None:
+def fetch_commits(clone_url: str, shas: list[str], token: str, dest: str, user: str = "x-access-token") -> None:
     """Shallow fetch (no history) of single commits into a new repository; the first one is checked out."""
     host = re.sub(r"^https?://|/.*$", "", clone_url)
-    env = _auth_env(host, token)
+    env = _auth_env(host, token, user)
     git(dest, "init", "-q")
     git(dest, "config", "core.symlinks", "false")
     git(dest, "fetch", "-q", "--no-tags", "--depth", "1", clone_url, *shas, env=env, timeout=600)
@@ -332,7 +336,9 @@ def from_pull_request(url: str, token: str | None = None) -> ChangeSet:
     """A GitHub pull request: what it changes compared with the point where its branch started (as GitHub shows it).
 
     Both commits are fetched with git and compared here, because GitHub's API cuts large diffs off. Public repositories
-    need no token; for private ones set GITHUB_TOKEN. Nothing is posted to GitHub."""
+    need no token; for private ones set GITHUB_TOKEN. Nothing is posted to GitHub. A GitLab address is passed on."""
+    if MR_URL.match(url.strip()):
+        return from_merge_request(url, token)
     host, name, number = parse_pr_url(url)
     token = github_token() if token is None else token
     api = os.getenv("GITHUB_API_URL", "").rstrip("/") or ("https://api.github.com" if host in ("github.com", "www.github.com")
@@ -346,6 +352,56 @@ def from_pull_request(url: str, token: str | None = None) -> ChangeSet:
         fetch_commits(pr["base"]["repo"]["clone_url"], [head, start], token, tmp)
         return from_commits(tmp, start, head, f"{name}#{number}", temp=tmp, url=pr.get("html_url") or url, title=pr.get("title") or "",
                             description=pr.get("body") or "")
+    except BaseException:
+        _remove(tmp)
+        raise
+
+
+# ---------------- GitLab ----------------
+
+def gitlab_token() -> str:
+    return (os.getenv("GITLAB_TOKEN") or "").strip()
+
+
+def gitlab_api(url: str) -> tuple[str, str, int]:
+    """(address of the project in GitLab's API, "group/project", number) of a merge request address. gitlab.com or your own server."""
+    m = MR_URL.match(url.strip())
+    if not m:
+        raise ChangeError(f"not a merge request address: {url!r} (expected https://gitlab.com/group/project/-/merge_requests/123)")
+    base = os.getenv("GITLAB_API_URL", "").rstrip("/") or f"https://{m['host'].lower()}/api/v4"
+    return f"{base}/projects/{quote(m['project'], safe='')}", m["project"], int(m["number"])
+
+
+def gitlab_call(method: str, url: str, token: str, **kw: object) -> Any:
+    try:
+        r = httpx.request(method, url, headers={"PRIVATE-TOKEN": token} if token else {}, timeout=30, **kw)  # type: ignore[arg-type]
+    except httpx.HTTPError as e:
+        raise ChangeError(f"cannot reach GitLab: {str(e)[:200]}") from e
+    if r.status_code == 404:
+        raise ChangeError("merge request not found" + ("" if token else ", or the project is private: set GITLAB_TOKEN to a token that can read it"))
+    if r.status_code in (401, 403, 429):
+        raise ChangeError(f"GitLab refused the request (HTTP {r.status_code}): check GITLAB_TOKEN and its scopes")
+    if r.status_code >= 400:
+        raise ChangeError(f"GitLab answered HTTP {r.status_code}")
+    return r.json()
+
+
+def from_merge_request(url: str, token: str | None = None) -> ChangeSet:
+    """A GitLab merge request, compared with the commit its branch started from. Public projects need no token; for private ones set
+    GITLAB_TOKEN (scopes read_api and read_repository). Nothing is posted to GitLab."""
+    api, name, number = gitlab_api(url)
+    token = gitlab_token() if token is None else token
+    mr = gitlab_call("GET", f"{api}/merge_requests/{number}", token)
+    refs = mr.get("diff_refs") or {}
+    head, start = refs.get("head_sha") or mr.get("sha"), refs.get("base_sha")
+    if not head or not start:
+        raise ChangeError("GitLab has not worked out the changes of this merge request yet; try again in a moment")
+    clone_url = gitlab_call("GET", api, token)["http_url_to_repo"]
+    tmp = tempfile.mkdtemp(prefix="cra-mr-")
+    try:
+        fetch_commits(clone_url, [head, start], token, tmp, user="oauth2")
+        return from_commits(tmp, start, head, f"{name}!{number}", temp=tmp, url=mr.get("web_url") or url, title=mr.get("title") or "",
+                            description=mr.get("description") or "")
     except BaseException:
         _remove(tmp)
         raise

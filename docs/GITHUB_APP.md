@@ -28,8 +28,9 @@ GitHub → your picture → **Settings** → **Developer settings** → **GitHub
 | Pull requests | Read and write | comments |
 | Checks | Read and write | the check with the result |
 | Commit statuses | Read and write | only when you leave Checks out |
+| Issues | Read-only | commands in the conversation of a pull request (GitHub sends them as "Issue comment") |
 
-**Subscribe to events:** Pull request. **Where can this App be installed:** Only on this account.
+**Subscribe to events:** Pull request, Issue comment, Pull request review comment (the last two are for the commands). **Where can this App be installed:** Only on this account.
 
 After **Create GitHub App**: note the **App ID**, then **Generate a private key**. A `.pem` file is downloaded. Put it next to
 `.env` as `private-key.pem`. Never commit it (`*.pem` is git-ignored).
@@ -88,12 +89,33 @@ Agent** shows "queued"; the result follows when the review is done.
 | Comments but no check | the App lacks Checks: write; accept the new permission in the installation |
 | "review could not run" | the server's log has the reason |
 
+## Commands
+
+Write them in a comment, at the start of a line. Only people with write access to the repository (owner, member, collaborator) are heard.
+
+| Comment | What happens |
+| --- | --- |
+| `/codereview review` | reviews the current commit now |
+| `/codereview full review` | reviews every file again, also those that did not change since the last review |
+| `/codereview ask <question>` | answers about the change; as a reply to a finding, about that finding. The answer is written by a model and marked as such |
+| `/codereview tests` | posts the generated tests that passed |
+| `/codereview ignore [reason]` | as a reply to a finding: it is not reported again while the code stays the same |
+| `/codereview ignore rule [reason]` | as a reply to a finding: the rule is not reported in this repository any more |
+| `/codereview remember <rule>` | a rule in words for every later review, like `custom_rules` |
+| `/codereview memory`, `forget <number>` | shows and removes what was ignored or remembered |
+| `/codereview pause`, `resume` | stops and restarts automatic reviews of this pull request |
+
+`@codereview-agent` works instead of `/codereview`; set `BOT_NAME` to the name of your App. An ignored finding no longer blocks the merge, so everybody with
+write access can take one out of the quality gate. The summary lists every hidden finding with the name and the reason, and the audit log keeps the command.
+
 ## How it behaves
 
 | Topic | Behaviour |
 | --- | --- |
 | Several pull requests | `MAX_PR_REVIEWS` (5) at the same time, the rest wait in order (`PR_QUEUE_MAX`, 100). Each file still goes through the review queue, so one GPU serves one model call at a time |
 | A push during a review | the running or waiting review of the old commit is stopped, its check ends as "cancelled", the new commit is reviewed |
+| A push to a reviewed pull request | files with the same content, the same change and unchanged dependencies keep their review; the summary says how many |
+| Summary | what the change does, by file and function, with a call diagram (both read from the code, no model), 2 to 4 sentences by a model that may only name what is in the change, and the checks of `.codereview.yml` |
 | Large pull requests | the first `MAX_PR_FILES` (20) files, riskiest first, get the AI agents; the others get static tools and cross-file checks, and the summary says so |
 | What is fetched | two commits without history: the head and the point where the branch started. Not only the changed files, because the cross-file checks need the callers |
 | Generated tests | run only in a Docker sandbox (`SANDBOX_MODE=docker`, server started without a container). In the Compose setup they are off: the code of a stranger would run next to your App's key. `PR_TESTS_WITHOUT_DOCKER=true` overrides this for repositories you trust |

@@ -177,7 +177,7 @@ def summary_body(reviews: list[Review], other: list[tuple[str, Finding]], inline
         lines.append(f"> {r.summary}")
         lines.append("")
     if other:
-        lines.append("### Findings on changed code outside the diff context")
+        lines.append("### Findings on changed code outside the diff context" if inline_count else "### Findings")
         lines += [f"- `{path}:{f.line}` {ICON[f.severity]} **{f.title}**: {f.message}" for path, f in other]
         lines.append("")
     hidden = [f"- `{r.filename}` {x.title}: {x.reason[6:]}" for r in [*reviews, *affected] for x in r.removed if x.reason.startswith("Team: ")]

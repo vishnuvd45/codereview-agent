@@ -325,12 +325,16 @@ def env_note(repo_dir: str | None, names: list[str]) -> str:
 
 # ---------------- agent loop ----------------
 
+MAX_REPAIRS = 8          # fixes written by code per review; each costs one sandbox run, no model call
+
+
 def candidates(findings: list[Finding], tests: list[TestResult], limit: int, code: str = "", filename: str = "",
                language: str = "python", repo_dir: str | None = None) -> list[Finding]:
     """Verified findings worth a minimal patch, most valuable first: proven by a test, then severity.
 
     `limit` caps the findings that may need the fix MODEL. Findings with a fix written by code (a tool's suggestion
-    or a standard repair) cost no model call and are added on top, at most `limit` of them; so are findings the agent
+    or a standard repair) cost no model call and are added on top, at most MAX_REPAIRS of them (a reviewer model's own
+    suggestion may still end at the fix model, so at most `limit` of those); so are findings the agent
     abstains from, which are reported with the reason (at most 10). Laptop run 2026-12-09: the sort-direction finding carried a ready
     `reverse=True` fix but was never tried, because three findings that needed the 3B fix model used up the limit."""
     from core.verify import category
@@ -349,7 +353,9 @@ def candidates(findings: list[Finding], tests: list[TestResult], limit: int, cod
     asks = [f for f in out if decision[id(f)] == "abstain"]
     free = [f for f in out if f not in asks and (f.fix.strip() or decision[id(f)] == "repair")]
     paid = [f for f in out if f not in asks and f not in free]
-    return paid[:max(0, limit)] + free[:max(0, limit)] + (asks[:10] if limit else [])
+    by_code = [f for f in free if decision[id(f)] == "repair" or f.agent.startswith("Static:")]
+    ideas = [f for f in free if f not in by_code]
+    return (paid[:limit] + by_code[:MAX_REPAIRS] + ideas[:limit] + asks[:10]) if limit > 0 else []
 
 
 INJECTION = ("sql", "command", "path")

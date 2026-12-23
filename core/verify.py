@@ -32,6 +32,7 @@ CATEGORIES = [
     ("balance", r"balance|insufficient|overdraw|sufficient|stock|inventory"),
     ("strbuild", r"string built|concatenat|\+= in a loop|quadratic|string builder|join"),
     ("emptycrash", r"empty (list|input|array)|crash on empty"),
+    ("offbyone", r"off[- ]by[- ]one|\bsize ?- ?1\b|drops the last|last (?:item|element) (?:is|of each page is) (?:missing|lost|dropped)"),
     ("sortorder", r"sort order|sort(s|ed)? (ascending|descending)|reverse=true|wrong order|returns? (the )?(smallest|largest|least|lowest|biggest)"),
     ("complexity", r"cyclomatic complexity|maintainability index|function too long"),
     ("deadcode", r"unreachable code|dead code|unused private function"),
@@ -62,6 +63,10 @@ def _window(lines: list[str], f: Finding, before: int = 2, after: int = 3) -> st
 NOT_HANDLED = re.compile(r"(?i)(?:does ?n[o']t|do not|not|never|without|missing|fails? to|lacks?)\b[^.]{0,30}\b(?:handl|check|validat|verif|guard|prevent|reject)")
 GUARD = re.compile(r"\bif\b[^\n]*?\b([A-Za-z_]\w*)\s*(>=?|<=?)\s*(-?\d+(?:\.\d+)?)\b")
 COLLECTION = re.compile(r"\[|\blen\(|\bfor\b|\b(?:sum|max|min|sorted|next|any|all|map|filter|reduce)\(|\.(?:length|size|count|pop|map|filter|forEach|reduce|shift)\b|\{\s*\}")
+
+
+# "does not handle exceptions that may occur": true of nearly every function, names no input that fails, proves nothing
+GENERIC_ERRORS = re.compile(r"(?i)(?:does ?n[o']t|not|no|without|missing|lacks?)\b[^.]{0,25}\b(?:handl\w*|catch\w*)\b[^.]{0,20}\b(?:exceptions?|errors?|failures?)\b")
 
 
 def _already_handled(f: Finding, lines: list[str]) -> str:
@@ -104,6 +109,8 @@ def check(f: Finding, lines: list[str]) -> str | None:
     for ident in re.findall(r"`([A-Za-z_][\w.]*)`", f"{f.title} {f.message}"):
         if ident.split(".")[-1] not in "\n".join(lines):
             return f"mentions `{ident}`, which does not exist in the file"
+    if GENERIC_ERRORS.search(f.message) and not re.search(r"[A-Z]\w+(?:Error|Exception)\b|(?i:injection|traversal|untrusted|arbitrary)", f"{f.title} {f.message}"):
+        return "general advice about error handling; it names no input that fails"
     if why := _already_handled(f, lines):
         return why
     cat = category(f)
@@ -359,6 +366,11 @@ def not_reported(kept: list[Finding], raw: list[Finding], facts: list[Finding], 
     return added
 
 
+def _backed(f: Finding) -> bool:
+    """A tool's finding, also when it carries an agent's wording after protect()."""
+    return f.agent.startswith(TOOL_AGENTS) or f.rule_id not in ("", "sandbox-test")
+
+
 def dedupe(findings: list[Finding]) -> list[Finding]:
     """Last step before the result (after policy.apply, which sets category and CWE): one finding per problem.
 
@@ -366,15 +378,15 @@ def dedupe(findings: list[Finding]) -> list[Finding]:
     overlapping lines are enough), or when the category describes the whole file. The tool's finding is kept, then the
     better proven one. Two tool findings are never merged here (static._dedupe did that)."""
     def rank(f: Finding) -> tuple[int, int]:
-        return (0 if f.agent.startswith(TOOL_AGENTS) else 1, ("confirmed", "supported", "unverified", "rejected").index(f.status))
+        return (0 if _backed(f) else 1, ("confirmed", "supported", "unverified", "rejected").index(f.status))
 
     out: list[Finding] = []
     for f in sorted(findings, key=rank):
-        tool = f.agent.startswith(TOOL_AGENTS)
+        tool = _backed(f)
         names = set(re.findall(r"'([\w.]+)'", f.title))
         twin = None
         for g in out:
-            g_tool = g.agent.startswith(TOOL_AGENTS)
+            g_tool = _backed(g)
             if tool and g_tool:
                 continue
             same_kind = (f.category == g.category and f.category != "other") or bool(f.cwe and f.cwe == g.cwe)

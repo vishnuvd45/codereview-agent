@@ -197,6 +197,7 @@ class OllamaClient:
     output_cap: int = MAX_OUTPUT_RETRY_CAP   # a cut-off answer is asked again with twice the budget, up to this many tokens
     keep_alive: str = "5m"
     unload_on_switch: bool = True
+    check_memory: bool = False               # look at the free memory when it is this call's turn, not while others still run
     memory_wait: float | None = None         # set for priority calls: make room for this model, wait this long at most
     on_event: Callable[[str, str], None] | None = None   # (message, level): model load and unload times for the trace
     usage: Usage = field(default_factory=Usage)
@@ -219,6 +220,8 @@ class OllamaClient:
         """Unloads models nobody uses, and for a priority call makes room for this one. Returns the seconds it took."""
         from core import resources
         start = time.perf_counter()
+        if self.check_memory and self.memory_wait is None and (reason := resources.too_tight_for(self.model)):
+            raise NoRoomError(reason)               # before anything is unloaded: the smaller model may still be there
         if drop:
             for m in drop:
                 resources.unload(m)
@@ -644,7 +647,9 @@ class RoutedClient:
                     pass
         chain = list(self.chain)
         waits = self.priority and s.unload_on_switch and s.model_memory_wait > 0 and isinstance(self._client(chain[0]), OllamaClient)
-        if s.fallback_enabled and len(chain) > 1 and not waits:   # a priority call checks when it is its turn (make_room)
+        # an Ollama call checks the memory at its turn: earlier, the model of another agent still fills the GPU (deep mode,
+        # 2026-12-22: "0.2 GB usable VRAM", 7B skipped although it fitted a moment later)
+        if s.fallback_enabled and len(chain) > 1 and not isinstance(self._client(chain[-1]), OllamaClient):
             reason = resources.too_tight_for(chain[0])
             if reason:
                 self.fallbacks.append(f"{chain[0]} skipped: {reason}")
@@ -657,6 +662,7 @@ class RoutedClient:
                 cl.max_output = self._budget or MAX_OUTPUT.get(self.role, 1500)
                 cl.output_cap = self._budget or MAX_OUTPUT_RETRY_CAP
                 cl.on_event = self.on_event
+                cl.check_memory = s.fallback_enabled and model != chain[-1]
                 cl.memory_wait = float(s.model_memory_wait) if waits and s.fallback_enabled and model == self.chain[0] and len(chain) > 1 else None
             try:
                 result = cl.generate(self._prompt_for(model) if self._prompt_for and model != self.chain[0] else prompt, schema)

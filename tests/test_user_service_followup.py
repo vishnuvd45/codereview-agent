@@ -1,5 +1,6 @@
 """Follow-up of three laptop reviews of samples/user_service.py (2026-12-22, one standard, two deep). The failing tests
 below are the ones from those runs; the 3B judge had called the wrong ones source bugs."""
+import ast
 from pathlib import Path
 
 import pytest
@@ -276,10 +277,10 @@ def test_whole_review_of_the_sample_with_a_wrong_judge():
     by = {f.line: f for f in review.findings}
     assert "failing test" not in by[12].evidence and "failing test" not in by[31].evidence
     assert (by[26].status, by[26].severity) == ("supported", "high")
-    page = next(f for f in review.findings if f.title.startswith("page()"))
+    page = by[52]
     assert page.status == "confirmed" and "test_page_full" in page.evidence and "test_page_last_page" not in page.evidence
     status = {f.line: x.status for x in review.fixes for f in review.findings if f.id == x.finding_id}
-    assert (status[16], status[31], status[7]) == ("verified",) * 3 and status[35] == status[12] == "abstained"
+    assert (status[16], status[31], status[7], status[52], status[4]) == ("verified",) * 5 and status[35] == status[12] == "abstained"
 
 
 def test_a_model_patch_that_runs_a_shell_builtin_as_a_program_is_rejected():
@@ -342,3 +343,85 @@ def test_unproven_claims_are_not_counted_as_issues(capsys):
     cli._print(Review(filename="a.py", language="python", risk="high", summary=text, findings=fs, raw_count=2, seconds=1.0), "x = 1\n")
     out = capsys.readouterr().out
     assert "1 verified issue + 1 unproven" in out and "[MEDIUM]" not in out and "Not proven (1)" in out and "Guess: maybe" in out
+
+
+# ---------------- user_service.py again, 2026-12-22 19:47: standard on 3B (7B out of memory) and deep ----------------
+
+def test_all_planted_bugs_but_one_are_found_without_a_model():
+    """withdraw() and page() were found by luck only. The path traversal still needs an agent."""
+    lines = {f.line for f in policy.apply(static.analyze("user_service.py", "python", CODE)[0], "user_service.py", CODE) if f.severity not in ("info", "low")}
+    assert lines == {7, 12, 16, 31, 35, 38, 46, 52}
+
+
+def rules_of(code):
+    return {f.rule_id for f in static.analyze("a.py", "python", code)[0]}
+
+
+def test_short_slice_rule_and_its_fix():
+    fx = propose(tool("rules:short-slice"))
+    assert fx.status == "verified" and "+    return items[start:start + size]" in fx.diff
+    code = "def f(items, start, size, end):\n    return items[{}]\n"
+    assert "rules:short-slice" in rules_of(code.format("start:size + start - 1"))
+    for ok in ("start:start + size", "start:end - 1", ":size - 1", "start:start + size - 2", "start:end + size - 1"):
+        assert "rules:short-slice" not in rules_of(code.format(ok)), ok
+
+
+@pytest.mark.parametrize("body,found", [
+    ("    return balance - amount\n", True),
+    ("    if amount > balance:\n        raise ValueError\n    return balance - amount\n", True),     # only the upper limit
+    ("    if amount <= 0:\n        raise ValueError\n    return balance - amount\n", False),
+    ("    check_amount(amount)\n    return balance - amount\n", False),
+    ("    amount = abs(amount)\n    return balance - amount\n", False),
+    ("    if 0 < amount <= balance:\n        return balance - amount\n    raise ValueError\n", False)])
+def test_documented_limit_rule(body, found):
+    code = 'def pay(balance, amount):\n    """Pay. The amount must be positive."""\n' + body
+    def limits(text):
+        return [f.rule_id for f in static._documented_limits(ast.parse(text).body)]
+    assert limits(code) == (["rules:documented-limit"] if found else [])
+    assert limits(code.replace(" The amount must be positive.", "")) == []
+
+
+def test_general_error_handling_advice_is_rejected_and_cannot_rename_a_real_bug():
+    def claim(line, title, message, end=None):
+        return Finding(agent="Bug hunter", line=line, end_line=end or line, severity="medium", title=title, message=message, status="unverified")
+    junk = [claim(31, "Subprocess Execution Errors", "The function does not handle exceptions that may occur during execution of the subprocess."),
+            claim(12, "MD5 Hashing Vulnerability", "The function does not handle exceptions that may occur during encoding or hashing."),
+            claim(26, "File Reading Errors", "The function does not handle exceptions that may occur during opening or reading the file.")]
+    kept, removed = verify.verify(junk, CODE)
+    assert kept == [] and len(removed) == 3
+    named = claim(35, "Bad cookie", "The function does not handle the UnpicklingError exception for a broken cookie.")
+    assert verify.verify([named], CODE)[0]
+
+
+def test_the_same_shell_bug_is_listed_once():
+    def f(agent, end, rule="", status="supported"):
+        return Finding(agent=agent, line=31, end_line=end, severity="critical", title="Command injection", message="", category="command",
+                       cwe="CWE-78", rule_id=rule, status=status)
+    [one] = verify.dedupe([f("Bug hunter", 31, "bandit:B602", "confirmed"), f("Security", 32)])
+    assert one.rule_id == "bandit:B602"
+
+
+def test_strings_broken_by_a_real_line_break_are_joined():
+    broken = "def test_a():\n    x = f\"one\ntwo {1}\"\n    assert x == 'one\ntwo 1'\n\ndef test_b():\n    assert (1\n"
+    kept, bad = testvalidity._recover(broken)
+    assert "def test_a" in kept and [b.name for b in bad] == ["test_b"]
+    ns = {}
+    exec(kept, ns)  # noqa: S102
+    ns["test_a"]()
+
+
+def test_memory_is_checked_when_it_is_the_calls_turn(monkeypatch):
+    """Deep mode: the check ran while another agent's model filled the GPU, so 7B was skipped although it fitted later."""
+    import threading
+    llm, calls = _server(monkeypatch, "none")
+    busy = {"on": True}
+    monkeypatch.setattr("core.resources.too_tight_for", lambda m: "0.2 GB usable VRAM" if m == "big" and busy["on"] else None)
+    llm.gate().acquire("other")                                     # another agent is generating
+    c = llm.RoutedClient("tests", ["big", "mid"], lambda m: llm.OllamaClient(model=m, unload_on_switch=False))
+    t = threading.Thread(target=lambda: c.generate("p", TestSuite))
+    t.start()
+    t.join(0.3)
+    busy["on"] = False                                              # it is done and its memory is free
+    llm.gate().release("other")
+    t.join(5)
+    assert [m for m, _ in calls] == ["big"] and c.fallbacks == []

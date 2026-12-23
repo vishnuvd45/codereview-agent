@@ -29,6 +29,7 @@ POLICY: dict[str, tuple[str, str, str, str]] = {
     "divzero": ("CWE-369", "", "medium", "high"),
     "emptycrash": ("", "", "medium", "high"),
     "sortorder": ("", "", "medium", "high"),
+    "offbyone": ("CWE-193", "", "medium", "high"),
     "resource": ("CWE-772", "", "low", "medium"),
     "validation": ("CWE-20", "", "medium", "high"),
     "balance": ("CWE-20", "", "medium", "high"),

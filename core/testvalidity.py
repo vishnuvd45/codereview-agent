@@ -607,11 +607,29 @@ def _unique(items: list[Contract]) -> dict[str, Contract]:
     return {c.label: c for c in items if count[c.label] == 1}
 
 
+def _join_broken_strings(part: str) -> str:
+    """A model that writes \\n once inside a JSON answer produces a real line break in the middle of a string
+    (laptop: "unterminated f-string literal"). Joining the two lines with \\n gives back what it wrote. The text is only
+    changed when the whole test parses afterwards."""
+    lines = part.split("\n")
+    for _ in range(12):
+        try:
+            ast.parse("\n".join(lines))
+            return "\n".join(lines)
+        except SyntaxError as e:
+            i = (e.lineno or 0) - 1
+            if "unterminated" not in str(e.msg) or "triple" in str(e.msg) or not 0 <= i < len(lines) - 1:
+                return part
+            lines[i:i + 2] = [lines[i] + "\\n" + lines[i + 1]]
+    return part
+
+
 def _recover(tests: str) -> tuple[str, list[TestInfo]]:
     """One test with broken syntax must not cost the others: keep every block that parses on its own."""
     parts = re.split(r"(?m)^(?=(?:@|(?:async )?def |class |import |from |[A-Za-z_]\w*\s*=))", tests)
     keep, bad = "", []
     for p in parts:
+        p = _join_broken_strings(p)
         try:
             ast.parse(p)
             keep += p

@@ -463,3 +463,9 @@ Laptop review of `samples/orders.py` (standard, 110.75 s): all 7 tool-backed fin
 useless: two claims the code contradicts, one vague claim, and one finding made only from the judge model's opinion (added earlier the same day).
 Now: such opinions are no finding; claims about a case the function already handles or cannot have are rejected; a wrong average in a
 generated test is the test's fault; unproven claims are not counted as issues and get one line each at the end.
+
+Laptop, `user_service.py`: standard 244.15 s (was 569 s; security ran on 3B because 7B ran out of memory), deep 556.85 s (was 742-898 s). No wrong
+proof in either run. Both reported 7 of the 9 planted bugs as verified; `withdraw()` was missed and `page()` only appeared as an unproven claim
+in deep mode. Now both have a deterministic rule (`rules:documented-limit`, `rules:short-slice`), general "does not handle exceptions" advice is
+rejected (it had renamed two real findings), the double shell finding is merged, strings broken by a line break in generated tests are
+joined, and the memory check for 7B happens at the call's turn. 3B 74 tokens/s, 7B 11 tokens/s on this machine.

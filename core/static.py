@@ -529,7 +529,74 @@ def _rules_python(code: str, lines: list[str]) -> list[Finding]:
                               f"table has no UNIQUE or PRIMARY KEY, so duplicates (for example the same username) "
                               "can be created.", f"table '{table}' has no UNIQUE key; no SELECT before INSERT in {fn.name}()"))
     out += _sort_direction(funcs, lines)
+    out += _short_slice(funcs, lines)
+    out += _documented_limits(funcs)
     return out
+
+
+COUNT_PARAM = re.compile(r"(?i)^(?:n|k|size|count|limit|length|num|page_?size|per_page|chunk_?size|batch_?size|window|width)$")
+
+
+def _short_slice(funcs: list, lines: list[str]) -> list[Finding]:
+    """items[start:start + size - 1]: the end of a Python slice is already exclusive, so this returns size - 1 items.
+    Laptop runs 2026-12-22: page() lost the last item of every page, and only luck decided whether a model saw it."""
+    out = []
+    for fn in funcs:
+        params = {a.arg for a in [*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs]}
+        for n in ast.walk(fn):
+            if not (isinstance(n, ast.Subscript) and isinstance(n.slice, ast.Slice) and n.slice.lower is not None and n.slice.step is None):
+                continue
+            hi = n.slice.upper
+            if not (isinstance(hi, ast.BinOp) and isinstance(hi.op, ast.Sub) and isinstance(hi.right, ast.Constant) and hi.right.value == 1
+                    and isinstance(hi.left, ast.BinOp) and isinstance(hi.left.op, ast.Add)):
+                continue
+            a, b, low = hi.left.left, hi.left.right, ast.dump(n.slice.lower)
+            count = b if ast.dump(a) == low else a if ast.dump(b) == low else None
+            if not (isinstance(count, ast.Name) and count.id in params and COUNT_PARAM.match(count.id)):
+                continue
+            fix = ""
+            if hi.lineno == hi.end_lineno == n.lineno:
+                src = lines[hi.lineno - 1].encode()
+                fix = (src[:hi.left.end_col_offset] + src[hi.end_col_offset:]).decode()
+            out.append(_f("rules", n.lineno, n.lineno, "medium", "Off-by-one: the slice drops the last item",
+                          f"'{fn.name}' cuts {ast.unparse(n)}. The end of a slice is not included, so it returns {count.id} - 1 items "
+                          f"instead of {count.id}.", f"line {n.lineno}: slice end is start + {count.id} - 1", fix=fix,
+                          rule_id="rules:short-slice"))
+    return out
+
+
+def _documented_limits(funcs: list) -> list[Finding]:
+    """The docstring says "amount must be positive", but no line of the function looks at the lower limit of amount."""
+    out = []
+    for fn in funcs:
+        doc = ast.get_docstring(fn) or ""
+        for a in [*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs]:
+            m = re.search(rf"(?i)\b{re.escape(a.arg)}`?\s+(?:must|has to|needs to)\s+be\s+(positive|non-?negative|greater than (?:0|zero)|at least (?:0|zero))\b", doc)
+            if not m or _looks_at_limit(fn, a.arg):
+                continue
+            out.append(_f("rules", fn.lineno, fn.lineno, "medium", f"'{a.arg}' must be positive but is never checked",
+                          f"The documentation of '{fn.name}' says {a.arg} must be {m.group(1).lower()}, but a negative value is accepted.",
+                          f"docstring: \"{m.group(0)}\"; no comparison of {a.arg} with 0 in {fn.name}()", rule_id="rules:documented-limit"))
+    return out
+
+
+def _looks_at_limit(fn, name: str) -> bool:
+    """True when the function compares `name` with a number, changes it, or hands it to a function that may check it."""
+    def has(node) -> bool:
+        return any(isinstance(x, ast.Name) and x.id == name for x in ast.walk(node))
+    for n in ast.walk(fn):
+        if isinstance(n, ast.Compare) and has(n) and any(isinstance(x, (ast.Constant, ast.UnaryOp)) for x in [n.left, *n.comparators]):
+            return True
+        if isinstance(n, ast.Call) and any(has(x) for x in [*n.args, *(k.value for k in n.keywords)]) and not (
+                isinstance(n.func, ast.Attribute) and n.func.attr in ("execute", "append", "format", "info", "debug", "warning")
+                or isinstance(n.func, ast.Name) and n.func.id in ("print", "str", "repr", "round", "float", "int", "Decimal")):
+            return True
+        if isinstance(n, (ast.Assign, ast.AugAssign, ast.AnnAssign)) and any(
+                isinstance(t, ast.Name) and t.id == name for t in (n.targets if isinstance(n, ast.Assign) else [n.target])):
+            return True
+        if isinstance(n, ast.UnaryOp) and isinstance(n.op, ast.Not) and has(n.operand):
+            return True
+    return False
 
 
 WANTS_LARGEST = re.compile(r"(?i)\b(most|largest|biggest|highest|greatest|top|best|maximum|max|richest|longest|newest|latest)\b")

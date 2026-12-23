@@ -291,6 +291,8 @@ def test_free_fixes_do_not_use_up_the_fix_limit():
     every = [sql, secret, other, sort, vague]
     # default limit 3: the finding that needs the model (vague), the free fixes, and the abstention on the division
     assert set(map(id, fixes.candidates(every, [], 3, ORDERS))) == set(map(id, every))
-    # limit 1: one paid + one free (the most valuable of each) + one that is reported without a patch
-    assert fixes.candidates(every, [], 1, ORDERS) == [vague, sql, other]
+    # limit 1: one that needs the model + every fix written by code + one that is reported without a patch
+    got = fixes.candidates([*every, _finding("Unchecked name", 27, 27, agent="Bug hunter", status="supported", sev="medium")], [], 1, ORDERS)
+    assert got[0] is vague and len(got) == 5 and {id(f) for f in got} == {id(f) for f in every}
+    assert fixes.candidates(every, [], 0, ORDERS) == []
     assert fixes.candidates([sql, secret], [], 1) == [sql]                               # old call: unchanged

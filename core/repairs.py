@@ -1536,7 +1536,7 @@ def analyze(finding: Finding, code: str, language: str, filename: str, repo_dir:
             out = repair_mutable_default(src, finding)
         elif "yaml" in finding.title.lower():
             out = repair_yaml(src, finding)
-        elif cat in ("validation", "balance") or (cat == "other" and BOUNDARY_TITLE.search(f"{finding.title} {finding.message}")):
+        elif cat in ("validation", "balance") or (cat in ("other", "offbyone") and finding.rule_id != "rules:short-slice" and BOUNDARY_TITLE.search(f"{finding.title} {finding.message}")):
             out = repair_boundary(src, finding, contract, trusted)
         else:
             return Analysis("model", finding.title, label, security_impact=impact, reason="no standard repair for this kind of defect")

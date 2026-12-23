@@ -1,22 +1,25 @@
 """GitHub App: review a pull request, comment once, report a check.
 
-Flow: installation token -> check run "in progress" (or a pending commit status when the App has no Checks
-permission) -> fetch the PR head commit into a temp folder (repository context for the agents and the test
-sandbox) -> queue one review job per changed file (the same queue as the web UI, so only one review uses the GPU
-at a time) -> keep findings on CHANGED lines (PR_REVIEW_SCOPE=changed, default) -> post only inline comments that
-are not already on the PR (fingerprint marker in each comment) -> create or update ONE summary comment -> complete
-the check / status with the quality gate (blocks only on verified findings at GATE_SEVERITY or above).
+Flow: the webhook creates a check run "queued" and puts the pull request in a queue (app/pr_queue.py; MAX_PR_REVIEWS at a
+time) -> check "in progress" (or a pending commit status when the App has no Checks permission) -> fetch the head commit and
+the commit its branch started from into a temp folder, without history -> core/pr_reviewer.review_change: every changed file
+goes through the review job queue (the same as the web UI, so one review uses the GPU at a time), then the cross-file checks ->
+post only inline comments that are not already on the PR (fingerprint marker in each comment) -> create or update ONE
+summary comment -> complete the check / status with the quality gate (blocks only on verified findings at GATE_SEVERITY
+or above).
 
-The bot never approves, merges or pushes. Suggested patches are GitHub "suggestion" blocks a human may apply.
-git is started with fixed argument lists and no shell.
+The bot never approves, merges or pushes. Suggested patches are GitHub "suggestion" blocks a human may apply; only
+verified patches become suggestions. Generated tests run for a pull request only in a Docker sandbox: the code comes from
+whoever opened it. git is started with fixed argument lists and no shell (core/change_source.py).
 """
 from __future__ import annotations
 
 import hashlib
 import logging
 import re
-import subprocess  # nosec B404
 import tempfile
+import threading
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -25,10 +28,15 @@ from github import Auth, GithubIntegration
 from github.GithubException import GithubException
 
 from app.config import get_settings
-from core import gate
-from core.code_utils import is_reviewable
+from app.pr_queue import PullJob, PullQueue
+from core import change_source, gate, sandbox
+from core.change_source import ChangeError, ChangeSet
+from core.diff_parser import FileChange, parse_diff
 from core.diff_utils import added_lines, commentable_lines
+from core.graph import Cancelled, run_static_review
 from core.models import Finding, Review
+from core.pr_reviewer import ChangeReview, FileJob, review_change
+from core.report import money
 
 if TYPE_CHECKING:
     from github.PullRequest import PullRequest
@@ -50,10 +58,7 @@ def _integration() -> GithubIntegration:
 
 
 def _fetch_commit(clone_url: str, sha: str, token: str, dest: str) -> None:
-    url = clone_url.replace("https://", f"https://x-access-token:{token}@")
-    for cmd in (["git", "init", "-q"], ["git", "fetch", "-q", "--depth", "1", url, sha],
-                ["git", "checkout", "-q", "FETCH_HEAD"]):
-        subprocess.run(cmd, cwd=dest, check=True, capture_output=True, timeout=180)  # nosec B603
+    change_source.fetch_commits(clone_url, [sha], token, dest)
 
 
 # ---------------- comments ----------------
@@ -70,6 +75,8 @@ def comment_body(f: Finding, suggestion: bool, fp: str = "", checked: bool = Tru
     parts = [f"{ICON[f.severity]} **{f.title}** · {f.severity} · _{f.agent}_", f"<sub>{tags}</sub>", "", f.message]
     if f.evidence:
         parts += ["", f"**Evidence:** {f.evidence}"]
+    if f.related:
+        parts += ["", "**See also:** " + ", ".join(f"`{x}`" for x in f.related[:8])]
     if f.fix and suggestion and checked:
         parts += ["", "```suggestion", f.fix, "```"]
     elif f.fix:
@@ -119,16 +126,40 @@ def existing_fingerprints(pr: PullRequest) -> set[str]:
     return found
 
 
+def _dashboard(reviews: list[Review]) -> list[str]:
+    """Counts by severity, tests and fixes of the whole pull request."""
+    found = [f for r in reviews for f in r.findings]
+    rows = [("Verified", [f for f in found if f.status in gate.VERIFIED]), ("Not proven", [f for f in found if f.status not in gate.VERIFIED])]
+    out = ["| Findings | " + " | ".join(f"{ICON[s]} {s}" for s in gate.SEVERITIES) + " | Total |", "| --- |" + " ---: |" * (len(gate.SEVERITIES) + 1)]
+    out += [f"| {name} | " + " | ".join(str(sum(f.severity == s for f in fs)) for s in gate.SEVERITIES) + f" | {len(fs)} |" for name, fs in rows]
+    tests = [t for r in reviews for t in r.tests]
+    fixes = [x for r in reviews for x in r.fixes]
+    facts = [f"**Files:** {sum(r.mode != 'cross-file' for r in reviews)} reviewed"]
+    if tests:
+        facts.append(f"**Generated tests:** {sum(t.ok for t in tests)} of {len(tests)} passed, "
+                     f"{sum(t.outcome == 'source_bug' for t in tests)} proved a bug")
+    if fixes:
+        facts.append(f"**Fixes:** {sum(x.status == 'verified' for x in fixes)} of {len(fixes)} verified")
+    return out + ["", " · ".join(facts), ""]
+
+
 def summary_body(reviews: list[Review], other: list[tuple[str, Finding]], inline_count: int, skipped: int,
                  verdict: dict | None = None, sha: str = "", outside: int = 0, scope: str = "changed",
-                 errors: list[str] | None = None) -> str:
+                 errors: list[str] | None = None, change: ChangeReview | None = None, notes: tuple[str, ...] = ()) -> str:
     from core.policy import SEV_ORDER
-    risk = min((r.risk for r in reviews), key=lambda x: SEV_ORDER.get(x, 9), default="low")
+    affected = change.affected if change else []
+    risk = min((r.risk for r in [*reviews, *affected]), key=lambda x: SEV_ORDER.get(x, 9), default="low")
     head = f" · commit `{sha[:7]}`" if sha else ""
     lines = [TAG, "## CodeReview Agent",
              f"**Merge risk:** {ICON[risk]} {risk} · **inline comments:** {inline_count}{head}", ""]
     if verdict:
         lines += [f"**Quality gate:** {gate.describe(verdict)}", ""]
+    lines += _dashboard([*reviews, *affected])
+    if affected:
+        lines += ["### Broken by this pull request in files it does not change", ""]
+        lines += [f"- `{r.filename}:{f.line}` {ICON[f.severity]} **{f.title}**: {f.message}" for r in affected for f in r.findings]
+        lines.append("")
+    lines += ["### Files", ""]
     for r in reviews:
         passed = sum(t.ok for t in r.tests)
         tests = f" · tests {passed}/{len(r.tests)} passed ({r.sandbox_mode})" if r.tests else ""
@@ -145,13 +176,19 @@ def summary_body(reviews: list[Review], other: list[tuple[str, Finding]], inline
         lines.append(f"_{outside} finding(s) on unchanged lines are not shown (PR_REVIEW_SCOPE=changed)._")
     if skipped:
         lines.append(f"_Skipped {skipped} file(s): limit is {get_settings().max_pr_files} files per review._")
-    for e in errors or []:
+    left_out = [f for f in change.files if f.skipped and f.status != "deleted"] if change else []
+    if left_out:
+        lines.append("_Not reviewed: " + ", ".join(f"`{f.path}` ({f.skipped})" for f in left_out[:10])
+                     + (f" and {len(left_out) - 10} more" if len(left_out) > 10 else "") + "._")
+    for e in [*(errors or []), *(change.notes if change else []), *notes]:
         lines.append(f"_⚠ {e}_")
     models = ", ".join(sorted({m for r in reviews for m in r.models.values() if m}))
-    secs = sum(r.seconds for r in reviews)
-    lines.append(f"<sub>Static analysis → specialists → tests (sandbox) → critic → verifier · {models} · {secs:.0f}s · "
+    secs = change.seconds if change else sum(r.seconds for r in reviews)
+    tokens = sum(r.tokens for r in reviews)
+    cost = f" · {tokens} tokens · cost {money(change.cost_usd)}" if change and tokens else ""
+    lines.append(f"<sub>Static analysis → specialists → tests (sandbox) → critic → verifier → cross-file checks · {models} · {secs:.0f}s{cost} · "
                  "this comment is updated on every push; the bot never approves or merges</sub>")
-    return "\n".join(lines)
+    return "\n".join(lines)[:65000]
 
 
 def upsert_summary(pr: PullRequest, body: str) -> str:
@@ -169,20 +206,43 @@ def upsert_summary(pr: PullRequest, body: str) -> str:
 
 # ---------------- checks ----------------
 
-def start_check(repo: Repository, sha: str) -> CheckHandle:
+def start_check(repo: Repository, sha: str, status: str = "in_progress") -> CheckHandle:
     """Check run (needs Checks: write), else a pending commit status (Commit statuses: write), else nothing."""
     if not get_settings().github_check_runs:
         return None
     try:
-        return ("check", repo.create_check_run(name=CHECK_NAME, head_sha=sha, status="in_progress"))
+        return ("check", repo.create_check_run(name=CHECK_NAME, head_sha=sha, status=status))
     except GithubException as e:
         log.info("check run not created (%s); trying a commit status", e.status)
     try:
-        repo.get_commit(sha).create_status(state="pending", description="Review running", context=STATUS_CONTEXT)
+        repo.get_commit(sha).create_status(state="pending", description="Review running" if status == "in_progress" else "Review queued", context=STATUS_CONTEXT)
         return ("status", sha)
     except GithubException as e:
         log.info("commit status not created (%s); no check reported", e.status)
         return None
+
+
+def check_running(handle: CheckHandle) -> None:
+    """queued -> in progress."""
+    if handle is not None and handle[0] == "check":
+        try:
+            handle[1].edit(status="in_progress")
+        except GithubException as e:
+            log.info("check not set to in progress (%s)", e.status)
+
+
+def close_check(repo: Repository, handle: CheckHandle, conclusion: str, title: str) -> None:
+    """Ends a check without a result: "cancelled" (out of date), "neutral" (the review failed), "success" (nothing to do)."""
+    if handle is None:
+        return
+    try:
+        if handle[0] == "check":
+            handle[1].edit(status="completed", conclusion=conclusion, output={"title": title[:250], "summary": title[:1000]})
+        else:
+            repo.get_commit(handle[1]).create_status(state="success" if conclusion in ("success", "cancelled") else "error",
+                                                     description=title[:140], context=STATUS_CONTEXT)
+    except GithubException as e:
+        log.warning("could not close the check (%s)", e.status)
 
 
 def finish_check(repo: Repository, handle: CheckHandle, verdict: dict, summary: str, errored: bool) -> None:
@@ -203,55 +263,116 @@ def finish_check(repo: Repository, handle: CheckHandle, verdict: dict, summary: 
 
 # ---------------- review ----------------
 
-def review_pull_request(installation_id: int, repo_full_name: str, number: int) -> dict:
+def _connect(installation_id: int, repo_full_name: str) -> tuple[Repository, str]:
     gi = _integration()
     token = gi.get_access_token(installation_id).token
-    gh = gi.get_github_for_installation(installation_id)
-    repo = gh.get_repo(repo_full_name)
+    return gi.get_github_for_installation(installation_id).get_repo(repo_full_name), token
+
+
+def review_pull_request(installation_id: int, repo_full_name: str, number: int) -> dict:
+    """Reviews a pull request now, without the queue."""
+    repo, token = _connect(installation_id, repo_full_name)
     return run_pr_review(repo, repo.get_pull(number), token)
 
 
-def _queue_review(filename: str, code: str, repo_dir: str, source: str) -> tuple[str, Review | None]:
+def _file_change(f: Any) -> FileChange:
+    """A file from GitHub's list of changed files."""
+    status = {"removed": "deleted", "changed": "mode"}.get(f.status, f.status)
+    old = "" if status == "added" else getattr(f, "previous_filename", None) or f.filename
+    hunks = parse_diff(f"--- a/x\n+++ b/x\n{f.patch}\n")[0].hunks if f.patch else []
+    return FileChange(f.filename, old, status, hunks)
+
+
+def load_change(repo: Repository, pr: PullRequest, token: str, folder: str,
+                fetch: Callable[[str, str, str, str], None] = _fetch_commit) -> ChangeSet:
+    """The pull request as a change, with the head commit in `folder`. The diff is made with git, because GitHub's API
+    leaves out the text of large ones; its list of files is the fallback."""
+    label, title = f"{repo.full_name}#{pr.number}", getattr(pr, "title", "") or ""
+    base = getattr(pr, "base", None)
+    clone_url = (getattr(base, "repo", None) or pr.head.repo).clone_url    # the base repository has the head commit too, also of a deleted fork
+    fetch(clone_url, pr.head.sha, token, folder)
+    if base is not None and (Path(folder) / ".git").exists():
+        try:
+            start = repo.compare(base.sha, pr.head.sha).merge_base_commit.sha
+            change_source.fetch_more(folder, clone_url, start, token)
+            return change_source.from_commits(folder, start, pr.head.sha, label, url=getattr(pr, "html_url", "") or "", title=title)
+        except (GithubException, ChangeError) as e:
+            log.warning("%s: no local diff (%s); using GitHub's list of files", label, str(e)[:200])
+    return change_source.from_files([_file_change(f) for f in pr.get_files()], folder, label, title=title)
+
+
+def tests_allowed() -> bool:
+    """Generated tests run the code of the pull request. SANDBOX_MODE=local is meant for your own files, and here it would
+    also run next to the App's private key, so it needs a second, explicit yes."""
+    return sandbox.sandbox_mode() != "local" or get_settings().pr_tests_without_docker
+
+
+def _queue_review(job: FileJob, source: str, cancelled: Callable[[], bool]) -> tuple[str, Review | None]:
     from app.runs import manager
     s = get_settings()
-    run = manager.start(filename, code, repo_dir, s.review_mode, source=source)
-    status, data = manager.wait(run.id, timeout=s.pr_review_timeout)
-    return status, Review.model_validate(data) if data else None
+    run = manager.start(job.path, job.code, job.repo_dir, s.review_mode, source=source, change=job.change, use_tests=tests_allowed())
+    end = time.time() + s.pr_review_timeout
+    while True:
+        status, data = manager.wait(run.id, timeout=min(1.0, max(0.0, end - time.time())))
+        if status != "timeout":
+            return status, Review.model_validate(data) if data else None
+        if cancelled():
+            manager.cancel(run.id)
+            raise Cancelled()
+        if time.time() >= end:
+            manager.cancel(run.id)
+            return "timeout", None
 
 
 def run_pr_review(repo: Repository, pr: PullRequest, token: str, fetch: Callable[[str, str, str, str], None] = _fetch_commit,
-                  review_file: Callable[[str, str, str, str], tuple[str, Review | None]] = _queue_review) -> dict:
+                  review_file: Callable[[str, str, str, str], tuple[str, Review | None]] | None = None,
+                  check: CheckHandle = None, cancelled: Callable[[], bool] = lambda: False) -> dict:
+    """Reviews a pull request and posts the result. `check`: the check run the webhook created. `review_file`: how one file
+    is reviewed (default: the job queue)."""
     s = get_settings()
     name, sha = repo.full_name, pr.head.sha
-    files = [f for f in pr.get_files() if f.patch and f.status != "removed" and is_reviewable(f.filename)]
-    files.sort(key=lambda f: -f.additions)
-    chosen, skipped = files[:s.max_pr_files], max(0, len(files) - s.max_pr_files)
-    if not chosen:
+    source = f"github:{name}#{pr.number}"
+    if check is not None:
+        check_running(check)
+
+    def one(job: FileJob, _emit: Callable[[dict], None]) -> Review:
+        if job.static_only:
+            return run_static_review(job.path, job.code)
+        if job.partial:
+            raise RuntimeError("file content not available")
+        status, review = review_file(job.path, job.code, job.repo_dir or "", source) if review_file else _queue_review(job, source, cancelled)
+        if review is None:
+            raise RuntimeError(f"review {status}")
+        return review
+
+    handle = check
+    try:
+        with tempfile.TemporaryDirectory(prefix="cra-pr-", ignore_cleanup_errors=True) as tmp:
+            cs = load_change(repo, pr, token, tmp, fetch)
+            handle = check or start_check(repo, sha)
+            log.info("Reviewing %s#%d @%s (%d files)", name, pr.number, sha[:7], len(cs.files))
+            change = review_change(cs, mode=s.review_mode, review_file=one, cancelled=cancelled, threshold=s.gate_severity)
+            code = {f.path: cs.read(f.path) or "" for f in change.files if f.review}
+    except Cancelled:
+        close_check(repo, handle, "cancelled", "Stopped: a newer commit was pushed")
+        return {"files": 0, "cancelled": True}
+    except Exception as e:                         # the check must not stay "in progress" for ever
+        close_check(repo, handle, "neutral", f"The review could not run: {type(e).__name__}")
+        raise
+    reviews = [f.review for f in change.files if f.review]
+    errors = [f"`{f.path}`: {f.error}" for f in change.files if f.error]
+    if not reviews and not change.affected and not errors:
         log.info("%s#%d: nothing reviewable", name, pr.number)
+        close_check(repo, handle, "success", "Nothing to review in this pull request")
         return {"files": 0}
-    handle = start_check(repo, sha)
-    log.info("Reviewing %s#%d @%s (%d files)", name, pr.number, sha[:7], len(chosen))
-    reviews, inline, other, verdicts, errors, outside = [], [], [], [], [], 0
-    with tempfile.TemporaryDirectory(prefix="cra-pr-") as tmp:
-        fetch(pr.head.repo.clone_url, sha, token, tmp)
-        for f in chosen:
-            path = Path(tmp) / f.filename
-            if not path.exists():
-                continue
-            code = path.read_text(encoding="utf-8", errors="replace")
-            status, review = review_file(f.filename, code, tmp, f"github:{name}#{pr.number}")
-            if review is None:
-                errors.append(f"`{f.filename}`: review {status}")
-                continue
-            if s.pr_review_scope == "changed":
-                review, n_out = scope_to_changed(review, f.patch)
-                outside += n_out
-            reviews.append(review)
-            verdicts.append(gate.evaluate(review.findings, s.gate_severity, path=f.filename))
-            i, o = place_comments(review, f.patch, code)
-            inline += i
-            other += [(f.filename, x) for x in o]
-    verdict = gate.combine(verdicts) if verdicts else gate.evaluate([], s.gate_severity)
+    patches = {c.path: c.patch for c in cs.files}
+    inline: list[dict] = []
+    other: list[tuple[str, Finding]] = []
+    for r in reviews:
+        i, o = place_comments(r, patches[r.filename], code[r.filename])
+        inline += i
+        other += [(r.filename, x) for x in o]
+    verdict, outside = change.gate, sum(f.outside for f in change.files)
     seen = existing_fingerprints(pr)
     new = [c for c in inline if not (set(FP.findall(c["body"])) & seen)]
     posted = 0
@@ -265,11 +386,51 @@ def run_pr_review(repo: Repository, pr: PullRequest, token: str, fetch: Callable
             log.warning("inline review rejected (%s); findings go to the summary", e.status)
             listed = {(p, f.id) for p, f in other}
             other += [(r.filename, f) for r in reviews for f in r.findings if (r.filename, f.id) not in listed]
-    body = summary_body(reviews, other, len(inline), skipped, verdict, sha, outside, s.pr_review_scope, errors)
+    notes = () if tests_allowed() or review_file else ("Generated tests were not run: there is no Docker sandbox here, and the code "
+                                                       "of a pull request does not run without one.",)
+    body = summary_body(reviews, other, len(inline), 0, verdict, sha, outside, s.pr_review_scope, errors, change, notes)
     summary_action = upsert_summary(pr, body)
     finish_check(repo, handle, verdict, body, errored=bool(errors))
     log.info("%s#%d: %d new inline comments (%d already posted), summary %s, gate %s", name, pr.number, posted,
              len(inline) - len(new), summary_action, "blocked" if verdict["blocked"] else "passed")
     return {"files": len(reviews), "inline_new": posted, "inline_existing": len(inline) - len(new),
             "summary": summary_action, "gate": verdict, "outside_scope": outside, "errors": errors,
-            "check": handle[0] if handle else None}
+            "affected": [r.filename for r in change.affected], "check": handle[0] if handle else None}
+
+
+# ---------------- queue ----------------
+
+_QUEUE: PullQueue | None = None
+_QUEUE_LOCK = threading.Lock()
+
+
+def _review_job(job: PullJob) -> None:
+    repo, token = _connect(job.installation_id, job.repo)
+    pr = repo.get_pull(job.number)
+    if pr.state != "open" or (job.sha and pr.head.sha != job.sha):
+        close_check(repo, job.check, "cancelled", "Closed or updated before the review started")
+        return
+    run_pr_review(repo, pr, token, check=job.check, cancelled=job.cancelled.is_set)
+
+
+def _drop_job(job: PullJob, reason: str) -> None:
+    log.info("%s: review of %s dropped: %s", job.key, job.sha[:7], reason)
+    if job.check is not None:
+        close_check(_connect(job.installation_id, job.repo)[0], job.check, "cancelled", f"Not reviewed: {reason}")
+
+
+def queue() -> PullQueue:
+    global _QUEUE
+    with _QUEUE_LOCK:
+        if _QUEUE is None:
+            s = get_settings()
+            _QUEUE = PullQueue(_review_job, _drop_job, s.max_pr_reviews, s.pr_queue_max)
+        return _QUEUE
+
+
+def queue_pull_request(installation_id: int, repo_full_name: str, number: int) -> str:
+    """Shows the check as queued and puts the pull request in the line."""
+    repo, _ = _connect(installation_id, repo_full_name)
+    pr = repo.get_pull(number)
+    job = PullJob(installation_id, repo_full_name, number, pr.head.sha, start_check(repo, pr.head.sha, "queued"))
+    return queue().submit(job)

@@ -16,6 +16,7 @@ from app import store
 from app.config import get_settings
 from app.jobs import InProcessQueue, RedisQueue
 from core import observability as obs
+from core.diff_parser import ChangeContext
 from core.graph import Cancelled, Options, run_review
 from core.llm import LLMError
 
@@ -32,6 +33,8 @@ class Run:
     repo_dir: str | None
     mode: str = "standard"
     source: str = "web"
+    change: ChangeContext | None = None   # reviews of a pull request; kept in memory only (not known to a separate worker process)
+    use_tests: bool = True
     events: list[dict] = field(default_factory=list)
     status: str = "queued"  # queued | running | done | error | cancelled
     review: dict | None = None
@@ -63,8 +66,9 @@ class RunManager:
         self._queue = q
 
     def start(self, filename: str, code: str, repo_dir: str | None = None, mode: str = "standard",
-              source: str = "web") -> Run:
-        run = Run(id=uuid.uuid4().hex[:12], filename=filename, code=code, repo_dir=repo_dir, mode=mode, source=source)
+              source: str = "web", change: ChangeContext | None = None, use_tests: bool = True) -> Run:
+        run = Run(id=uuid.uuid4().hex[:12], filename=filename, code=code, repo_dir=repo_dir, mode=mode, source=source,
+                  change=change, use_tests=use_tests)
         if self._local_workers():
             with self.lock:
                 self.runs[run.id] = run
@@ -185,7 +189,8 @@ class RunManager:
         store.set_status(run.id, "running", queue_seconds=queued)
         try:
             review = run_review(run.filename, run.code, repo_dir=run.repo_dir, emit=emit,
-                                cancelled=lambda: self._cancelled(run), options=Options(mode=run.mode))
+                                cancelled=lambda: self._cancelled(run), options=Options(mode=run.mode, use_tests=run.use_tests),
+                                change=run.change)
             review.queue_seconds = queued
             run.review = review.model_dump()
             store.save(run.id, run.source, run.filename, run.code, "done", review)

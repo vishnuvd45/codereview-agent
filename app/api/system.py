@@ -52,6 +52,22 @@ def health() -> dict:
     return info
 
 
+@router.get("/health", summary="Is the service able to work? For uptime checks (no configuration details)")
+def health_check() -> JSONResponse:
+    """200 when the database answers and the review queue accepts work, else 503. Safe to expose: no paths, models or keys."""
+    s = get_settings()
+    db_ok, _ = db.ping()
+    try:
+        queue_ok = manager.queue.healthy()
+    except Exception:
+        queue_ok = False
+    body: dict = {"status": "ok" if db_ok and queue_ok else "error", "database": db_ok, "queue": queue_ok, "github_app": s.github_enabled}
+    if s.github_enabled:
+        from app import github_bot
+        body["pull_requests"] = github_bot.queue().stats()
+    return JSONResponse(body, status_code=200 if db_ok and queue_ok else 503)
+
+
 @router.get("/healthz", include_in_schema=False)
 @router.get("/api/healthz", summary="Liveness probe")
 def liveness() -> dict:

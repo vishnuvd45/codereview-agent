@@ -71,6 +71,10 @@ class Settings:
     github_private_key: str
     github_webhook_secret: str
     max_pr_files: int          # files of one change that get the AI agents; the rest get static and cross-file checks
+    max_pr_reviews: int        # pull requests reviewed at the same time; more wait in a queue
+    pr_queue_max: int          # pull requests that may wait
+    pr_tests_without_docker: bool  # run generated tests for pull requests even without container isolation (SANDBOX_MODE=local)
+    webhook_only: bool         # serve only /webhook and the health checks (for an address the internet can reach)
     # Storage
     db_path: str
     # Backend (Phase 6)
@@ -223,6 +227,10 @@ def get_settings() -> Settings:
         github_private_key=_private_key(),
         github_webhook_secret=_env("GITHUB_WEBHOOK_SECRET"),
         max_pr_files=_bounded("MAX_PR_FILES", 20, 1, 50),
+        max_pr_reviews=_bounded("MAX_PR_REVIEWS", 5, 1, 20),
+        pr_queue_max=_bounded("PR_QUEUE_MAX", 100, 1, 1000),
+        pr_tests_without_docker=_flag("PR_TESTS_WITHOUT_DOCKER", False),
+        webhook_only=_flag("WEBHOOK_ONLY", False),
         db_path=_env("DB_PATH", "data/reviews.db"),
         database_url=_env("DATABASE_URL") or "sqlite:///" + _env("DB_PATH", "data/reviews.db"),
         db_auto_migrate=_flag("DB_AUTO_MIGRATE", True),

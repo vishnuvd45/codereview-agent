@@ -66,6 +66,17 @@ async def correlation_id(request: Request, call_next: Callable[[Request], Awaita
         return response
 
 
+PUBLIC_PATHS = ("/webhook", "/health", "/healthz", "/readyz")
+
+
+@app.middleware("http")
+async def webhook_only(request: Request, call_next: Callable[[Request], Awaitable[Response]]) -> Response:
+    """WEBHOOK_ONLY=true: for a server that the internet can reach. The web page and the API do not exist there."""
+    if get_settings().webhook_only and request.url.path not in PUBLIC_PATHS:
+        return Response("not found\n", status_code=404, media_type="text/plain")
+    return await call_next(request)
+
+
 @app.get("/metrics", include_in_schema=True, tags=["system"], summary="Prometheus metrics (text format)")
 def prometheus_metrics() -> Response:
     if os.getenv("METRICS_ENABLED", "true").strip().lower() not in ("1", "true", "yes"):

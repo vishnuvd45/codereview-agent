@@ -228,9 +228,12 @@ def from_diff_text(text: str, root: str | None = None, label: str = "diff") -> C
     files = parse_diff(text)
     if not files:
         raise ChangeError("no file changes found: this is not a unified diff (the output of git diff)")
-    cs = ChangeSet(label=label, files=files, root=str(Path(root).resolve()) if root else None)
-    if root:
-        cs.ignore_text, cs.config_text = _new_file(root, ignore.FILENAME), _new_file(root, ".codereview.yml")
+    return from_files(files, root, label)
+
+
+def from_files(files: list[FileChange], root: str | None, label: str, **kw: str) -> ChangeSet:
+    """A change without git: the "before" side is worked out by taking the hunks back."""
+    cs = ChangeSet(label=label, files=files, root=str(Path(root).resolve()) if root else None, **kw)
     by_old = {c.old_path: c for c in files if c.old_path}
 
     def read(path: str) -> str | None:
@@ -246,13 +249,14 @@ def from_diff_text(text: str, root: str | None = None, label: str = "diff") -> C
     def before(path: str) -> str | None:
         change = by_old.get(path)
         if change is None:
-            return read(path)
+            return None if any(c.path == path for c in files) else read(path)     # None: the change adds this file
         if change.status == "deleted":
             return "\n".join(x.text for h in change.hunks for x in h.lines) + "\n"
         now = read(change.path)
         return undo(change, now) if now is not None else None
     cs.read = read                                 # type: ignore[method-assign]
     cs.before = before
+    cs.ignore_text, cs.config_text = before(ignore.FILENAME) or "", before(".codereview.yml") or ""
     return cs
 
 
@@ -306,6 +310,12 @@ def fetch_commits(clone_url: str, shas: list[str], token: str, dest: str) -> Non
     git(dest, "config", "core.symlinks", "false")
     git(dest, "fetch", "-q", "--no-tags", "--depth", "1", clone_url, *shas, env=env, timeout=600)
     git(dest, "checkout", "-q", "--detach", shas[0], timeout=600)
+
+
+def fetch_more(repo_dir: str, clone_url: str, sha: str, token: str) -> None:
+    """One more commit, without history, into a repository made by fetch_commits. Files on disk do not change."""
+    host = re.sub(r"^https?://|/.*$", "", clone_url)
+    git(repo_dir, "fetch", "-q", "--no-tags", "--depth", "1", clone_url, sha, env=_auth_env(host, token), timeout=600)
 
 
 def from_commits(repo_dir: str, base: str, head: str, label: str, temp: str | None = None, **kw: str) -> ChangeSet:

@@ -40,6 +40,13 @@ def na(v: object, unit: str = "") -> str:
     return "n/a" if v is None or v == "" else f"{v}{unit}"
 
 
+def money(cost: float | None) -> str:
+    """"$0.0123 (estimate ...)", "$0" for local models and cached answers, "unknown" when a hosted model has no known price."""
+    if cost is None:
+        return "unknown (no price for this model, set MODEL_PRICES)"
+    return "$0" if not cost else f"${cost:.4f} (estimate from list prices)"
+
+
 def limitations(r: Review, change: str = "") -> list[str]:
     if r.mode == "cross-file":
         return ["This file was not reviewed as a whole: it is listed because the change breaks it."]
@@ -132,7 +139,7 @@ def build(r: Review, review_id: str = "", source: str = "", created: float | Non
         "fixes": fixes,
         "agents": _agents(r),
         "models": {"per_role": dict(r.models), "routing": dict(r.routing), "usage": usage,
-                   "tokens_total": r.tokens, "model_switches": r.model_switches,
+                   "tokens_total": r.tokens, "cost_usd": r.cost_usd, "model_switches": r.model_switches,
                    "fallbacks": [e[len("fallback "):] for e in r.errors if e.startswith("fallback ")]},
         "resources": {"cpu_avg_pct": res.get("cpu_avg_pct"), "cpu_peak_pct": res.get("cpu_peak_pct"),
                       "ram_peak_gb": res.get("ram_peak_gb"), "ram_total_gb": res.get("ram_total_gb"),
@@ -229,7 +236,7 @@ def to_markdown(reports: list[dict]) -> str:
                 for a in rep["agents"]]
         m, res = rep["models"], rep["resources"]
         out += ["", "## Models, tokens and resources", "",
-                f"- Tokens: {m['tokens_total']} · model switches: {m['model_switches']} · fallbacks: "
+                f"- Tokens: {m['tokens_total']} · cost: {money(m['cost_usd'])} · model switches: {m['model_switches']} · fallbacks: "
                 f"{'; '.join(m['fallbacks']) or 'none'}",
                 "- Models per role: " + (", ".join(f"{k}={v}" for k, v in m["per_role"].items()) or "none"),
                 f"- CPU avg/peak: {na(res['cpu_avg_pct'], '%')}/{na(res['cpu_peak_pct'], '%')} · peak RAM: "
@@ -315,7 +322,7 @@ def to_html(reports: list[dict]) -> str:
                         f"{_e('; '.join(a['fallbacks'] + ([a['error']] if a['error'] else [])) or '–')}</td></tr>"
                         for a in rep["agents"]) + "</table>")
         m, res = rep["models"], rep["resources"]
-        body.append(f"<h2>Models, tokens and resources</h2><ul><li>Tokens {m['tokens_total']} · model switches "
+        body.append(f"<h2>Models, tokens and resources</h2><ul><li>Tokens {m['tokens_total']} · cost {_e(money(m['cost_usd']))} · model switches "
                     f"{m['model_switches']} · fallbacks {_e('; '.join(m['fallbacks']) or 'none')}</li><li>Models per "
                     f"role: {_e(', '.join(f'{k}={v}' for k, v in m['per_role'].items()) or 'none')}</li><li>CPU "
                     f"avg/peak {_e(na(res['cpu_avg_pct'], '%'))}/{_e(na(res['cpu_peak_pct'], '%'))} · peak RAM "
@@ -460,7 +467,7 @@ def to_pdf(reports: list[dict]) -> bytes:
                          for a in rep["agents"]], (0.12, 0.08, 0.17, 0.08, 0.08, 0.07, 0.12, 0.28))]
         m, res = rep["models"], rep["resources"]
         story += [Paragraph("Models, tokens and resources", ss["Heading2"]),
-                  p(f"Tokens {m['tokens_total']} · model switches {m['model_switches']} · fallbacks "
+                  p(f"Tokens {m['tokens_total']} · cost {money(m['cost_usd'])} · model switches {m['model_switches']} · fallbacks "
                     f"{'; '.join(m['fallbacks']) or 'none'}"),
                   p("Models per role: " + (", ".join(f"{k}={v}" for k, v in m["per_role"].items()) or "none")),
                   p(f"CPU avg/peak {na(res['cpu_avg_pct'], '%')}/{na(res['cpu_peak_pct'], '%')} · peak RAM "

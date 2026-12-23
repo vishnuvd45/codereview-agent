@@ -29,6 +29,7 @@ from core.code_utils import is_reviewable
 from core.graph import Options, run_review, run_static_review
 from core.llm import LLMError
 from core.pr_reviewer import ChangeReview, review_change
+from core.report import money
 
 C = {"critical": "\033[95m", "high": "\033[91m", "medium": "\033[93m", "low": "\033[96m", "info": "\033[37m",
      "dim": "\033[2m", "b": "\033[1m", "x": "\033[0m"}
@@ -96,6 +97,8 @@ def _print(review, code: str) -> None:
             if secs:
                 print(f"{C['dim']}  {n:<12} {secs}s · {v.get('model_name', '')} · {v.get('output_tokens', 0)} tokens · "
                       f"{v.get('tokens_per_s') or '?'} tokens/s{C['x']}")
+        if review.tokens:
+            print(f"{C['dim']}Tokens: {review.tokens} · cost: {money(review.cost_usd)}{C['x']}")
 
 
 def _print_change(r: ChangeReview) -> None:
@@ -122,7 +125,8 @@ def _print_change(r: ChangeReview) -> None:
     done = sum(1 for f in r.files if f.review)
     listed = r.findings
     print(f"\n{done} file(s) reviewed · {sum(f.status in gate.VERIFIED for _, f in listed)} verified issue(s)"
-          f" + {sum(f.status not in gate.VERIFIED for _, f in listed)} unproven · {r.seconds}s")
+          f" + {sum(f.status not in gate.VERIFIED for _, f in listed)} unproven · {r.seconds}s"
+          + (f" · {r.tokens} tokens · cost {money(r.cost_usd)}" if r.tokens else ""))
 
 
 def _change_source(args: argparse.Namespace) -> ChangeSet:

@@ -228,6 +228,7 @@ class Review(BaseModel):
     # per agent role: model, calls, prompt/output tokens, model seconds, fallbacks (empty for stub clients)
     usage: dict[str, dict] = Field(default_factory=dict)
     tokens: int = 0
+    cost_usd: float | None = 0.0   # estimate from list prices; 0 for local models, None when a hosted model's price is unknown
     queue_seconds: float = 0.0   # time the job waited in the review queue before it started
     errors: list[str] = Field(default_factory=list)
     seconds: float = 0.0

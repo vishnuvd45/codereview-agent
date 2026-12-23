@@ -255,6 +255,7 @@ async function renderAgents() {
     ["Total time", `${r.seconds}s${r.cached ? " (cached result, no model calls)" : ""}`],
     ["Queue wait before start", na(r.queue_seconds, "s")],
     ["Tokens", (r.tokens || 0).toLocaleString()],
+    ["Cost", r.cost_usd === null ? "unknown (no price for this model)" : r.cost_usd ? `$${r.cost_usd.toFixed(4)} (estimate)` : "$0"],
     ["CPU avg / peak", `${na(res.cpu_avg_pct, "%")} / ${na(res.cpu_peak_pct, "%")}`],
     ["Peak RAM", res.ram_peak_gb != null ? `${res.ram_peak_gb} / ${res.ram_total_gb} GB` : "n/a"],
     ["Peak VRAM", res.vram_peak_mb != null ? `${Math.round(res.vram_peak_mb)} / ${Math.round(res.vram_total_mb)} MB` : "n/a (not measured)"],

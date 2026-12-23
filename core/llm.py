@@ -1,164 +1,59 @@
-"""LLM clients.
+"""Model calls for the agents: routing, fallbacks, retries and the answer cache around the providers in core/providers/.
 
-- OllamaClient: free, local (default). Uses Ollama structured outputs so the model
-  must produce JSON matching the Pydantic schema.
-- OpenAICompatClient: any OpenAI-compatible API (Groq, OpenRouter, OpenAI, LM Studio, vLLM ...).
-- AnthropicClient: Anthropic Messages API; the schema is enforced with a forced tool call.
-- GeminiClient: Google Gemini generateContent API with JSON output.
+- ollama_provider: free, local (default). Structured outputs, one model call at a time on a small GPU.
+- openai_provider: OpenAI and any OpenAI-compatible API (Groq, OpenRouter, LM Studio, vLLM ...).
+- anthropic_provider: Anthropic Messages API, the answer is a tool call with the schema of the wanted object.
+- gemini_provider: Google Gemini generateContent API with JSON output.
 
 All return a validated Pydantic object, retry a bounded number of times on bad output, timeouts, rate limits
-(429, honouring Retry-After up to LLM_RETRY_MAX_WAIT) and server errors, and record token usage.
-Hosted providers need ALLOW_HOSTED_CODE=true: code is never sent off the machine without that explicit opt-in.
+(429, honouring Retry-After up to LLM_RETRY_MAX_WAIT) and server errors, and record tokens and estimated cost.
+
+Code leaves this machine only when the user chose it: LLM_PROVIDER (or LLM_FALLBACK_PROVIDER) must name a hosted provider or
+"auto". A key that merely exists in the environment changes nothing, and ALLOW_HOSTED_CODE=false forbids it altogether.
 API keys are sent only in request headers and are redacted from every error message and log line.
 Every provider plugs into the same routing table (core/routing.py) through RoutedClient; LLM_FALLBACK_PROVIDER
 names a second provider used when the first one fails.
 """
-import json
 import logging
-import os
 import re
-import threading
 import time
-from dataclasses import dataclass, field
-from typing import Callable, Protocol, Sequence, TypeVar
+from typing import Callable
 
 import httpx
-from pydantic import BaseModel, ValidationError
+from pydantic import ValidationError
 
 from app.config import get_settings
+from core.providers.anthropic_provider import AnthropicClient
+from core.providers.base import (
+    CallStats,
+    LLMClient,
+    LLMError,
+    NoAnswerError,
+    NoRoomError,
+    RateLimitError,
+    ResourceError,
+    T,
+    Usage,
+    extract_json,
+    inline_refs,
+)
+from core.providers.gemini_provider import GeminiClient
+from core.providers.ollama_provider import MAX_OUTPUT_RETRY_CAP, ModelGate, OllamaClient
+from core.providers.openai_provider import OpenAICompatClient
 
+__all__ = ["AnthropicClient", "GeminiClient", "LLMClient", "LLMError", "ModelGate", "NoAnswerError", "NoRoomError", "OllamaClient",
+           "OpenAICompatClient", "RateLimitError", "ResourceError", "RoutedClient", "Usage", "check_allowed", "check_ollama", "embed",
+           "gate", "get_client", "inline_refs", "is_hosted", "model_for", "providers_status", "redact"]
 log = logging.getLogger(__name__)
-T = TypeVar("T", bound=BaseModel)
+_CallStats, _extract_json = CallStats, extract_json      # older names, still used by the evals and tests
 
 ROLES = ("planner", "specialist", "tests", "critic")
-
-
-class LLMError(RuntimeError):
-    pass
-
-
-class ResourceError(LLMError):
-    """The model could not run for lack of GPU or system memory."""
-
-
-class NoAnswerError(LLMError):
-    """The model answered every try with a server error or unusable text. A smaller model may still manage."""
-
-
-class NoRoomError(ResourceError):
-    """The model was not started: there is not enough free memory for it."""
-
-
-OOM_TEXT = re.compile(r"(?i)out of memory|requires more system memory|unable to allocate|cudaMalloc|CUDA error|"
-                      r"llama runner process (has )?terminated|not enough memory|insufficient memory")
-
-
-@dataclass
-class Usage:
-    calls: int = 0
-    prompt_tokens: int = 0
-    output_tokens: int = 0
-    seconds: float = 0.0
-
-
-class LLMClient(Protocol):
-    model: str
-    usage: Usage
-
-    def generate(self, prompt: str, schema: type[T]) -> T: ...
-
-
-def _extract_json(text: str) -> dict:
-    text = text.strip()
-    if text.startswith("```"):
-        text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text)
-    try:
-        return json.loads(text)
-    except json.JSONDecodeError:
-        m = re.search(r"\{[\s\S]*\}", text)
-        if not m:
-            raise
-        return json.loads(m.group(0))
 
 
 # Specialists also write a per-function checklist before their findings (core/models.SpecialistResult).
 MAX_OUTPUT = {"planner": 500, "single": 2000, "bug": 1600, "security": 1600, "performance": 1200, "specialist": 1600,
               "tests": 2500, "critic": 1800, "judge": 600, "fix": 1500}
-# When Ollama stops an answer at num_predict (done_reason "length") the JSON is cut off; the retry doubles the limit
-# instead of repeating the same request (laptop: the 7B test writer failed twice with "Unterminated string").
-MAX_OUTPUT_RETRY_CAP = 4096
 CACHE_VERSION = "v3"   # v3: keys hold model digest, schema, options and pipeline fingerprint (core/cache.py)
-
-
-class ModelGate:
-    """Limits simultaneous model calls (1 for a 4 GB GPU, more with more VRAM) and groups calls by model.
-
-    When several agents wait, the next call goes to an agent that needs a model that is already loaded, so Ollama does
-    not keep swapping models in and out of memory. With a limit above 1, two calls may run together when they use the same
-    model or when both models fit into VRAM (`fits`).
-    """
-
-    def __init__(self, limit: int = 1, fits: Callable[[set[str]], bool] = lambda models: False):
-        self.limit = max(1, limit)
-        self.fits = fits
-        self.running: dict[str, int] = {}
-        self.loaded: str | None = None
-        self.resident: set[str] = set()          # models this process has loaded and not unloaded
-        self._cv = threading.Condition()
-        self._waiting: list[tuple[int, str]] = []
-        self._seq = 0
-        self.switches = 0
-
-    @property
-    def active(self) -> int:
-        return sum(self.running.values())
-
-    def _may_join(self, model: str) -> bool:
-        return not self.running or model in self.running or self.fits({*self.running, model})
-
-    def _next(self) -> tuple[int, str] | None:
-        ready = [t for t in self._waiting if self._may_join(t[1])]
-        same = [t for t in ready if t[1] in self.running or t[1] == self.loaded]
-        return (same or ready or [None])[0]
-
-    def acquire(self, model: str) -> list[str]:
-        """Waits for a turn. Returns the idle models that should be unloaded before this one is used."""
-        with self._cv:
-            self._seq += 1
-            ticket = (self._seq, model)
-            self._waiting.append(ticket)
-            while not (self.active < self.limit and self._next() == ticket):
-                self._cv.wait(0.5)
-            self._waiting.remove(ticket)
-            self.running[model] = self.running.get(model, 0) + 1
-            if self.loaded and self.loaded != model:
-                self.switches += 1
-                from core import observability as obs
-                obs.count(obs.MODEL_SWITCHES)
-            idle = self.resident - set(self.running)
-            stay = set(self.running)
-            drop = []
-            for m in sorted(idle):
-                if self.limit > 1 and self.fits(stay | {m}):
-                    stay.add(m)
-                else:
-                    drop.append(m)
-            self._cv.notify_all()                 # with a limit above 1 the next call may start right away
-            return drop
-
-    def dropped(self, models: Sequence[str]) -> None:
-        with self._cv:
-            self.resident -= set(models) - set(self.running)
-
-    def release(self, model: str, loaded: bool = True) -> None:
-        with self._cv:
-            self.running[model] -= 1
-            if not self.running[model]:
-                del self.running[model]
-            if loaded:
-                self.loaded = model
-                self.resident.add(model)
-            self._cv.notify_all()
 
 
 _GATE: ModelGate | None = None
@@ -172,171 +67,7 @@ def gate() -> ModelGate:
     return _GATE
 
 
-class _CallStats:
-    """Per-thread timing of the last call, so parallel agents sharing one client each see their own numbers."""
-
-    def __init__(self):
-        self._local = threading.local()
-
-    def set(self, **stats):
-        self._local.last = stats
-
-    def last(self) -> dict:
-        return getattr(self._local, "last", {})
-
-
-@dataclass
-class OllamaClient:
-    model: str
-    base_url: str = "http://localhost:11434"
-    timeout: float = 300.0
-    num_ctx: int = 8192          # the largest context this model may use
-    ctx_start: int = 4096        # every call starts here and grows only when the prompt needs more
-    retries: int = 2
-    max_output: int = 1500
-    output_cap: int = MAX_OUTPUT_RETRY_CAP   # a cut-off answer is asked again with twice the budget, up to this many tokens
-    keep_alive: str = "5m"
-    unload_on_switch: bool = True
-    check_memory: bool = False               # look at the free memory when it is this call's turn, not while others still run
-    memory_wait: float | None = None         # set for priority calls: make room for this model, wait this long at most
-    on_event: Callable[[str, str], None] | None = None   # (message, level): model load and unload times for the trace
-    usage: Usage = field(default_factory=Usage)
-    stats: _CallStats = field(default_factory=_CallStats)
-
-    def _ctx_for(self, prompt: str) -> int:
-        """Smallest context window that fits the prompt plus the answer. Smaller is faster and uses less memory."""
-        need = len(prompt) // 3 + self.max_output + 256
-        size = self.ctx_start
-        while size < need and size < self.num_ctx:
-            size *= 2
-        return min(size, self.num_ctx)
-
-    def _event(self, msg: str, level: str = "info") -> None:
-        log.info("%s", msg)
-        if self.on_event:
-            self.on_event(msg, level)
-
-    def _switch(self, drop: list[str], g: ModelGate) -> float:
-        """Unloads models nobody uses, and for a priority call makes room for this one. Returns the seconds it took."""
-        from core import resources
-        start = time.perf_counter()
-        if self.check_memory and self.memory_wait is None and (reason := resources.too_tight_for(self.model)):
-            raise NoRoomError(reason)               # before anything is unloaded: the smaller model may still be there
-        if drop:
-            for m in drop:
-                resources.unload(m)
-            if self.memory_wait is not None:
-                resources.wait_unloaded(set(drop))
-            g.dropped(drop)
-            self._event(f"unloaded {', '.join(drop)} in {time.perf_counter() - start:.1f}s to load {self.model}")
-        if self.memory_wait is not None:
-            reason, freed, spent = resources.make_room(self.model, self.memory_wait, keep=set(g.running) - {self.model})
-            if freed:
-                g.dropped(freed)
-            if freed or spent >= 0.5:
-                self._event(f"made room for {self.model}: " + (f"unloaded {', '.join(freed)}, " if freed else "")
-                            + f"waited {spent}s, " + (f"still {reason}" if reason else "it fits now"), "warn" if reason else "info")
-            if reason:
-                raise NoRoomError(reason)
-        return round(time.perf_counter() - start, 1)
-
-    def generate(self, prompt: str, schema: type[T]) -> T:
-        ctx = self._ctx_for(prompt)
-        payload = {
-            "model": self.model,
-            "messages": [{"role": "user", "content": prompt}],
-            "format": schema.model_json_schema(),
-            "stream": False,
-            "options": {"temperature": 0.1, "num_ctx": ctx, "num_predict": self.max_output},
-            "keep_alive": self.keep_alive,
-        }
-        g = gate()
-        t_wait = time.perf_counter()
-        drop = g.acquire(self.model)
-        turn_wait = round(time.perf_counter() - t_wait, 1)   # waiting for this process's turn at the gate
-        started = False
-        try:
-            switch = self._switch(drop if self.unload_on_switch else [], g)
-            started = True
-            result = self._call(payload, schema, ctx)
-            stats = {**self.stats.last(), "turn_wait": turn_wait, "unload": switch}
-            self.stats.set(**stats)
-            if (stats.get("load") or 0) >= 0.5:
-                self._event(f"loaded {self.model} in {stats['load']}s")
-            return result
-        finally:
-            g.release(self.model, loaded=started)
-
-    def _call(self, payload: dict, schema: type[T], ctx: int) -> T:
-        last: Exception | None = None
-        server_errors = 0
-        for attempt in range(self.retries + 1):
-            if attempt:
-                _count_retry("ollama", self.model)
-            start = time.perf_counter()
-            try:
-                r = httpx.post(f"{self.base_url}/api/chat", json=payload, timeout=self.timeout)
-                if r.status_code == 404:
-                    raise LLMError(f"Model '{self.model}' not found. Run: ollama pull {self.model}")
-                if r.status_code >= 500 and OOM_TEXT.search(r.text):
-                    raise ResourceError(f"{self.model} ran out of memory: {r.text[:200]}")
-                if r.status_code >= 500:
-                    # Laptop, deep mode: 7B answered 500 twice after its output budget (and context) had grown, and the
-                    # review went on without a security agent. Ollama's own message says why, so it is kept; the retry
-                    # uses the starting context again, and two failures mean: take the next smaller model.
-                    server_errors += 1
-                    payload["options"]["num_ctx"] = ctx
-                    why = f"Ollama error {r.status_code}: {' '.join(r.text.split())[:200] or 'no message'}"
-                    if server_errors >= 2:
-                        raise NoAnswerError(f"{self.model}: {why}")
-                    raise ValueError(why)
-                r.raise_for_status()
-                data = r.json()
-                if data.get("done_reason") == "length":
-                    limit = payload["options"]["num_predict"]
-                    if limit >= self.output_cap:
-                        # A retry would repeat the identical request. Laptop (deep mode): the 3B test writer was cut
-                        # off at 4096 tokens three times (~260 s) while the other agents waited for their turn.
-                        raise LLMError(f"{self.model} answer cut off at the {limit}-token cap (the model kept writing; "
-                                       "usually repetition). Not retried.")
-                    if limit < self.output_cap:
-                        payload["options"]["num_predict"] = min(limit * 2, self.output_cap)
-                        payload["options"]["num_ctx"] = min(max(payload["options"]["num_ctx"],
-                                                                ctx + payload["options"]["num_predict"] - limit),
-                                                            self.num_ctx)
-                    raise ValueError(f"answer cut off at {limit} output tokens; retrying with "
-                                     f"{payload['options']['num_predict']}")
-                result = schema.model_validate(_extract_json(data["message"]["content"]))
-                wall = time.perf_counter() - start
-                model_s = (data.get("total_duration") or 0) / 1e9
-                self.usage.calls += 1
-                self.usage.prompt_tokens += data.get("prompt_eval_count", 0) or 0
-                self.usage.output_tokens += data.get("eval_count", 0) or 0
-                self.usage.seconds += wall
-                self.stats.set(wall=round(wall, 1), model=round(model_s, 1), model_name=self.model, num_ctx=ctx,
-                               queued=round(max(0.0, wall - model_s), 1) if model_s else None,
-                               load=round((data.get("load_duration") or 0) / 1e9, 1),
-                               prompt_tokens=data.get("prompt_eval_count", 0), output_tokens=data.get("eval_count", 0),
-                               tokens_per_s=round((data.get("eval_count") or 0) / max((data.get("eval_duration") or 1) / 1e9, 1e-3), 1))
-                return result
-            except LLMError:
-                raise
-            except httpx.ConnectError as e:
-                raise LLMError(f"Cannot reach Ollama at {self.base_url}. Is it running? ({e})") from e
-            except httpx.ReadTimeout as e:
-                last = e
-                log.warning("%s timed out (attempt %d)", self.model, attempt + 1)
-            except (httpx.HTTPError, KeyError, ValueError, ValidationError) as e:   # JSONDecodeError is a ValueError
-                last = e
-                log.warning("%s attempt %d failed: %s", self.model, attempt + 1, str(e)[:200])
-        raise NoAnswerError(f"{self.model} gave no valid answer after {self.retries + 1} tries: {str(last)[:200]}")
-
-
 LOCAL_HOSTS = re.compile(r"^https?://(localhost|127\.\d+\.\d+\.\d+|\[?::1\]?|0\.0\.0\.0|host\.docker\.internal)(:\d+)?(/|$)")
-
-
-class RateLimitError(LLMError):
-    """The provider kept answering 429 after the allowed retries."""
 
 
 def is_hosted(provider: str) -> bool:
@@ -355,7 +86,7 @@ def check_allowed(provider: str) -> None:
         raise LLMError(f"Unknown provider '{provider}' (use ollama, openai, anthropic or gemini)")
     if is_hosted(provider) and not get_settings().allow_hosted_code:
         raise LLMError(f"Provider '{provider}' is a hosted API: reviewed code would leave this machine. "
-                       "Set ALLOW_HOSTED_CODE=true to allow it, or use LLM_PROVIDER=ollama (local, free).")
+                       f"Set LLM_PROVIDER={provider} (or ALLOW_HOSTED_CODE=true) to allow it, or use LLM_PROVIDER=ollama (local, free).")
 
 
 def _secrets() -> list[str]:
@@ -388,174 +119,94 @@ def _retry_after(r: httpx.Response, attempt: int) -> float:
         return min(cap, 2.0 * (2 ** attempt))
 
 
+def _adapt(payload: dict, message: str) -> str:
+    """Models differ in the parameters they accept, and the answer to a refused request names the parameter. Changes the
+    payload to match and returns what changed, or "" when the refusal has another reason."""
+    if "max_tokens" in payload and "max_completion_tokens" in message:
+        payload["max_completion_tokens"] = payload.pop("max_tokens")
+        return "max_completion_tokens instead of max_tokens"
+    if "tool_choice" in message and (payload.get("tool_choice") or {}).get("type") == "tool":
+        payload["tool_choice"] = {"type": "auto"}
+        return "tool_choice auto"
+    for key, names in (("temperature", ("temperature",)), ("reasoning_effort", ("reasoning_effort",)),
+                       ("output_config", ("output_config", "effort")), ("response_format", ("response_format",))):
+        if key in payload and any(n in message for n in names):
+            del payload[key]
+            return f"no {key}"
+    return ""
+
+
 def _hosted_call(label: str, url: str, headers: dict, payload: dict, timeout: float, retries: int,
-                 parse: Callable[[dict], tuple[dict, int, int]], schema: type[T], usage: "Usage",
-                 stats: "_CallStats", model: str) -> T:
+                 parse: Callable[[dict], tuple[dict, int, int]], schema: type[T], usage: Usage,
+                 stats: CallStats, model: str) -> T:
     """POST with bounded retries. parse(json) -> (answer dict, prompt tokens, output tokens)."""
     last = ""
-    for attempt in range(retries + 1):
+    attempt = adapted = 0
+    while attempt <= retries:
         if attempt:
             _count_retry(label, model)
+        attempt += 1
         start = time.perf_counter()
         try:
             r = httpx.post(url, headers=headers, json=payload, timeout=timeout)
         except httpx.TimeoutException:
             last = f"timed out after {timeout:.0f}s"
-            log.warning("%s %s attempt %d: %s", label, model, attempt + 1, last)
-            _sleep(min(2.0 * (2 ** attempt), get_settings().llm_retry_max_wait))
+            log.warning("%s %s attempt %d: %s", label, model, attempt, last)
+            _sleep(min(2.0 * (2 ** (attempt - 1)), get_settings().llm_retry_max_wait))
             continue
         except httpx.HTTPError as e:
             last = redact(str(e))[:200]
-            log.warning("%s %s attempt %d: %s", label, model, attempt + 1, last)
-            _sleep(min(2.0 * (2 ** attempt), get_settings().llm_retry_max_wait))
+            log.warning("%s %s attempt %d: %s", label, model, attempt, last)
+            _sleep(min(2.0 * (2 ** (attempt - 1)), get_settings().llm_retry_max_wait))
             continue
         if r.status_code in (401, 403):
             raise LLMError(f"{label}: authentication failed (HTTP {r.status_code}). Check the API key setting.")
         if r.status_code == 404:
             raise LLMError(f"{label}: model '{model}' or endpoint not found (HTTP 404)")
         if r.status_code == 429:
-            wait = _retry_after(r, attempt)
+            wait = _retry_after(r, attempt - 1)
             last = f"rate limited (HTTP 429), waited {wait:.0f}s"
-            log.warning("%s %s attempt %d: %s", label, model, attempt + 1, last)
-            if attempt < retries:
+            log.warning("%s %s attempt %d: %s", label, model, attempt, last)
+            if attempt <= retries:
                 _sleep(wait)
                 continue
             raise RateLimitError(f"{label}: {model} is rate limited after {retries + 1} tries")
         if r.status_code >= 500:
             last = f"server error HTTP {r.status_code}"
-            log.warning("%s %s attempt %d: %s", label, model, attempt + 1, last)
-            _sleep(min(2.0 * (2 ** attempt), get_settings().llm_retry_max_wait))
+            log.warning("%s %s attempt %d: %s", label, model, attempt, last)
+            _sleep(min(2.0 * (2 ** (attempt - 1)), get_settings().llm_retry_max_wait))
+            continue
+        if r.status_code == 400 and adapted < 4 and (change := _adapt(payload, r.text)):
+            adapted += 1
+            attempt -= 1                           # the same try again, not a failed one
+            log.info("%s %s: request adapted (%s)", label, model, change)
             continue
         if r.status_code >= 400:
             raise LLMError(f"{label}: request rejected (HTTP {r.status_code}): {redact(r.text)[:200]}")
         try:
-            answer, pt, ot = parse(r.json())
+            data = r.json()
+            answer, pt, ot = parse(data)
+            usage.prompt_tokens += pt              # an answer that does not fit the schema was paid for as well
+            usage.output_tokens += ot
+            usage.charge(model, pt, ot)
             result = schema.model_validate(answer)
         except (KeyError, IndexError, TypeError, ValueError, ValidationError) as e:
             last = f"invalid answer: {redact(str(e))[:160]}"
-            log.warning("%s %s attempt %d: %s", label, model, attempt + 1, last)
+            log.warning("%s %s attempt %d: %s", label, model, attempt, last)
             continue
         wall = time.perf_counter() - start
         usage.calls += 1
-        usage.prompt_tokens += pt
-        usage.output_tokens += ot
         usage.seconds += wall
         stats.set(wall=round(wall, 1), model=None, queued=None, model_name=model, prompt_tokens=pt, output_tokens=ot)
         return result
     raise LLMError(f"{label}: {model} gave no valid answer after {retries + 1} tries: {last}")
 
 
-def inline_refs(schema: dict) -> dict:
-    """JSON schema with $ref/$defs inlined (some provider APIs do not resolve references)."""
-    defs = schema.get("$defs", {})
-
-    def walk(node):
-        if isinstance(node, dict):
-            if "$ref" in node:
-                return walk(defs[node["$ref"].split("/")[-1]])
-            return {k: walk(v) for k, v in node.items() if k != "$defs"}
-        if isinstance(node, list):
-            return [walk(v) for v in node]
-        return node
-    return walk(schema)
-
-
-def _json_instruction(schema: type[BaseModel]) -> str:
-    return ("Reply with one JSON object that matches this JSON schema, and nothing else:\n"
-            + json.dumps(inline_refs(schema.model_json_schema())))
-
-
-@dataclass
-class OpenAICompatClient:
-    model: str
-    base_url: str
-    api_key: str
-    timeout: float = 120.0
-    retries: int = 2
-    max_output: int = 1500
-    usage: Usage = field(default_factory=Usage)
-    stats: _CallStats = field(default_factory=_CallStats)
-
-    def generate(self, prompt: str, schema: type[T]) -> T:
-        messages = [{"role": "system", "content": _json_instruction(schema)}, {"role": "user", "content": prompt}]
-        payload = {"model": self.model, "messages": messages, "temperature": 0.1, "max_tokens": self.max_output,
-                   "response_format": {"type": "json_object"}}
-        headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
-
-        def parse(data):
-            u = data.get("usage") or {}
-            return (_extract_json(data["choices"][0]["message"]["content"]), u.get("prompt_tokens", 0) or 0,
-                    u.get("completion_tokens", 0) or 0)
-        return _hosted_call("openai-compatible", f"{self.base_url}/chat/completions", headers, payload,
-                            self.timeout, self.retries, parse, schema, self.usage, self.stats, self.model)
-
-
-@dataclass
-class AnthropicClient:
-    model: str
-    api_key: str
-    base_url: str = "https://api.anthropic.com"
-    timeout: float = 120.0
-    retries: int = 2
-    max_output: int = 1500
-    usage: Usage = field(default_factory=Usage)
-    stats: _CallStats = field(default_factory=_CallStats)
-
-    def generate(self, prompt: str, schema: type[T]) -> T:
-        payload = {
-            "model": self.model, "max_tokens": self.max_output, "temperature": 0.1,
-            "system": "You are one agent in a code review system. Answer only by calling the `answer` tool.",
-            "messages": [{"role": "user", "content": prompt}],
-            "tools": [{"name": "answer", "description": "Return the structured answer.",
-                       "input_schema": inline_refs(schema.model_json_schema())}],
-            "tool_choice": {"type": "tool", "name": "answer"},
-        }
-        headers = {"x-api-key": self.api_key, "anthropic-version": "2023-06-01", "content-type": "application/json"}
-
-        def parse(data):
-            block = next(b for b in data["content"] if b.get("type") == "tool_use")
-            u = data.get("usage") or {}
-            return block["input"], u.get("input_tokens", 0) or 0, u.get("output_tokens", 0) or 0
-        return _hosted_call("anthropic", f"{self.base_url}/v1/messages", headers, payload, self.timeout,
-                            self.retries, parse, schema, self.usage, self.stats, self.model)
-
-
-@dataclass
-class GeminiClient:
-    model: str
-    api_key: str
-    base_url: str = "https://generativelanguage.googleapis.com/v1beta"
-    timeout: float = 120.0
-    retries: int = 2
-    max_output: int = 1500
-    usage: Usage = field(default_factory=Usage)
-    stats: _CallStats = field(default_factory=_CallStats)
-
-    def generate(self, prompt: str, schema: type[T]) -> T:
-        config = {"temperature": 0.1, "responseMimeType": "application/json",
-                  # thinking models count reasoning tokens against the output limit: leave headroom
-                  "maxOutputTokens": self.max_output * 2}
-        budget = os.getenv("GEMINI_THINKING_BUDGET", "").strip()
-        if budget.lstrip("-").isdigit():
-            config["thinkingConfig"] = {"thinkingBudget": int(budget)}
-        payload = {"systemInstruction": {"parts": [{"text": _json_instruction(schema)}]},
-                   "contents": [{"role": "user", "parts": [{"text": prompt}]}], "generationConfig": config}
-        headers = {"x-goog-api-key": self.api_key, "content-type": "application/json"}  # key never in the URL
-
-        def parse(data):
-            parts = data["candidates"][0]["content"]["parts"]
-            text = "".join(p.get("text", "") for p in parts if not p.get("thought"))
-            u = data.get("usageMetadata") or {}
-            return _extract_json(text), u.get("promptTokenCount", 0) or 0, u.get("candidatesTokenCount", 0) or 0
-        return _hosted_call("gemini", f"{self.base_url}/models/{self.model}:generateContent", headers, payload,
-                            self.timeout, self.retries, parse, schema, self.usage, self.stats, self.model)
-
-
 class RoutedClient:
     """One agent role: picks its model by routing, falls back to smaller models on memory errors or low RAM,
     and caches answers on disk (same model + same prompt = same answer, no model call)."""
 
-    def __init__(self, role: str, chain: list[str], make: Callable[[str], "LLMClient"], provider: str = "ollama",
+    def __init__(self, role: str, chain: list[str], make: Callable[[str], LLMClient], provider: str = "ollama",
                  fallback: "RoutedClient | None" = None):
         self.role = role
         self.chain = chain
@@ -563,7 +214,7 @@ class RoutedClient:
         self._make = make
         self._clients: dict[str, LLMClient] = {}
         self.usage = Usage()
-        self.stats = _CallStats()
+        self.stats = CallStats()
         self.fallbacks: list[str] = []
         self.provider = provider
         self._prompt_for: Callable[[str], str] | None = None
@@ -618,8 +269,7 @@ class RoutedClient:
             self.fallbacks.append(msg)
             result = self.fallback.generate(prompt, schema)
             self.model = self.fallback.model
-            for k in ("calls", "prompt_tokens", "output_tokens", "seconds"):
-                setattr(self.usage, k, getattr(self.usage, k) + getattr(self.fallback.usage, k))
+            self.usage.add(self.fallback.usage)
             stats = dict(self.fallback.stats.last())
             stats["fallbacks"] = list(self.fallbacks)
             self.stats.set(**stats)
@@ -678,9 +328,9 @@ class RoutedClient:
                             f"has no room ({e})" if isinstance(e, NoRoomError) else "ran out of memory")
                 continue
             self.model = model
-            for k in ("calls", "prompt_tokens", "output_tokens"):
-                setattr(self.usage, k, sum(getattr(c.usage, k) for c in self._clients.values()))
-            self.usage.seconds = sum(c.usage.seconds for c in self._clients.values())
+            self.usage = Usage()
+            for c in self._clients.values():
+                self.usage.add(c.usage)
             stats = dict(cl.stats.last())
             if self.fallbacks:
                 stats["fallbacks"] = list(self.fallbacks)
@@ -696,35 +346,9 @@ def model_for(role: str, mode: str = "standard", risk: str = "normal") -> str:
     return routing.resolve(role, mode, risk)
 
 
-def _make_client(model: str, role: str, provider: str | None = None) -> "LLMClient":
-    from core import routing
-    s = get_settings()
-    provider = provider or s.llm_provider
-    check_allowed(provider)
-    max_output = MAX_OUTPUT.get(role, 1500)
-    hosted_timeout = min(s.llm_timeout, 180)
-    if provider == "ollama":
-        large = routing.tier_of(model, "ollama") == "large"
-        return OllamaClient(model=model, base_url=s.ollama_base_url, timeout=s.llm_timeout,
-                            num_ctx=s.llm_num_ctx_large if large else s.llm_num_ctx, ctx_start=s.llm_ctx_start,
-                            max_output=max_output, keep_alive=s.keep_alive_large if large else s.keep_alive,
-                            unload_on_switch=s.unload_on_switch)
-    if provider == "openai":
-        if not s.openai_api_key and is_hosted("openai"):
-            raise LLMError("LLM_PROVIDER=openai needs OPENAI_API_KEY")
-        return OpenAICompatClient(model=model, base_url=s.openai_base_url, api_key=s.openai_api_key,
-                                  timeout=hosted_timeout, retries=s.llm_retries, max_output=max_output)
-    if provider == "anthropic":
-        if not s.anthropic_api_key:
-            raise LLMError("provider anthropic needs ANTHROPIC_API_KEY")
-        return AnthropicClient(model=model, api_key=s.anthropic_api_key, base_url=s.anthropic_base_url,
-                               timeout=hosted_timeout, retries=s.llm_retries, max_output=max_output)
-    if provider == "gemini":
-        if not s.gemini_api_key:
-            raise LLMError("provider gemini needs GEMINI_API_KEY (or GOOGLE_API_KEY)")
-        return GeminiClient(model=model, api_key=s.gemini_api_key, base_url=s.gemini_base_url,
-                            timeout=hosted_timeout, retries=s.llm_retries, max_output=max_output)
-    raise LLMError(f"Unknown LLM_PROVIDER '{provider}' (use ollama, openai, anthropic or gemini)")
+def _make_client(model: str, role: str, provider: str | None = None) -> LLMClient:
+    from core.providers import get_provider
+    return get_provider(provider or "").client(model, MAX_OUTPUT.get(role, 1500))
 
 
 def _routed(role: str, mode: str, risk: str, provider: str, need: str = "") -> RoutedClient:

@@ -77,10 +77,10 @@ def _put(kind: str, k: str, value: dict) -> None:
 
 @lru_cache
 def pipeline_fingerprint() -> str:
-    """Hash of the pipeline's own source: every core/*.py file (prompts, rules, verifier, repairs, routing) and the
+    """Hash of the pipeline's own source: every Python file in core/ (prompts, rules, verifier, repairs, routing) and the
     Semgrep rule file. Any code change of the reviewer invalidates every stored review and model answer."""
     h = hashlib.sha256()
-    files = sorted((ROOT / "core").glob("*.py")) + [ROOT / "sandbox" / "semgrep" / "rules.yml"]
+    files = sorted((ROOT / "core").rglob("*.py")) + [ROOT / "sandbox" / "semgrep" / "rules.yml"]
     for p in files:
         try:
             h.update(p.name.encode() + b"\0" + p.read_bytes() + b"\0")

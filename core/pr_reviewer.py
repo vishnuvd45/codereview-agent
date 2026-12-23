@@ -65,6 +65,7 @@ class ChangeReview(BaseModel):
     gate: dict = Field(default_factory=dict)
     seconds: float = 0.0
     tokens: int = 0
+    cost_usd: float | None = 0.0                   # estimate, see Review.cost_usd
 
     @property
     def reviews(self) -> list[Review]:
@@ -405,5 +406,7 @@ def review_change(cs: ChangeSet, *, mode: str = "standard", static_only: bool = 
     verdicts = [gate.evaluate(r.findings, threshold, path=r.filename) for r in out.reviews]
     out.gate = gate.combine(verdicts) if verdicts else gate.evaluate([], threshold)
     out.tokens = sum(r.tokens for r in out.reviews)
+    costs = [r.cost_usd for r in out.reviews]
+    out.cost_usd = None if None in costs else round(sum(c for c in costs if c), 6)
     out.seconds = round(time.perf_counter() - start, 2)
     return out

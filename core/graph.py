@@ -672,6 +672,7 @@ def _run_review(filename: str, code: str, repo_dir: str | None, emit: Emit | Non
               "msg": " · ".join(f"{r}={m}" for r, m in routes.items() if r in ("planner", "single", "bug", "security",
                                                                               "performance", "tests", "critic", "judge"))
               + f" · max {get_settings().llm_max_concurrency} model call(s) at a time"})
+        _tell_where_code_goes(emit, routes)
         ckey = cache.review_key(filename, code, opts.mode, routes, repo_dir, opts)
         if change is not None:
             ckey = cache.key(ckey, change.digest())
@@ -720,6 +721,7 @@ def _run_review(filename: str, code: str, repo_dir: str | None, emit: Emit | Non
     review.usage = _usage_by_role(clients)
     tokens = sum(u["prompt_tokens"] + u["output_tokens"] for u in review.usage.values())
     review.tokens = tokens
+    review.cost_usd = cost_of(review.usage)
     if client is None and get_settings().review_cache and not review.errors:
         cache.put_review(ckey, review.model_dump())
     n = len(review.findings)
@@ -777,8 +779,9 @@ def _usage_by_role(clients: dict[str, LLMClient]) -> dict[str, dict]:
             out[role] = u
             continue
         have = out[role]
-        for k in ("calls", "prompt_tokens", "output_tokens", "seconds"):
+        for k in ("calls", "prompt_tokens", "output_tokens", "seconds", "unpriced"):
             have[k] = round(have[k] + u[k], 2)
+        have["cost_usd"] = round(have["cost_usd"] + u["cost_usd"], 6)
         have["model"] = ", ".join(dict.fromkeys(x for x in [*have["model"].split(", "), u["model"]] if x))
         have["fallbacks"] += u["fallbacks"]
     return out
@@ -789,7 +792,31 @@ def _usage_of(c) -> dict:
     return {"model": getattr(c, "model", ""), "calls": getattr(u, "calls", 0) or 0,
             "prompt_tokens": getattr(u, "prompt_tokens", 0) or 0, "output_tokens": getattr(u, "output_tokens", 0) or 0,
             "seconds": round(getattr(u, "seconds", 0.0) or 0.0, 2), "fallbacks": list(getattr(c, "fallbacks", []) or []),
-            "provider": getattr(c, "provider", "") or ""}
+            "provider": getattr(c, "provider", "") or "", "cost_usd": round(getattr(u, "cost", 0.0) or 0.0, 6),
+            "unpriced": getattr(u, "unpriced", 0) or 0}
+
+
+def cost_of(usage: dict[str, dict]) -> float | None:
+    """Estimated dollars of one review; None when some call went to a hosted model without a known price."""
+    if any(u.get("unpriced") for u in usage.values()):
+        return None
+    return round(sum(u.get("cost_usd") or 0.0 for u in usage.values()), 6)
+
+
+def _tell_where_code_goes(emit: Emit, routes: dict[str, str]) -> None:
+    """Says so when code leaves this machine, and warns about models their provider is about to switch off."""
+    from core.llm import is_hosted
+    from core.providers.base import RETIRING
+    provider = get_settings().llm_provider
+    if not is_hosted(provider):
+        return
+    models = sorted(set(routes.values()))
+    emit({"type": "log", "tag": "provider", "level": "warn",
+          "msg": f"code is sent to {provider} ({', '.join(models)}); LLM_PROVIDER=ollama keeps it on this machine"})
+    for m in models:
+        if m in RETIRING:
+            emit({"type": "log", "tag": "provider", "level": "warn",
+                  "msg": f"{m} is switched off by its provider on {RETIRING[m][0]}; its replacement is {RETIRING[m][1]}"})
 
 
 def run_single_agent(filename: str, code: str, client: Callable[[str], LLMClient] | None = None) -> Review:

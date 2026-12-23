@@ -33,6 +33,12 @@ OOM_TEXT = re.compile(r"(?i)out of memory|requires more system memory|unable to 
 MAX_OUTPUT_RETRY_CAP = 4096
 
 
+# Models that write their reasoning before the answer. It needs output tokens and time of its own.
+THINKS = re.compile(r"(?i)^(?:.*/)?(?:deepseek-r1|qwq|magistral|phi4-reasoning)")
+THINKING_TOKENS = 3000
+THINKING_TIMEOUT = 1200.0                  # seconds: a 14B model that partly runs on the CPU writes a few tokens per second
+
+
 class ModelGate:
     """Limits simultaneous model calls (1 for a 4 GB GPU, more with more VRAM) and groups calls by model.
 
@@ -122,9 +128,14 @@ class OllamaClient:
     usage: Usage = field(default_factory=Usage)
     stats: CallStats = field(default_factory=CallStats)
 
+    @property
+    def _room(self) -> int:
+        """Extra output tokens for the reasoning of a thinking model."""
+        return THINKING_TOKENS if THINKS.match(self.model) else 0
+
     def _ctx_for(self, prompt: str) -> int:
         """Smallest context window that fits the prompt plus the answer. Smaller is faster and uses less memory."""
-        need = len(prompt) // 3 + self.max_output + 256
+        need = len(prompt) // 3 + self.max_output + self._room + 256
         size = self.ctx_start
         while size < need and size < self.num_ctx:
             size *= 2
@@ -167,9 +178,11 @@ class OllamaClient:
             "messages": [{"role": "user", "content": prompt}],
             "format": schema.model_json_schema(),
             "stream": False,
-            "options": {"temperature": 0.1, "num_ctx": ctx, "num_predict": self.max_output},
+            "options": {"temperature": 0.1, "num_ctx": ctx, "num_predict": self.max_output + self._room},
             "keep_alive": self.keep_alive,
         }
+        if self._room:
+            payload["think"] = True                # newer Ollama versions return the reasoning apart from the answer
         g = llm.gate()
         t_wait = time.perf_counter()
         drop = g.acquire(self.model)
@@ -191,6 +204,7 @@ class OllamaClient:
         from core import llm
         last: Exception | None = None
         server_errors = 0
+        cap = self.output_cap + self._room
         for attempt in range(self.retries + 1):
             if attempt:
                 llm._count_retry("ollama", self.model)
@@ -211,17 +225,20 @@ class OllamaClient:
                     if server_errors >= 2:
                         raise NoAnswerError(f"{self.model}: {why}")
                     raise ValueError(why)
+                if r.status_code == 400 and "think" in payload and "think" in r.text:
+                    del payload["think"]                       # an Ollama version or model without this option
+                    raise ValueError("the server refused the think option; asked again without it")
                 r.raise_for_status()
                 data = r.json()
                 if data.get("done_reason") == "length":
                     limit = payload["options"]["num_predict"]
-                    if limit >= self.output_cap:
+                    if limit >= cap:
                         # A retry would repeat the identical request. Laptop (deep mode): the 3B test writer was cut
                         # off at 4096 tokens three times (~260 s) while the other agents waited for their turn.
                         raise LLMError(f"{self.model} answer cut off at the {limit}-token cap (the model kept writing; "
                                        "usually repetition). Not retried.")
-                    if limit < self.output_cap:
-                        payload["options"]["num_predict"] = min(limit * 2, self.output_cap)
+                    if limit < cap:
+                        payload["options"]["num_predict"] = min(limit * 2, cap)
                         payload["options"]["num_ctx"] = min(max(payload["options"]["num_ctx"],
                                                                 ctx + payload["options"]["num_predict"] - limit),
                                                             self.num_ctx)
@@ -247,6 +264,8 @@ class OllamaClient:
             except httpx.ReadTimeout as e:
                 last = e
                 log.warning("%s timed out (attempt %d)", self.model, attempt + 1)
+                if self._room:                                 # 20 minutes were not enough: a second try would not be either
+                    raise NoAnswerError(f"{self.model} gave no answer in {self.timeout:.0f}s") from e
             except (httpx.HTTPError, KeyError, ValueError, ValidationError) as e:   # JSONDecodeError is a ValueError
                 last = e
                 log.warning("%s attempt %d failed: %s", self.model, attempt + 1, str(e)[:200])
@@ -262,8 +281,9 @@ class OllamaProvider(Provider):
     def client(self, model: str, max_output: int) -> LLMClient:
         from core import routing
         s = self.settings
-        large = routing.tier_of(model, "ollama") == "large"
-        return OllamaClient(model=model, base_url=s.ollama_base_url, timeout=s.llm_timeout,
+        large = routing.tier_of(model, "ollama") in ("large", "premium")
+        return OllamaClient(model=model, base_url=s.ollama_base_url,
+                            timeout=max(s.llm_timeout, THINKING_TIMEOUT) if THINKS.match(model) else s.llm_timeout,
                             num_ctx=s.llm_num_ctx_large if large else s.llm_num_ctx, ctx_start=s.llm_ctx_start,
                             max_output=max_output, keep_alive=s.keep_alive_large if large else s.keep_alive,
                             unload_on_switch=s.unload_on_switch)

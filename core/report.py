@@ -93,7 +93,7 @@ def _agents(r: Review) -> list[dict]:
         rows.append({"agent": node, "status": "error" if node in errors else "done",
                      "seconds": round((ms or 0) / 1000, 2),
                      "model": str(prof.get("model_name") or use.get("model") or r.models.get(role, "")),
-                     "route": r.routing.get(role, ""), "calls": int(use.get("calls") or 0),
+                     "tier": str(prof.get("tier") or ""), "route": r.routing.get(role, ""), "calls": int(use.get("calls") or 0),
                      "prompt_tokens": int(use.get("prompt_tokens") or 0),
                      "output_tokens": int(use.get("output_tokens") or 0),
                      "queue_wait_s": prof.get("queued") if isinstance(prof.get("queued"), (int, float)) else None,
@@ -230,7 +230,7 @@ def to_markdown(reports: list[dict]) -> str:
             out += ["No fixes.", ""]
         out += ["## Agent metrics", "", "| Agent | Status | Model | Time | Queue wait | Calls | Tokens in/out | "
                 "Fallbacks / errors |", "| --- | --- | --- | --- | --- | --- | --- | --- |"]
-        out += [f"| {a['agent']} | {a['status']} | {_md(a['model']) or '–'} | {a['seconds']}s | "
+        out += [f"| {a['agent']} | {a['status']} | {_md(a['model']) or '–'}{' (' + a['tier'] + ')' if a['tier'] else ''} | {a['seconds']}s | "
                 f"{na(a['queue_wait_s'], 's')} | {a['calls']} | {a['prompt_tokens']}/{a['output_tokens']} | "
                 f"{_md('; '.join(a['fallbacks'] + ([a['error']] if a['error'] else []))) or '–'} |"
                 for a in rep["agents"]]
@@ -316,7 +316,7 @@ def to_html(reports: list[dict]) -> str:
             body.append("<p class=muted>No fixes.</p>")
         body.append("<h2>Agent metrics</h2><table><tr><th>Agent</th><th>Status</th><th>Model</th><th>Time</th>"
                     "<th>Queue wait</th><th>Calls</th><th>Tokens in/out</th><th>Fallbacks / errors</th></tr>" + "".join(
-                        f"<tr><td>{_e(a['agent'])}</td><td>{_e(a['status'])}</td><td>{_e(a['model'] or '–')}</td>"
+                        f"<tr><td>{_e(a['agent'])}</td><td>{_e(a['status'])}</td><td>{_e(a['model'] or '–')}{' (' + _e(a['tier']) + ')' if a['tier'] else ''}</td>"
                         f"<td>{a['seconds']}s</td><td>{_e(na(a['queue_wait_s'], 's'))}</td><td>{a['calls']}</td>"
                         f"<td>{a['prompt_tokens']}/{a['output_tokens']}</td><td>"
                         f"{_e('; '.join(a['fallbacks'] + ([a['error']] if a['error'] else [])) or '–')}</td></tr>"

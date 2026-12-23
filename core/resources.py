@@ -55,7 +55,7 @@ def auto_concurrency() -> int:
 
 
 # VRAM a loaded model takes with an 8K context (weights + KV cache), rounded up
-TIER_VRAM_MB = {"small": 1600, "medium": 2700, "large": 5700}
+TIER_VRAM_MB = {"small": 1600, "medium": 2700, "large": 5700, "premium": 10500}
 
 
 def fit_together(models: set[str]) -> bool:
@@ -107,6 +107,19 @@ def ollama_model_sizes() -> dict[str, float]:
         return {}
 
 
+_INSTALLED: dict[str, tuple[float, frozenset[str]]] = {}
+
+
+def installed_models() -> frozenset[str]:
+    """Names of the models Ollama has, asked at most once a minute (empty when Ollama does not answer)."""
+    url = get_settings().ollama_base_url
+    when, names = _INSTALLED.get(url, (0.0, frozenset()))
+    if not when or time.monotonic() - when > 60:
+        names = frozenset(ollama_model_sizes())
+        _INSTALLED[url] = (time.monotonic(), names)
+    return names
+
+
 def ram_needed_gb(model: str, vram_free_mb: float | None) -> tuple[float, str]:
     """(GB of free system RAM the model needs, how it was worked out). A fixed MIN_FREE_RAM_GB_LARGE wins.
 
@@ -116,7 +129,9 @@ def ram_needed_gb(model: str, vram_free_mb: float | None) -> tuple[float, str]:
     s = get_settings()
     if s.min_free_ram_gb_large is not None:
         return s.min_free_ram_gb_large, "MIN_FREE_RAM_GB_LARGE"
-    size = ollama_model_sizes().get(model) or LARGE_MODEL_DEFAULT_GB
+    from core import routing
+    default = 9.0 if routing.tier_of(model) == "premium" else LARGE_MODEL_DEFAULT_GB
+    size = ollama_model_sizes().get(model) or default
     usable_vram = max(0.0, ((vram_free_mb or 0.0) - VRAM_RESERVE_MB) / 1024) if vram_free_mb is not None else 0.0
     spill = max(0.0, size - usable_vram)
     need = round(spill + RUNNER_OVERHEAD_GB + s.min_free_ram_margin_gb, 2)
@@ -125,9 +140,9 @@ def ram_needed_gb(model: str, vram_free_mb: float | None) -> tuple[float, str]:
 
 
 def too_tight_for(model: str) -> str | None:
-    """Reason to skip the large model right now, or None. Only the large tier is checked."""
+    """Reason to skip the large (or premium) model right now, or None. The smaller tiers are not checked."""
     from core import routing
-    if routing.tier_of(model) != "large":
+    if routing.tier_of(model) not in ("large", "premium"):
         return None
     s = get_settings()
     snap = snapshot(include_ollama=False)

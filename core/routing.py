@@ -13,6 +13,10 @@ Each agent role gets a tier per review mode. Security uses the large model only 
     ROUTE_<MODE>_<ROLE>=small|medium|large|<name> one role in one mode, e.g. ROUTE_STANDARD_SECURITY=large
     MODEL_<ROLE>=<name>                           one role in every mode (older setting, still honoured)
 
+Above them, optional: premium (deepseek-r1:14b, about 9 GB). When it is installed in Ollama, the bug, security and critic
+agents use it wherever this table says "large" (deep mode, and security on risky code). ROUTE_STANDARD_BUG=premium asks for
+it elsewhere; MODEL_PREMIUM=off never uses it. Without the model, or without the memory for it, "large" is used as before.
+
 If a model fails for lack of memory, or free RAM is too low before loading the large model, the call falls back
 to the next smaller tier (large -> medium -> small).
 """
@@ -97,6 +101,21 @@ def tier_models(provider: str | None = None) -> dict[str, str]:
     return out
 
 
+# A tier above "large" for machines that have the memory: used for the hardest judgements when the model is installed in Ollama
+PREMIUM_DEFAULT = "deepseek-r1:14b"
+PREMIUM_ROLES = ("bug", "security", "critic")
+
+
+def premium_model() -> str:
+    """The premium model for local reviews, "" when it is switched off (MODEL_PREMIUM=off) or not installed. Nothing has to be
+    configured: `ollama pull deepseek-r1:14b` is enough, and without it the routing is what it was before."""
+    name = _env("MODEL_PREMIUM") or PREMIUM_DEFAULT
+    if name.lower() in ("off", "none", "false", "0"):
+        return ""
+    from core.resources import installed_models
+    return name if name in installed_models() else ""
+
+
 def risk_of(code: str) -> str:
     """'high' when the file shows a pattern the large model should review. Besides HIGH_RISK this uses the same
     line rules static analysis uses: SQL text built from values into a variable (query = f"SELECT ... {id}", then
@@ -163,6 +182,10 @@ def resolve(role: str, mode: str = "standard", risk: str = "normal", provider: s
     if minor and choice == "large" and not _env(f"ROUTE_{mode.upper()}_{role.upper()}"):
         choice = "medium"
     models = tier_models(provider)
+    if choice in ("large", "premium") and provider == "ollama" and role in PREMIUM_ROLES and (best := premium_model()):
+        return best
+    if choice == "premium":
+        choice = "large"
     if choice not in models and provider != primary_provider():
         choice = "medium"  # a model name written for the primary provider does not exist on the fallback
     return models.get(choice, choice)  # a tier name, or a model name written directly
@@ -172,6 +195,8 @@ def fallback_chain(model: str, provider: str | None = None) -> list[str]:
     """The model, then smaller tiers. A model outside the tiers falls back to medium, then small."""
     models = tier_models(provider)
     order = [models["large"], models["medium"], models["small"]]
+    if provider in (None, "ollama") and model == (_env("MODEL_PREMIUM") or PREMIUM_DEFAULT):
+        order.insert(0, model)                    # no room for it, or no answer: the large model, as without a premium model
     if _env("MODEL_FORCE"):
         return [model]  # benchmarks must measure exactly the model asked for
     if model in order:
@@ -180,9 +205,12 @@ def fallback_chain(model: str, provider: str | None = None) -> list[str]:
 
 
 def tier_of(model: str, provider: str | None = None) -> str:
+    """small | medium | large | premium"""
     for tier, name in tier_models(provider).items():
         if name == model:
             return tier
+    if (provider or primary_provider()) == "ollama" and model == (_env("MODEL_PREMIUM") or PREMIUM_DEFAULT):
+        return "premium"
     return "medium"
 
 
@@ -192,7 +220,7 @@ def next_tier(tier: str) -> str:
 
 def lower_tier(a: str, b: str) -> str:
     """The smaller of two tiers."""
-    return min(a, b, key=TIERS.index)
+    return min(a, b, key=(*TIERS, "premium").index)
 
 
 def routing_table(mode: str, risk: str = "normal", provider: str | None = None) -> dict[str, str]:

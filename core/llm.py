@@ -227,7 +227,7 @@ class RoutedClient:
         """Generation options that change the answer: part of the cache identity."""
         from core import routing
         s = get_settings()
-        large = self.provider == "ollama" and routing.tier_of(model, "ollama") == "large"
+        large = self.provider == "ollama" and routing.tier_of(model, "ollama") in ("large", "premium")
         return {"temperature": 0.1, "max_output": self._budget or MAX_OUTPUT.get(self.role, 1500),
                 "num_ctx": s.llm_num_ctx_large if large else s.llm_num_ctx}
 
@@ -276,7 +276,7 @@ class RoutedClient:
             return result
 
     def _generate(self, prompt: str, schema: type[T]) -> T:
-        from core import cache, resources
+        from core import cache, resources, routing
         from core import observability as obs
         s = get_settings()
         # v2: v1 stored the answer of whichever model replied under the REQUESTED model's key, so 3B fallback answers
@@ -305,6 +305,9 @@ class RoutedClient:
                 self.fallbacks.append(f"{chain[0]} skipped: {reason}")
                 log.warning("%s: %s skipped (%s), using %s", self.role, chain[0], reason, chain[1])
                 chain = chain[1:]
+        # Waiting for memory is for the large model. The premium one either fits after the others are unloaded or it does not:
+        # no wait frees the 9 GB it needs, and the large model must not lose its turn because of it.
+        patient = next((m for m in self.chain if routing.tier_of(m, self.provider) != "premium"), self.chain[0])
         last: Exception | None = None
         for model in chain if s.fallback_enabled else chain[:1]:
             cl = self._client(model)
@@ -313,7 +316,7 @@ class RoutedClient:
                 cl.output_cap = self._budget or MAX_OUTPUT_RETRY_CAP
                 cl.on_event = self.on_event
                 cl.check_memory = s.fallback_enabled and model != chain[-1]
-                cl.memory_wait = float(s.model_memory_wait) if waits and s.fallback_enabled and model == self.chain[0] and len(chain) > 1 else None
+                cl.memory_wait = float(s.model_memory_wait) if waits and s.fallback_enabled and model == patient and len(chain) > 1 else None
             try:
                 result = cl.generate(self._prompt_for(model) if self._prompt_for and model != self.chain[0] else prompt, schema)
             except NoAnswerError as e:
@@ -331,7 +334,7 @@ class RoutedClient:
             self.usage = Usage()
             for c in self._clients.values():
                 self.usage.add(c.usage)
-            stats = dict(cl.stats.last())
+            stats = {**cl.stats.last(), "tier": routing.tier_of(model, self.provider)}
             if self.fallbacks:
                 stats["fallbacks"] = list(self.fallbacks)
             self.stats.set(**stats)
@@ -404,6 +407,11 @@ def embed(texts: list[str]) -> list[list[float]] | None:
         return None
 
 
+def _premium_name() -> str:
+    from core import routing
+    return routing._env("MODEL_PREMIUM") or routing.PREMIUM_DEFAULT
+
+
 def check_ollama() -> dict:
     """Used by /api/health: is Ollama up, and are the configured models pulled?"""
     s = get_settings()
@@ -415,6 +423,7 @@ def check_ollama() -> dict:
         from core import routing
         wanted = set(routing.tier_models().values())
         missing = sorted(m for m in wanted if m not in have)
-        return {"reachable": True, "missing_models": missing, "embed_model_ready": s.embed_model in have or f"{s.embed_model}:latest" in have}
+        premium = _premium_name()
+        return {"reachable": True, "missing_models": missing, "premium_model": premium if premium in have else None, "embed_model_ready": s.embed_model in have or f"{s.embed_model}:latest" in have}
     except Exception as e:
         return {"reachable": False, "error": str(e)[:200], "missing_models": [], "embed_model_ready": False}

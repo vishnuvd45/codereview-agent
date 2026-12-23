@@ -95,7 +95,7 @@ def _print(review, code: str) -> None:
         slow = sorted(((v.get('model') or 0, n, v) for n, v in (review.profile or {}).items() if v), key=lambda x: -x[0])
         for secs, n, v in slow:
             if secs:
-                print(f"{C['dim']}  {n:<12} {secs}s · {v.get('model_name', '')} · {v.get('output_tokens', 0)} tokens · "
+                print(f"{C['dim']}  {n:<12} {secs}s · {v.get('model_name', '')}{' (' + v['tier'] + ')' if v.get('tier') else ''} · {v.get('output_tokens', 0)} tokens · "
                       f"{v.get('tokens_per_s') or '?'} tokens/s{C['x']}")
         if review.tokens:
             print(f"{C['dim']}Tokens: {review.tokens} · cost: {money(review.cost_usd)}{C['x']}")

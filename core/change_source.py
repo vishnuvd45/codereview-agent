@@ -51,6 +51,7 @@ class ChangeSet:
     head: str = ""
     url: str = ""
     title: str = ""
+    description: str = ""                          # the text the author wrote for the pull request
     ignore_text: str = ""                          # .codereviewignore as it was before the change
     config_text: str = ""                          # .codereview.yml as it was before the change
     notes: list[str] = field(default_factory=list)
@@ -343,7 +344,8 @@ def from_pull_request(url: str, token: str | None = None) -> ChangeSet:
     tmp = tempfile.mkdtemp(prefix="cra-pr-")
     try:
         fetch_commits(pr["base"]["repo"]["clone_url"], [head, start], token, tmp)
-        return from_commits(tmp, start, head, f"{name}#{number}", temp=tmp, url=pr.get("html_url") or url, title=pr.get("title") or "")
+        return from_commits(tmp, start, head, f"{name}#{number}", temp=tmp, url=pr.get("html_url") or url, title=pr.get("title") or "",
+                            description=pr.get("body") or "")
     except BaseException:
         _remove(tmp)
         raise

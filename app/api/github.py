@@ -1,6 +1,7 @@
 """GitHub App webhook: signature check, duplicate-delivery handling, and pull requests into the review queue."""
 import json
 import logging
+from typing import Any
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Request
 
@@ -31,6 +32,17 @@ async def webhook(request: Request, background: BackgroundTasks) -> dict:
         return {"msg": "pong"}
     if not store.claim_delivery(delivery, event):     # GitHub redelivers on timeouts and on manual "Redeliver"
         return {"msg": "duplicate delivery ignored"}
+    if event in ("issue_comment", "pull_request_review_comment"):
+        from app import pr_commands
+        found = pr_commands.wanted(event, payload)
+        installation = (payload.get("installation") or {}).get("id")
+        if found is None or not installation:
+            return {"msg": "not a command"}
+        cmd, comment, number = found
+        repo = payload["repository"]["full_name"]
+        store.audit(f"github:{comment.actor}", f"command.{cmd.name.replace(' ', '_')}", f"{repo}#{number}", {"text": cmd.text[:300], "comment": comment.url})
+        background.add_task(_safe_command, installation, repo, number, cmd, comment)
+        return {"msg": f"command {cmd.name}"}
     if event == "pull_request" and payload.get("action") in PR_ACTIONS:
         pr = payload["pull_request"]
         if pr.get("draft"):
@@ -39,6 +51,9 @@ async def webhook(request: Request, background: BackgroundTasks) -> dict:
         if not installation:                         # a webhook of the repository itself, not of the App
             raise HTTPException(400, "No installation in the payload: the webhook must belong to the GitHub App")
         repo, number = payload["repository"]["full_name"], pr["number"]
+        from app import team_memory
+        if team_memory.is_paused(repo, number):
+            return {"msg": "automatic reviews of this pull request are paused"}
         sha = (pr.get("head") or {}).get("sha", "")
         if sha and not store.claim_delivery(f"pr:{repo}#{number}@{sha}", "pull_request"):
             return {"msg": f"commit {sha[:7]} already reviewed"}   # e.g. opened + ready_for_review, same commit
@@ -47,6 +62,14 @@ async def webhook(request: Request, background: BackgroundTasks) -> dict:
         background.add_task(_safe_pr_review, installation, repo, number)
         return {"msg": "review queued"}
     return {"msg": f"ignored event {event}"}
+
+
+def _safe_command(installation_id: int, repo: str, number: int, cmd: Any, comment: Any) -> None:
+    from app.pr_commands import handle
+    try:
+        handle(installation_id, repo, number, cmd, comment)
+    except Exception:
+        log.exception("command on %s#%d could not be answered", repo, number)
 
 
 def _safe_pr_review(installation_id: int, repo: str, number: int) -> None:

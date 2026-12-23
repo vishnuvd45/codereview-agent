@@ -24,6 +24,7 @@ class PullJob:
     number: int
     sha: str = ""
     check: object = None                           # handle of the check run that shows "queued"
+    full: bool = False                             # review unchanged files again too
     cancelled: threading.Event = field(default_factory=threading.Event)
 
     @property

@@ -44,6 +44,7 @@ from core.code_utils import is_reviewable
 from core.graph import Options, run_review, run_static_review
 from core.llm import LLMError
 from core.models import Finding, Review
+from core.pr_checks import Check
 from core.pr_reviewer import ChangeReview, only_severities, review_change
 from core.progress import Progress, remember
 from core.providers import NAMES, PRESETS, get_provider, presets
@@ -75,7 +76,9 @@ class Choices:
     threshold: str = "high"
     severities: tuple[str, ...] = gate.SEVERITIES
     ignore: tuple[str, ...] = ()
-    rules: tuple[str, ...] = ()
+    rules_for: Callable[[str], tuple[str, ...]] = lambda path: ()
+    checks: tuple[Check, ...] = ()
+    builtin_checks: dict[str, str] = field(default_factory=dict)
     notes: list[str] = field(default_factory=list)
 
 
@@ -149,6 +152,10 @@ def _print_change(r: ChangeReview) -> None:
     """A change, grouped by file: findings first, then what was left out and why."""
     head = f"{r.title} ({r.label})" if r.title else r.label
     print(f"\n{C['b']}Change: {head}{C['x']}")
+    if r.walkthrough:
+        w = r.walkthrough
+        print((w.summary + "\n" if w.summary else "") + f"Review effort {w.effort} of 5 ({w.effort_note})")
+        print("\n".join(f"  {f.path}  +{f.additions} -{f.deletions}  {f.text().replace('`', '')}" for f in w.files[:40]))
     for f in r.files:
         if f.review:
             _print(f.review, "")
@@ -166,6 +173,9 @@ def _print_change(r: ChangeReview) -> None:
               + (f" and {len(skipped) - 12} more" if len(skipped) > 12 else "") + C["x"])
     for note in r.notes:
         print(f"{C['dim']}Note: {note}{C['x']}")
+    for c in r.checks:
+        colour = C["high"] if c.blocks else C["dim"]
+        print(f"{colour}Check {c.name}: {c.status}{f' ({c.reason})' if c.reason else ''}{C['x']}")
     done = sum(1 for f in r.files if f.review)
     listed = r.findings
     print(f"\n{done} file(s) reviewed · {sum(f.status in gate.VERIFIED for _, f in listed)} verified issue(s)"
@@ -255,7 +265,8 @@ def choose(args: argparse.Namespace, repo_config: str) -> Choices:
     else:
         text = repo_config
     cfg = config_file.parse(text, args.config or config_file.FILENAME)
-    out = Choices(mode=args.mode or cfg.mode or "standard", ignore=cfg.ignore_patterns, rules=cfg.custom_rules,
+    out = Choices(mode=args.mode or cfg.mode or "standard", ignore=cfg.ignore_patterns, rules_for=cfg.rules_for, checks=cfg.checks,
+                  builtin_checks=dict(cfg.builtin_checks),
                   severities=args.severity or config_file.shown_severities(cfg.severity_threshold))
     if cfg.llm_provider:
         if named or cfg.llm_provider == "ollama":
@@ -374,7 +385,8 @@ def _review_change(args: argparse.Namespace) -> int:
         show = _Watcher(args, ch.mode)
         try:
             r = review_change(cs, mode=ch.mode, static_only=args.static_only, emit=show.emit, threshold=ch.threshold, ignore_patterns=ch.ignore,
-                              rules=ch.rules, severities=ch.severities)
+                              rules_for=ch.rules_for, severities=ch.severities, checks=ch.checks, describe=args.describe,
+                              builtin_checks={**({} if cs.url else {"tests": "off"}), **ch.builtin_checks})
         finally:
             show.close()
         r.notes += ch.notes
@@ -444,7 +456,7 @@ def _review_files(args: argparse.Namespace) -> int:
         show = _Watcher(args, ch.mode)
         try:
             review = run_static_review(name, code) if args.static_only else \
-                run_review(name, code, repo_dir=args.repo, emit=show.emit, options=Options(mode=ch.mode, rules=ch.rules))
+                run_review(name, code, repo_dir=args.repo, emit=show.emit, options=Options(mode=ch.mode, rules=ch.rules_for(name)))
         except LLMError as e:
             show.close()
             print(f"LLM error: {e}", file=sys.stderr)
@@ -536,6 +548,7 @@ def _parser() -> argparse.ArgumentParser:
     ap.add_argument("--fail-on", choices=gate.THRESHOLDS, default=None,
                     help="exit 1 when a VERIFIED finding has at least this severity (default: GATE_SEVERITY, high)")
     ap.add_argument("--fix", action="store_true", help="write verified fixes into the reviewed files (a copy of each file is kept)")
+    ap.add_argument("--describe", action="store_true", help="with --diff or --pr: also say what the change does, file by file")
     ap.add_argument("--watch", action="store_true", help="review again whenever a reviewed file changes; Ctrl+C stops")
     ap.add_argument("--quiet", action="store_true", help="print only errors; exit code 0 = clean, 1 = findings, 2 = error")
     ap.add_argument("--config", metavar="FILE", help=f"settings file (default: {config_file.FILENAME} of the repository)")

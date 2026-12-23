@@ -51,7 +51,16 @@ def combine(results: list[dict]) -> dict:
     return out
 
 
+def add_checks(result: dict, failed: list[str]) -> None:
+    """Pull request checks with mode `error` that failed (core/pr_checks.py) block as well."""
+    if failed:
+        result["blocked"], result["checks"] = True, failed
+
+
 def describe(result: dict) -> str:
+    if result.get("checks"):
+        own = f"Blocked by {len(result['checks'])} check(s): {', '.join(result['checks'])}."
+        return own + (f" Also {len(result['blocking'])} verified finding(s) at {result['threshold']} or above." if result["blocking"] else "")
     if result["threshold"] == "none":
         return "Quality gate off (threshold none)."
     if result["blocked"]:

@@ -6,6 +6,12 @@
     ignore_patterns: ["*.test.*", "migrations/", "vendor/"]     # like .codereviewignore
     custom_rules:                        # told to the agents; what they report is checked like every other claim
       - All database queries must use parameterized statements
+    path_instructions:                   # what to look for in some files only (patterns as in .gitignore)
+      - path: "api/**"
+        instructions: Every endpoint must check the user's permission
+    checks:                              # for a whole pull request, in words; mode: error blocks, warning only shows
+      - {name: Changelog, instructions: "A new option must be described in CHANGELOG.md", mode: warning}
+    builtin_checks: {title: warning, description: warning, tests: warning, size: off}
     llm_provider: ollama                 # hosted providers count only in a file named with --config
 
 The file may come from somebody else's repository. So a mistake in it is an error with a clear message, custom rules are data for
@@ -19,6 +25,8 @@ from dataclasses import dataclass, fields
 from typing import Any
 
 from core.gate import SEVERITIES, THRESHOLDS
+from core.ignore import IgnoreRules
+from core.pr_checks import BUILT_IN, Check
 from core.providers import NAMES
 
 FILENAME = ".codereview.yml"
@@ -38,7 +46,14 @@ class ReviewConfig:
     fail_on: str = ""
     ignore_patterns: tuple[str, ...] = ()
     custom_rules: tuple[str, ...] = ()
+    path_instructions: tuple[tuple[str, str], ...] = ()     # (pattern, instructions)
+    checks: tuple[Check, ...] = ()
+    builtin_checks: tuple[tuple[str, str], ...] = ()        # (name, mode)
     llm_provider: str = ""
+
+    def rules_for(self, path: str) -> tuple[str, ...]:
+        """The rules the agents get for one file: the project's rules, then what is written for its folder."""
+        return (*self.custom_rules, *(text for pattern, text in self.path_instructions if IgnoreRules("", [pattern], defaults=False).match(path)))
 
 
 def _choice(allowed: tuple[str, ...]) -> Callable[[str, Any], str]:
@@ -60,9 +75,52 @@ def _texts(limit: int, size: int) -> Callable[[str, Any], tuple[str, ...]]:
     return check
 
 
+def _entry(key: str, value: Any, needed: tuple[str, ...], optional: tuple[str, ...] = ()) -> dict[str, str]:
+    if not isinstance(value, dict) or not all(isinstance(value.get(n), str) and value[n].strip() for n in needed):
+        raise ConfigError(f"{key}: every entry needs {' and '.join(needed)}")
+    if unknown := sorted(str(k) for k in value if k not in (*needed, *optional)):
+        raise ConfigError(f"{key}: unknown {', '.join(unknown)} (known: {', '.join((*needed, *optional))})")
+    return value
+
+
+def _paths(key: str, value: Any) -> tuple[tuple[str, str], ...]:
+    if not isinstance(value, list) or len(value) > 50:
+        raise ConfigError(f"{key} must be a list of at most 50 entries with path and instructions")
+    out = [_entry(key, v, ("path", "instructions")) for v in value]
+    if any(len(v["path"]) > 200 or len(v["instructions"]) > 1000 for v in out):
+        raise ConfigError(f"{key}: a path has at most 200 characters, instructions at most 1000")
+    return tuple((v["path"].strip(), " ".join(v["instructions"].split())) for v in out)
+
+
+def _mode(key: str, value: Any) -> str:
+    text = "off" if value is False else str(value).lower()          # YAML reads a bare `off` as false
+    if text not in ("error", "warning", "off"):
+        raise ConfigError(f"{key} must be error, warning or off, not {value!r}")
+    return text
+
+
+def _own_checks(key: str, value: Any) -> tuple[Check, ...]:
+    if not isinstance(value, list) or len(value) > 10:
+        raise ConfigError(f"{key} must be a list of at most 10 entries with name and instructions")
+    out = []
+    for v in value:
+        e = _entry(key, v, ("name", "instructions"), ("mode",))
+        if len(e["name"]) > 60 or len(e["instructions"]) > 600:
+            raise ConfigError(f"{key}: a name has at most 60 characters, instructions at most 600")
+        out.append(Check(name=" ".join(e["name"].split()), instructions=" ".join(e["instructions"].split()), mode=_mode(f"{key}: mode", e.get("mode", "warning"))))
+    return tuple(out)
+
+
+def _built_in(key: str, value: Any) -> tuple[tuple[str, str], ...]:
+    if not isinstance(value, dict) or any(k not in BUILT_IN for k in value):
+        raise ConfigError(f"{key}: known names are {', '.join(BUILT_IN)}")
+    return tuple((k, _mode(f"{key}: {k}", v)) for k, v in value.items())
+
+
 CHECKS: dict[str, Callable[[str, Any], Any]] = {
     "mode": _choice(MODES), "severity_threshold": _choice(SEVERITIES), "fail_on": _choice(THRESHOLDS),
-    "ignore_patterns": _texts(200, 200), "custom_rules": _texts(MAX_RULES, MAX_RULE_CHARS), "llm_provider": _choice(PROVIDERS)}
+    "ignore_patterns": _texts(200, 200), "custom_rules": _texts(MAX_RULES, MAX_RULE_CHARS), "llm_provider": _choice(PROVIDERS),
+    "path_instructions": _paths, "checks": _own_checks, "builtin_checks": _built_in}
 assert set(CHECKS) == {f.name for f in fields(ReviewConfig)}   # nosec B101
 
 

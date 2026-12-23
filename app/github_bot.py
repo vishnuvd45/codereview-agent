@@ -27,9 +27,10 @@ from typing import TYPE_CHECKING, Any
 from github import Auth, GithubIntegration
 from github.GithubException import GithubException
 
+from app import team_memory
 from app.config import get_settings
 from app.pr_queue import PullJob, PullQueue
-from core import change_source, config_file, gate, sandbox
+from core import change_source, config_file, gate, pr_checks, sandbox, walkthrough
 from core.change_source import ChangeError, ChangeSet
 from core.diff_parser import FileChange, parse_diff
 from core.diff_utils import added_lines, commentable_lines
@@ -47,6 +48,7 @@ CheckHandle = tuple[str, Any] | None   # ("check", CheckRun) | ("status", sha) |
 log = logging.getLogger(__name__)
 TAG = "<!-- codereview-agent -->"
 FP = re.compile(r"<!-- cra-fp:([0-9a-f]{12}) -->")
+RULE = re.compile(r"<!-- cra-rule:([\w:./-]{2,120}) -->")
 CHECK_NAME = "CodeReview Agent"
 STATUS_CONTEXT = "codereview-agent"
 ICON = {"critical": "⛔", "high": "🔴", "medium": "🟠", "low": "🟡", "info": "⚪"}
@@ -83,6 +85,8 @@ def comment_body(f: Finding, suggestion: bool, fp: str = "", checked: bool = Tru
         parts += ["", "**Suggested fix:**" if checked and f.fix else "**Idea (not proven, review before use):**", "```", f.fix or f.idea, "```"]
     if fp:
         parts.append(f"<!-- cra-fp:{fp} -->")
+        if f.rule_id:
+            parts.append(f"<!-- cra-rule:{f.rule_id} -->")
     return "\n".join(parts)
 
 
@@ -154,6 +158,10 @@ def summary_body(reviews: list[Review], other: list[tuple[str, Finding]], inline
              f"**Merge risk:** {ICON[risk]} {risk} · **inline comments:** {inline_count}{head}", ""]
     if verdict:
         lines += [f"**Quality gate:** {gate.describe(verdict)}", ""]
+    if change and change.walkthrough:
+        lines += walkthrough.markdown(change.walkthrough)
+    if change:
+        lines += pr_checks.markdown(change.checks)
     lines += _dashboard([*reviews, *affected])
     if affected:
         lines += ["### Broken by this pull request in files it does not change", ""]
@@ -172,6 +180,9 @@ def summary_body(reviews: list[Review], other: list[tuple[str, Finding]], inline
         lines.append("### Findings on changed code outside the diff context")
         lines += [f"- `{path}:{f.line}` {ICON[f.severity]} **{f.title}**: {f.message}" for path, f in other]
         lines.append("")
+    hidden = [f"- `{r.filename}` {x.title}: {x.reason[6:]}" for r in [*reviews, *affected] for x in r.removed if x.reason.startswith("Team: ")]
+    if hidden:
+        lines += [f"<details><summary>{len(hidden)} finding(s) hidden by decisions of the team</summary>", "", *hidden[:50], "", "</details>", ""]
     if scope == "changed" and outside:
         lines.append(f"_{outside} finding(s) on unchanged lines are not shown (PR_REVIEW_SCOPE=changed)._")
     if skipped:
@@ -187,7 +198,7 @@ def summary_body(reviews: list[Review], other: list[tuple[str, Finding]], inline
     tokens = sum(r.tokens for r in reviews)
     cost = f" · {tokens} tokens · cost {money(change.cost_usd)}" if change and tokens else ""
     lines.append(f"<sub>Static analysis → specialists → tests (sandbox) → critic → verifier → cross-file checks · {models} · {secs:.0f}s{cost} · "
-                 "this comment is updated on every push; the bot never approves or merges</sub>")
+                 "this comment is updated on every push; the bot never approves or merges · commands: `/codereview help`</sub>")
     return "\n".join(lines)[:65000]
 
 
@@ -288,6 +299,7 @@ def load_change(repo: Repository, pr: PullRequest, token: str, folder: str,
     """The pull request as a change, with the head commit in `folder`. The diff is made with git, because GitHub's API
     leaves out the text of large ones; its list of files is the fallback."""
     label, title = f"{repo.full_name}#{pr.number}", getattr(pr, "title", "") or ""
+    text, url = getattr(pr, "body", "") or "", getattr(pr, "html_url", "") or f"https://github.com/{repo.full_name}/pull/{pr.number}"
     base = getattr(pr, "base", None)
     clone_url = (getattr(base, "repo", None) or pr.head.repo).clone_url    # the base repository has the head commit too, also of a deleted fork
     fetch(clone_url, pr.head.sha, token, folder)
@@ -295,10 +307,10 @@ def load_change(repo: Repository, pr: PullRequest, token: str, folder: str,
         try:
             start = repo.compare(base.sha, pr.head.sha).merge_base_commit.sha
             change_source.fetch_more(folder, clone_url, start, token)
-            return change_source.from_commits(folder, start, pr.head.sha, label, url=getattr(pr, "html_url", "") or "", title=title)
+            return change_source.from_commits(folder, start, pr.head.sha, label, url=url, title=title, description=text)
         except (GithubException, ChangeError) as e:
             log.warning("%s: no local diff (%s); using GitHub's list of files", label, str(e)[:200])
-    return change_source.from_files([_file_change(f) for f in pr.get_files()], folder, label, title=title)
+    return change_source.from_files([_file_change(f) for f in pr.get_files()], folder, label, title=title, url=url, description=text)
 
 
 def repo_settings(cs: ChangeSet) -> tuple[config_file.ReviewConfig, list[str]]:
@@ -336,9 +348,10 @@ def _queue_review(job: FileJob, source: str, cancelled: Callable[[], bool]) -> t
 
 def run_pr_review(repo: Repository, pr: PullRequest, token: str, fetch: Callable[[str, str, str, str], None] = _fetch_commit,
                   review_file: Callable[[str, str, str, str], tuple[str, Review | None]] | None = None,
-                  check: CheckHandle = None, cancelled: Callable[[], bool] = lambda: False) -> dict:
+                  check: CheckHandle = None, cancelled: Callable[[], bool] = lambda: False, full: bool = False,
+                  client: Callable[[], Any] | None = None) -> dict:
     """Reviews a pull request and posts the result. `check`: the check run the webhook created. `review_file`: how one file
-    is reviewed (default: the job queue)."""
+    is reviewed (default: the job queue). `full`: review every file again, also those that did not change since the last push."""
     s = get_settings()
     name, sha = repo.full_name, pr.head.sha
     source = f"github:{name}#{pr.number}"
@@ -362,10 +375,15 @@ def run_pr_review(repo: Repository, pr: PullRequest, token: str, fetch: Callable
             handle = check or start_check(repo, sha)
             log.info("Reviewing %s#%d @%s (%d files)", name, pr.number, sha[:7], len(cs.files))
             cfg, problem = repo_settings(cs)
+            remembered = team_memory.instructions(name)
             change = review_change(cs, mode=cfg.mode or s.review_mode, review_file=one, cancelled=cancelled, threshold=cfg.fail_on or s.gate_severity,
-                                   ignore_patterns=cfg.ignore_patterns, rules=cfg.custom_rules,
-                                   severities=config_file.shown_severities(cfg.severity_threshold))
+                                   ignore_patterns=cfg.ignore_patterns, rules_for=lambda path: (*cfg.rules_for(path), *remembered), mute=team_memory.muter(name, fingerprint), checks=cfg.checks,
+                                   builtin_checks=dict(cfg.builtin_checks), describe=True, reuse=not full,
+                                   severities=config_file.shown_severities(cfg.severity_threshold), client=client)
             change.notes += problem
+            if change.reused:
+                change.notes.append(f"{change.reused} of {len(change.files)} file(s) are the same as in an earlier review; their results were taken over. "
+                                    "`/codereview full review` reviews everything again.")
             code = {f.path: cs.read(f.path) or "" for f in change.files if f.review}
     except Cancelled:
         close_check(repo, handle, "cancelled", "Stopped: a newer commit was pushed")
@@ -424,7 +442,7 @@ def _review_job(job: PullJob) -> None:
     if pr.state != "open" or (job.sha and pr.head.sha != job.sha):
         close_check(repo, job.check, "cancelled", "Closed or updated before the review started")
         return
-    run_pr_review(repo, pr, token, check=job.check, cancelled=job.cancelled.is_set)
+    run_pr_review(repo, pr, token, check=job.check, cancelled=job.cancelled.is_set, full=job.full)
 
 
 def _drop_job(job: PullJob, reason: str) -> None:
@@ -442,9 +460,9 @@ def queue() -> PullQueue:
         return _QUEUE
 
 
-def queue_pull_request(installation_id: int, repo_full_name: str, number: int) -> str:
+def queue_pull_request(installation_id: int, repo_full_name: str, number: int, full: bool = False) -> str:
     """Shows the check as queued and puts the pull request in the line."""
     repo, _ = _connect(installation_id, repo_full_name)
     pr = repo.get_pull(number)
-    job = PullJob(installation_id, repo_full_name, number, pr.head.sha, start_check(repo, pr.head.sha, "queued"))
+    job = PullJob(installation_id, repo_full_name, number, pr.head.sha, start_check(repo, pr.head.sha, "queued"), full=full)
     return queue().submit(job)

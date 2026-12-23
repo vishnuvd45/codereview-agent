@@ -13,6 +13,7 @@ The command line, the GitHub App and the MCP server all use `review_change`.
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -21,11 +22,13 @@ import uuid
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Any
 
 from pydantic import BaseModel, Field
 
 from app.config import get_settings
-from core import cross_file, gate, ignore, policy, repo_index, routing, verify
+from core import cache, cross_file, gate, ignore, policy, pr_checks, repo_index, routing, verify
+from core import walkthrough as walk
 from core.change_source import ChangeSet, safe_read
 from core.code_utils import REVIEWABLE, language_of
 from core.diff_parser import ChangeContext, FileChange, numbered_hunks
@@ -63,6 +66,9 @@ class ChangeReview(BaseModel):
     affected: list[Review] = Field(default_factory=list)   # files outside the change that it breaks
     notes: list[str] = Field(default_factory=list)
     gate: dict = Field(default_factory=dict)
+    walkthrough: walk.Walkthrough | None = None     # what the change does (only when asked for)
+    checks: list[pr_checks.CheckResult] = Field(default_factory=list)
+    reused: int = 0                                # files whose review was taken over from an earlier review of the same content
     seconds: float = 0.0
     tokens: int = 0
     cost_usd: float | None = 0.0                   # estimate, see Review.cost_usd
@@ -317,15 +323,51 @@ def batch_size() -> int:
     return max(1, min(50, int(value))) if value.isdigit() else 10
 
 
+def _apply_mute(review: Review, mute: Callable[[str, Finding, str], str], cs: ChangeSet) -> None:
+    """Takes out findings the team decided to ignore. They stay in `removed`, with who decided it."""
+    lines = (cs.read(review.filename) or "").split("\n")
+    kept = []
+    for f in review.findings:
+        if why := mute(review.filename, f, lines[f.line - 1] if 0 < f.line <= len(lines) else ""):
+            review.removed.append(RemovedFinding(agent=f.agent, title=f.title, reason=f"Team: {why}"))
+        else:
+            kept.append(f)
+    if len(kept) != len(review.findings):
+        ids = {f.id for f in kept}
+        review.findings, review.fixes = kept, [x for x in review.fixes if x.finding_id in ids]
+        review.risk, review.summary = policy.overall_risk(kept), verify.summarize(kept, 0, review.tests)
+
+
+def _reuse_key(job: FileJob, uses: set[str], cs: ChangeSet) -> str:
+    """Same file, same change to it, same content of the files it uses, same rules, models and tools: the review is still valid.
+    Other files of the repository may differ, so a push to a large pull request only costs what it touched."""
+    parts = cache.review_identity(job.path, job.code, job.mode, routing.routing_table(job.mode, routing.risk_of(job.code)), None,
+                                  {"static": job.static_only, "partial": job.partial, "rules": list(job.rules)})
+    near = {p: cache.key(cs.read(p) or "") for p in sorted(uses)}
+    return cache.key(json.dumps({**parts, "uses": near, "change": job.change.digest() if job.change else ""}, sort_keys=True, default=str))
+
+
+def _usage(clients: Sequence[Any]) -> tuple[int, float]:
+    use = [getattr(c, "usage", None) for c in clients]
+    return sum(u.prompt_tokens + u.output_tokens for u in use if u), sum(getattr(u, "cost", 0.0) for u in use if u)
+
+
 def review_change(cs: ChangeSet, *, mode: str = "standard", static_only: bool = False, emit: Emit | None = None,
                   cancelled: Callable[[], bool] | None = None, review_file: ReviewFile | None = None, threshold: str | None = None,
                   max_files: int | None = None, scope: str | None = None, ignore_patterns: Sequence[str] = (),
-                  rules: Sequence[str] = (), severities: Sequence[str] = gate.SEVERITIES) -> ChangeReview:
+                  rules: Sequence[str] = (), severities: Sequence[str] = gate.SEVERITIES,
+                  rules_for: Callable[[str], Sequence[str]] | None = None, checks: Sequence[pr_checks.Check] = (),
+                  builtin_checks: dict[str, str] | None = None, describe: bool = False, reuse: bool = False,
+                  client: Callable[[], Any] | None = None, mute: Callable[[str, Finding, str], str] | None = None) -> ChangeReview:
     """Reviews every changed file and the effects between files.
 
     `review_file`: how one file is reviewed (default: here; the GitHub App uses the job queue). `max_files`: files that get
     the AI agents (default MAX_PR_FILES). `scope`: "changed" or "file" (default PR_REVIEW_SCOPE). `ignore_patterns` and
-    `rules`: from .codereview.yml or the command line; `severities`: which findings are shown and count for the gate."""
+    `rules`: from .codereview.yml or the command line; `severities`: which findings are shown and count for the gate.
+    `rules_for`: the rules for one path, instead of `rules`. `checks`, `builtin_checks`: see core/pr_checks.py (None: no checks).
+    `describe`: also say what the change does (core/walkthrough.py). `reuse`: take over the review of a file that is the same
+    as in an earlier review. `client`: the model for the summary and the checks in words (default: the critic's model).
+    `mute`: (path, finding, its code line) -> why a finding is not to be shown, "" when it is."""
     s = get_settings()
     start = time.perf_counter()
     emit = emit or (lambda e: None)
@@ -344,6 +386,7 @@ def review_change(cs: ChangeSet, *, mode: str = "standard", static_only: bool = 
     notes = cross_file.describe_changes(cs.files, cs.read, cs.before)
 
     jobs: list[tuple[FileResult, FileJob]] = []
+    depends: dict[str, set[str]] = {}
     for c in cs.files:
         res = FileResult(path=c.path, old_path=c.old_path if c.old_path != c.path else "", status=c.status,
                          additions=c.additions, deletions=c.deletions)
@@ -365,8 +408,9 @@ def review_change(cs: ChangeSet, *, mode: str = "standard", static_only: bool = 
             fi = index.files.get(c.path)
             uses |= {m for i in (fi.imports if fi else []) if (m := index.module_file(i["module"], c.path, i.get("level", 0)))}
         elsewhere = "\n".join(f"- {p}: {t}" for p, t in notes.items() if p != c.path and (p in uses or p not in (index.files if index else {})))
-        jobs.append((res, FileJob(path=c.path, code=code, repo_dir=cs.root, mode=mode, static_only=static_only, partial=partial, rules=tuple(rules),
+        jobs.append((res, FileJob(path=c.path, code=code, repo_dir=cs.root, mode=mode, static_only=static_only, partial=partial, rules=tuple(rules_for(c.path) if rules_for else rules),
                                   change=context_for(c, code, elsewhere[:1200], whole_file))))
+        depends[c.path] = uses
         if partial:
             out.notes.append(f"{c.path}: only the part shown in the diff was reviewed (no static tools, tests or fixes), because the "
                              "full file is not available.")
@@ -392,7 +436,15 @@ def review_change(cs: ChangeSet, *, mode: str = "standard", static_only: bool = 
         began = time.perf_counter()
         emit({"type": "file", "path": res.path, "status": "start", "done": done, "total": total})
         try:
-            review = run_one(job, lambda e: emit({**e, "file": res.path}))
+            key = _reuse_key(job, depends.get(res.path, set()), cs) if reuse and s.review_cache else ""
+            known = cache.get_review(key) if key else None
+            if known:
+                review = Review.model_validate(known).model_copy(update={"cached": True, "tokens": 0, "cost_usd": 0.0, "seconds": 0.0})
+                out.reused += 1
+            else:
+                review = run_one(job, lambda e: emit({**e, "file": res.path}))
+                if key and not review.errors:
+                    cache.put_review(key, review.model_dump())
         except Cancelled:
             raise
         except Exception as e:                     # one file must not take the others with it
@@ -418,6 +470,10 @@ def review_change(cs: ChangeSet, *, mode: str = "standard", static_only: bool = 
     settle_across_files(out.files, located, index, notes)
     out.affected = add_located(out.files, located, changes, skip)
     emit({"type": "log", "tag": "cross-file", "level": "info", "msg": f"{len(located)} problem(s) between files"})
+    if mute:
+        for r in out.reviews:
+            _apply_mute(r, mute, cs)
+        out.affected = [r for r in out.affected if r.findings]
     hidden = 0
     for holder in out.files:
         if holder.review:
@@ -429,8 +485,21 @@ def review_change(cs: ChangeSet, *, mode: str = "standard", static_only: bool = 
         out.notes.append(f"{hidden} finding(s) of other severities are not shown.")
     verdicts = [gate.evaluate(r.findings, threshold, path=r.filename) for r in out.reviews]
     out.gate = gate.combine(verdicts) if verdicts else gate.evaluate([], threshold)
-    out.tokens = sum(r.tokens for r in out.reviews)
-    costs = [r.cost_usd for r in out.reviews]
+    asked: list[Any] = []
+
+    def ask() -> Any:
+        from core.llm import get_client
+        asked.append(client() if client else get_client("critic", mode))
+        return asked[-1]
+    model = None if static_only else ask
+    if describe:
+        out.walkthrough = walk.write(cs, index, model)
+    if builtin_checks is not None:
+        out.checks = [*pr_checks.built_in(cs, builtin_checks), *pr_checks.in_words(checks, cs, model)]
+        gate.add_checks(out.gate, [c.name for c in out.checks if c.blocks])
+    tokens, cost = _usage(asked)
+    out.tokens = sum(r.tokens for r in out.reviews) + tokens
+    costs = [*(r.cost_usd for r in out.reviews), cost]
     out.cost_usd = None if None in costs else round(sum(c for c in costs if c), 6)
     out.seconds = round(time.perf_counter() - start, 2)
     return out

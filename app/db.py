@@ -178,6 +178,29 @@ class DeliveryRow(Base):
     created: Mapped[float] = mapped_column(Float, default=time.time)
 
 
+class TeamMemoryRow(Base):
+    """A decision made in a pull request comment (app/team_memory.py)."""
+    __tablename__ = "team_memory"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    repo: Mapped[str] = mapped_column(String(200), index=True)
+    kind: Mapped[str] = mapped_column(String(20))                          # finding | rule | instruction
+    key: Mapped[str] = mapped_column(String(200))                          # fingerprint, rule id, or hash of the text
+    title: Mapped[str] = mapped_column(Text, default="")
+    note: Mapped[str] = mapped_column(Text, default="")
+    actor: Mapped[str] = mapped_column(String(80), default="")
+    source: Mapped[str] = mapped_column(String(300), default="")
+    created: Mapped[float] = mapped_column(Float, default=time.time)
+
+
+class PullStateRow(Base):
+    """Automatic reviews of a pull request can be paused."""
+    __tablename__ = "pull_state"
+    key: Mapped[str] = mapped_column(String(220), primary_key=True)        # owner/repo#number
+    paused: Mapped[bool] = mapped_column(Boolean, default=False)
+    actor: Mapped[str] = mapped_column(String(80), default="")
+    updated: Mapped[float] = mapped_column(Float, default=time.time)
+
+
 # ---------------- engine ----------------
 
 _engines: dict[str, Engine] = {}

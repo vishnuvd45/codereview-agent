@@ -142,7 +142,7 @@ def review_file(ctx: Context, path: str, mode: str = "standard") -> dict:
     repo = str(ctx.workdir) if p.is_relative_to(ctx.workdir) else str(p.parent)
     cfg = _config(change_source.safe_read(str(ctx.workdir), config_file.FILENAME) or "")
     review = run_static_review(name, code) if mode == "static" else \
-        run_review(name, code, repo_dir=repo, emit=ctx.emit, cancelled=ctx.cancelled, options=Options(mode=mode, rules=cfg.custom_rules))
+        run_review(name, code, repo_dir=repo, emit=ctx.emit, cancelled=ctx.cancelled, options=Options(mode=mode, rules=cfg.rules_for(name)))
     review, _ = only_severities(review, config_file.shown_severities(cfg.severity_threshold))
     verdict = gate.evaluate(review.findings, cfg.fail_on or get_settings().gate_severity, path=name)
     return _result("file", name, mode, [(review, code, str(p))], verdict, errors=review.errors)
@@ -151,7 +151,7 @@ def review_file(ctx: Context, path: str, mode: str = "standard") -> dict:
 def _review_changes(ctx: Context, cs: change_source.ChangeSet, mode: str, local: bool) -> dict:
     cfg = _config(cs.config_text)
     r = review_change(cs, mode="standard" if mode == "static" else mode, static_only=mode == "static", emit=ctx.emit, cancelled=ctx.cancelled,
-                      threshold=cfg.fail_on or None, ignore_patterns=cfg.ignore_patterns, rules=cfg.custom_rules,
+                      threshold=cfg.fail_on or None, ignore_patterns=cfg.ignore_patterns, rules_for=cfg.rules_for,
                       severities=config_file.shown_severities(cfg.severity_threshold))
     # fixes can be written only when the reviewed text is the file in the working folder
     files = [(x, cs.read(x.filename) or "", str(ctx.workdir / x.filename) if local else "") for x in r.reviews]

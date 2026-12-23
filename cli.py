@@ -1,11 +1,9 @@
-"""Review files from the terminal or in CI.
+"""Review files or changes from the terminal or in CI.
 
     python cli.py path/to/file.py
     python cli.py path/to/file.py --repo .            # add repository context
-    python cli.py a.py b.py --json                    # machine-readable output (a list when several files)
     python cli.py $(git diff --name-only main) --static-only --fail-on high   # CI quality gate, no model needed
-    python cli.py src/*.py --static-only --report sarif --output results.sarif  # upload to code scanning
-    python cli.py app.py --report pdf --output review.pdf                       # json | md | html | sarif | pdf
+    python cli.py app.py --report pdf --output review.pdf                     # json | md | html | sarif | pdf
 
 Review a change instead of whole files (core/pr_reviewer.py):
 
@@ -14,25 +12,69 @@ Review a change instead of whole files (core/pr_reviewer.py):
     python cli.py --diff HEAD~1                       # since a commit, tag or branch; also main...my-branch
     python cli.py --pr https://github.com/owner/repo/pull/123    # nothing is posted; private repositories: GITHUB_TOKEN
 
+Output and behaviour:
+
+    --format text|json|sarif|github     github = annotations in GitHub Actions
+    --severity critical,high            show only these
+    --fix                               write VERIFIED fixes into the files (a copy of each file is kept)
+    --watch                             review again whenever a file changes
+    --quiet                             print nothing but errors, for scripts
+    --config FILE                       settings; without it .codereview.yml of the repository is used
+
 Exit codes: 0 = quality gate passed, 1 = gate blocked (a VERIFIED finding at or above --fail-on),
-2 = bad input (file not found, not a git repository), 3 = model error. Unverified AI claims never fail the gate.
+2 = bad input (file not found, not a git repository), 3 = model error. With --quiet: 0 = clean, 1 = findings, 2 = any error.
+Unverified AI claims never fail the gate.
 """
+from __future__ import annotations
+
 import argparse
+import hashlib
 import json
+import os
 import sys
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from app.config import get_settings
-from core import gate
-from core.change_source import ChangeError, ChangeSet, from_git, from_pull_request
+from core import apply_fixes, config_file, gate
+from core.change_source import DIFF_ARGS, ChangeError, ChangeSet, from_git, from_pull_request, git
 from core.code_utils import is_reviewable
 from core.graph import Options, run_review, run_static_review
 from core.llm import LLMError
-from core.pr_reviewer import ChangeReview, review_change
+from core.models import Finding, Review
+from core.pr_reviewer import ChangeReview, only_severities, review_change
+from core.progress import Progress, remember
 from core.report import money
 
-C = {"critical": "\033[95m", "high": "\033[91m", "medium": "\033[93m", "low": "\033[96m", "info": "\033[37m",
-     "dim": "\033[2m", "b": "\033[1m", "x": "\033[0m"}
+COLOURS = {"critical": "\033[91m", "high": "\033[93m", "medium": "\033[94m", "low": "\033[90m", "info": "\033[90m",
+           "dim": "\033[2m", "b": "\033[1m", "x": "\033[0m", "minus": "\033[31m", "plus": "\033[32m", "ok": "\033[92m"}
+C = dict(COLOURS)
+
+
+def _set_colours() -> None:
+    """Colours on a terminal only: not in files and pipes, and not with NO_COLOR (https://no-color.org)."""
+    on = bool(os.getenv("FORCE_COLOR")) or (sys.stdout.isatty() and not os.getenv("NO_COLOR"))
+    if on and os.name == "nt":                     # older Windows consoles print the codes unless they are told to use them
+        try:
+            import ctypes
+            kernel = ctypes.windll.kernel32        # type: ignore[attr-defined]
+            kernel.SetConsoleMode(kernel.GetStdHandle(-11), 7)
+        except (AttributeError, OSError):
+            on = False
+    C.update(COLOURS if on else dict.fromkeys(COLOURS, ""))
+
+
+@dataclass
+class Choices:
+    """What the command line, the config file and the settings decided together."""
+    mode: str = "standard"
+    threshold: str = "high"
+    severities: tuple[str, ...] = gate.SEVERITIES
+    ignore: tuple[str, ...] = ()
+    rules: tuple[str, ...] = ()
+    notes: list[str] = field(default_factory=list)
 
 
 def _name(path: Path, repo: str | None) -> str:
@@ -41,7 +83,7 @@ def _name(path: Path, repo: str | None) -> str:
     return path.as_posix() if not repo else path.name
 
 
-def _print(review, code: str) -> None:
+def _print(review: Review, code: str) -> None:
     lines = code.split("\n")
     fixed = {x.finding_id: x for x in review.fixes}
     proven = [f for f in review.findings if f.status in gate.VERIFIED]
@@ -55,7 +97,7 @@ def _print(review, code: str) -> None:
         print(f"{C[f.severity]}{C['b']}[{f.severity.upper()}]{C['x']} {C['b']}{f.title}{C['x']}  "
               f"{C['dim']}{where} · {f.agent} · {f.status}{C['x']}")
         if f.diff and f.severity not in ("low", "info"):
-            colour = {"-": "\033[31m", "+": "\033[32m"}
+            colour = {"-": C["minus"], "+": C["plus"]}
             print("\n".join(f"    {colour.get(x[:1], C['dim'])}{x}{C['x']}" for x in f.diff.split("\n")))
         elif 0 < f.line <= len(lines) and lines[f.line - 1].strip():
             print(f"    {C['dim']}{lines[f.line - 1].strip()}{C['x']}")
@@ -129,6 +171,144 @@ def _print_change(r: ChangeReview) -> None:
           + (f" · {r.tokens} tokens · cost {money(r.cost_usd)}" if r.tokens else ""))
 
 
+def _print_verdict(verdict: dict) -> None:
+    print((C["critical"] if verdict["blocked"] else C["ok"]) + gate.describe(verdict) + C["x"])
+    for b in verdict["blocking"]:
+        print(f"  {b['severity']:<8} {b['path']}:{b['line']} {b['title']} ({b['status']}, {b['rule_id']})")
+
+
+# ---------------- settings ----------------
+
+def _severities(text: str) -> tuple[str, ...]:
+    chosen = [x.strip().lower() for x in text.split(",") if x.strip()]
+    wrong = [x for x in chosen if x not in gate.SEVERITIES]
+    if wrong or not chosen:
+        raise argparse.ArgumentTypeError(f"use a list of {', '.join(gate.SEVERITIES)}")
+    return tuple(s for s in gate.SEVERITIES if s in chosen)
+
+
+def _use_provider(name: str) -> None:
+    os.environ["LLM_PROVIDER"] = name
+    get_settings.cache_clear()
+
+
+def choose(args: argparse.Namespace, repo_config: str) -> Choices:
+    """Command line first, then the config file, then the settings. `repo_config`: the text of the repository's own
+    .codereview.yml, used when --config names no other file."""
+    named = args.config is not None
+    if named:
+        try:
+            text = Path(args.config).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as e:
+            raise config_file.ConfigError(f"cannot read {args.config}: {e}") from e
+    else:
+        text = repo_config
+    cfg = config_file.parse(text, args.config or config_file.FILENAME)
+    out = Choices(mode=args.mode or cfg.mode or "standard", ignore=cfg.ignore_patterns, rules=cfg.custom_rules,
+                  severities=args.severity or config_file.shown_severities(cfg.severity_threshold))
+    if cfg.llm_provider:
+        if named or cfg.llm_provider == "ollama":
+            _use_provider(cfg.llm_provider)
+        else:
+            out.notes.append(f"{config_file.FILENAME} asks for llm_provider: {cfg.llm_provider}. That is ignored, because it could send code away: "
+                             f"use --config {config_file.FILENAME} or set LLM_PROVIDER to allow it.")
+    filtered = bool(args.severity or cfg.severity_threshold)
+    out.threshold = args.fail_on or cfg.fail_on or (out.severities[-1] if args.quiet and filtered else get_settings().gate_severity)
+    if out.threshold not in gate.THRESHOLDS:
+        out.threshold = "high"
+    return out
+
+
+# ---------------- output formats ----------------
+
+def github_annotation(path: str, f: Finding) -> str:
+    """A workflow command: GitHub Actions shows it at the line of the pull request."""
+    level = "notice" if f.status not in gate.VERIFIED else {"critical": "error", "high": "error", "medium": "warning"}.get(f.severity, "notice")
+
+    def data(text: str) -> str:
+        return text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+    def prop(text: str) -> str:
+        return data(text).replace(":", "%3A").replace(",", "%2C")
+    proof = "" if f.status in gate.VERIFIED else " (not proven)"
+    return (f"::{level} file={prop(path)},line={f.line},endLine={f.end_line},title={prop(f'[{f.severity}] {f.title}{proof}')}::"
+            + data(f.message + (f"\nEvidence: {f.evidence}" if f.evidence else "")))
+
+
+def _write_report(args: argparse.Namespace, reviews: list[Review], change: str = "") -> None:
+    from core import report
+    out = Path(args.output or f"codereview-report.{args.report}")
+    out.write_bytes(report.render(args.report, [report.build(r, source="cli", change=change) for r in reviews]))
+    print(f"report written: {out}", file=sys.stderr)
+
+
+def _print_machine(args: argparse.Namespace, reviews: list[Review], data: dict, change: str = "") -> None:
+    """json, sarif or github on standard output."""
+    if args.format == "json":
+        print(json.dumps(data, indent=2))
+    elif args.format == "sarif":
+        from core import report
+        print(report.render("sarif", [report.build(r, source="cli", change=change) for r in reviews]).decode())
+    else:
+        for r in reviews:
+            for f in r.findings:
+                print(github_annotation(r.filename, f))
+
+
+# ---------------- fixes ----------------
+
+def _apply(files: list[tuple[Path, str, Review]]) -> None:
+    """--fix: writes the verified fixes. (path on disk, reviewed text, review) per file."""
+    written = 0
+    for path, code, review in files:
+        shown = {f.id for f in review.findings}
+        fixes = [x for x in review.fixes if x.finding_id in shown]
+        if not any(x.status == "verified" for x in fixes):
+            continue
+        try:
+            done = apply_fixes.write(str(path), code, fixes)
+        except apply_fixes.ApplyError as e:
+            print(f"--fix: {e}", file=sys.stderr)
+            continue
+        written += len(done.fixes)
+        if done.fixes:
+            print(f"--fix: {len(done.fixes)} verified fix(es) written to {path}. Copy of the old file: {done.backup}", file=sys.stderr)
+        for name in done.requires_env:
+            print(f"--fix: {path} now needs the environment variable {name}", file=sys.stderr)
+        for finding, why in done.skipped.items():
+            if not why.startswith("not verified"):
+                print(f"--fix: {finding} not written: {why}", file=sys.stderr)
+    print("--fix: " + ("Review again to check the result." if written else "no verified fix to write (ideas of the model are never written)."), file=sys.stderr)
+
+
+# ---------------- running ----------------
+
+class _Watcher:
+    """Shows a running review: a progress line on a terminal, one line per finished step elsewhere, nothing for machines."""
+
+    def __init__(self, args: argparse.Namespace, mode: str):
+        self.text = args.format == "text" and not args.quiet
+        self.bar = Progress(mode) if self.text and not args.static_only and sys.stderr.isatty() else None
+
+    def emit(self, e: dict) -> None:
+        if self.bar is not None:
+            self.bar.emit(e)
+            return
+        if not self.text:
+            return
+        where = f"{e['file']}: " if e.get("file") else ""
+        if e["type"] == "node" and e["status"] in ("done", "error", "skip"):
+            print(f"{C['dim']}  {where}{e['node']:<12} {e['status']:<6} {e.get('count') or e.get('note') or ''}{C['x']}")
+        elif e["type"] == "file" and e["status"] != "start":
+            print(f"{C['dim']}  [{e['done']}/{e['total']}] {e['path']} {e['status']} in {e['seconds']}s{C['x']}")
+        elif e["type"] == "log" and e.get("tag") in ("batch", "provider"):
+            print(f"{C['dim']}  {e['msg']}{C['x']}")
+
+    def close(self) -> None:
+        if self.bar is not None:
+            self.bar.close()
+
+
 def _change_source(args: argparse.Namespace) -> ChangeSet:
     cs = from_pull_request(args.pr) if args.pr else from_git(args.repo or ".", args.diff or "HEAD", args.staged)
     if args.files:                                 # only these files or folders of the change
@@ -137,52 +317,153 @@ def _change_source(args: argparse.Namespace) -> ChangeSet:
     return cs
 
 
-def _review_change(args: argparse.Namespace, threshold: str) -> int:
-    def emit(e: dict) -> None:
-        if args.json:
-            return
-        if e["type"] == "file" and e["status"] != "start":
-            print(f"{C['dim']}  [{e['done']}/{e['total']}] {e['path']} {e['status']} in {e['seconds']}s{C['x']}")
-        elif e["type"] == "node" and e["status"] in ("done", "error") and not args.static_only:
-            print(f"{C['dim']}      {e['file']}: {e['node']} {e['status']} {e.get('count') or ''}{C['x']}")
-        elif e["type"] == "log" and e.get("tag") == "batch":
-            print(f"{C['dim']}  {e['msg']}{C['x']}")
-    try:
-        with _change_source(args) as cs:
-            r = review_change(cs, mode=args.mode, static_only=args.static_only, emit=emit, threshold=threshold)
-    except ChangeError as e:
-        print(str(e), file=sys.stderr)
-        return 2
-    if args.report:
-        _write_report(args, r.reviews, change=r.label)
-    if args.json:
-        print(json.dumps(r.model_dump(), indent=2))
-    elif not r.files:
-        print(f"No changes: {r.label}")
-        for note in r.notes:
-            print(f"Note: {note}")
-    else:
-        _print_change(r)
-        _print_verdict(r.gate)
-    if any(f.error for f in r.files) and not any(f.review for f in r.files):
+def _review_change(args: argparse.Namespace) -> int:
+    with _change_source(args) as cs:
+        ch = choose(args, cs.config_text)
+        show = _Watcher(args, ch.mode)
+        try:
+            r = review_change(cs, mode=ch.mode, static_only=args.static_only, emit=show.emit, threshold=ch.threshold, ignore_patterns=ch.ignore,
+                              rules=ch.rules, severities=ch.severities)
+        finally:
+            show.close()
+        r.notes += ch.notes
+        for f in r.files:
+            if f.review and not f.review.cached and not args.static_only:
+                remember(ch.mode, f.review.seconds)
+        if args.report:
+            _write_report(args, r.reviews, change=r.label)
+        if args.format != "text":
+            _print_machine(args, r.reviews, r.model_dump(), r.label)
+        elif not args.quiet:
+            if r.files:
+                _print_change(r)
+                _print_verdict(r.gate)
+            else:
+                print("\n".join([f"No changes: {r.label}", *(f"Note: {n}" for n in r.notes)]))
+        if args.fix:
+            _apply([(Path(cs.root or ".") / x.filename, cs.read(x.filename) or "", x) for x in r.reviews if x.fixes])
+    failed = [f for f in r.files if f.error]
+    if args.quiet:
+        for f in failed:
+            print(f"{f.path}: {f.error}", file=sys.stderr)
+    if failed and (args.quiet or not any(f.review for f in r.files)):
         return 3
     return 1 if r.gate["blocked"] else 0
 
 
-def _write_report(args: argparse.Namespace, reviews: list, change: str = "") -> None:
-    from core import report
-    out = Path(args.output or f"codereview-report.{args.report}")
-    out.write_bytes(report.render(args.report, [report.build(r, source="cli", change=change) for r in reviews]))
-    print(f"report written: {out}", file=sys.stderr)
+def _files_to_review(args: argparse.Namespace) -> list[Path] | None:
+    """The files that can be reviewed; None when that is an error (already explained)."""
+    paths = [Path(f) for f in args.files]
+    missing = [p for p in paths if not p.is_file()]
+    if len(paths) == 1 and missing:
+        print(f"File not found: {paths[0]}", file=sys.stderr)
+        return None
+    if missing and len(missing) == len(paths):   # nothing was reviewed, so nothing may "pass"
+        print("None of these files exist: " + ", ".join(map(str, missing)) + "\nUsage: python cli.py path/to/file.py --mode standard",
+              file=sys.stderr)
+        return None
+    paths = [p for p in paths if p.is_file() and is_reviewable(p.name)]
+    for p in missing:
+        print(f"skipped (not found): {p}", file=sys.stderr)
+    empty = [p for p in paths if not p.read_text(encoding="utf-8", errors="replace").strip()]
+    if empty and len(args.files) == 1:   # an empty file must not "pass" the gate (laptop: Notepad saved 0 characters)
+        print(f"File is empty: {empty[0]} (nothing to review; save the code into it first)", file=sys.stderr)
+        return None
+    for p in empty:
+        print(f"skipped (empty): {p}", file=sys.stderr)
+    paths = [p for p in paths if p not in empty]
+    if not paths:
+        print("Nothing to review: no supported source file in the list.", file=sys.stderr)
+    return paths
 
 
-def _print_verdict(verdict: dict) -> None:
-    print(("\033[91m" if verdict["blocked"] else "\033[92m") + gate.describe(verdict) + C["x"])
-    for b in verdict["blocking"]:
-        print(f"  {b['severity']:<8} {b['path']}:{b['line']} {b['title']} ({b['status']}, {b['rule_id']})")
+def _review_files(args: argparse.Namespace) -> int:
+    paths = _files_to_review(args)
+    if paths is None:
+        return 2
+    own = Path(args.repo or ".") / config_file.FILENAME
+    ch = choose(args, own.read_text(encoding="utf-8", errors="replace") if args.config is None and own.is_file() else "")
+    for note in ch.notes:
+        print(f"Note: {note}", file=sys.stderr)
+    done: list[tuple[Path, str, Review]] = []
+    results = []
+    for path in paths:
+        code = path.read_text(encoding="utf-8", errors="replace")
+        name = _name(path, args.repo)
+        show = _Watcher(args, ch.mode)
+        try:
+            review = run_static_review(name, code) if args.static_only else \
+                run_review(name, code, repo_dir=args.repo, emit=show.emit, options=Options(mode=ch.mode, rules=ch.rules))
+        except LLMError as e:
+            show.close()
+            print(f"LLM error: {e}", file=sys.stderr)
+            return 3
+        finally:
+            show.close()
+        if not args.static_only and not review.cached:
+            remember(ch.mode, review.seconds)
+        review, hidden = only_severities(review, ch.severities)
+        done.append((path, code, review))
+        results.append(gate.evaluate(review.findings, ch.threshold, path=name))
+        if args.format == "text" and not args.quiet:
+            _print(review, code)
+            if hidden:
+                print(f"{C['dim']}{hidden} finding(s) of other severities are not shown.{C['x']}")
+
+    reviews = [r for _, _, r in done]
+    verdict = gate.combine(results) if results else gate.evaluate([], ch.threshold)
+    if args.report:
+        _write_report(args, reviews)
+    if args.format != "text":
+        data = [r.model_dump() for r in reviews]
+        _print_machine(args, reviews, data[0] if len(data) == 1 and len(args.files) == 1 else {"reviews": data, "gate": verdict})
+    elif not args.quiet:
+        _print_verdict(verdict)
+    if args.fix:
+        _apply(done)
+    return 1 if verdict["blocked"] else 0
 
 
-def main(argv: list[str] | None = None) -> int:
+def _state(args: argparse.Namespace) -> str:
+    """Changes when something changed that --watch should review again."""
+    if args.diff or args.staged:
+        text = git(args.repo or ".", *DIFF_ARGS, *(["--cached"] if args.staged else []), args.diff or "HEAD", "--")
+        return hashlib.sha256(text.encode()).hexdigest()
+    out = []
+    for f in args.files:
+        try:
+            st = Path(f).stat()
+            out.append(f"{f}:{st.st_mtime_ns}:{st.st_size}")
+        except OSError:
+            out.append(f"{f}:missing")
+    return "|".join(out)
+
+
+def watch(run: Callable[[], int], state: Callable[[], str], pause: float = 1.0, rounds: int | None = None) -> int:
+    """Runs a review now and after every change until Ctrl+C. A change counts when it has settled: editors write in steps."""
+    code, last = 0, None
+    try:
+        while rounds is None or rounds > 0:
+            now = state()
+            if now != last:
+                while True:
+                    time.sleep(min(0.3, pause))
+                    if (settled := state()) == now:
+                        break
+                    now = settled
+                code = run()
+                if last is None and code == 2:     # a typing mistake in the command: watching it does not help
+                    return code
+                last = state()                     # after the run: --fix changes the files itself
+                rounds = None if rounds is None else rounds - 1
+                print(f"{C['dim']}Waiting for changes (Ctrl+C stops) ...{C['x']}", file=sys.stderr)
+            time.sleep(pause)
+    except KeyboardInterrupt:
+        print("stopped", file=sys.stderr)
+    return code
+
+
+def _parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="Multi-agent code review")
     ap.add_argument("files", nargs="*", help="files to review (unsupported or missing files are skipped in CI mode); "
                                              "with --diff or --pr: only these files or folders of the change")
@@ -191,82 +472,68 @@ def main(argv: list[str] | None = None) -> int:
                     help="review what changed since REV (default HEAD: everything not committed); also main...branch")
     ap.add_argument("--staged", action="store_true", help="with --diff: only staged changes")
     ap.add_argument("--pr", metavar="URL", help="review a GitHub pull request (nothing is posted to GitHub)")
-    ap.add_argument("--json", action="store_true", help="print the review(s) as JSON")
-    ap.add_argument("--mode", choices=["fast", "standard", "deep"], default="standard")
+    ap.add_argument("--mode", choices=["fast", "standard", "deep"], help="default: standard, or `mode` of the config file")
     ap.add_argument("--static-only", action="store_true",
                     help="deterministic tools only (static analysis + code quality), no model calls")
+    ap.add_argument("--format", choices=["text", "json", "sarif", "github"], default="text", help="what is printed (github: Actions annotations)")
+    ap.add_argument("--json", action="store_const", const="json", dest="format", help="same as --format json")
+    ap.add_argument("--severity", type=_severities, metavar="LIST", help="show only these, for example critical,high")
     ap.add_argument("--fail-on", choices=gate.THRESHOLDS, default=None,
                     help="exit 1 when a VERIFIED finding has at least this severity (default: GATE_SEVERITY, high)")
+    ap.add_argument("--fix", action="store_true", help="write verified fixes into the reviewed files (a copy of each file is kept)")
+    ap.add_argument("--watch", action="store_true", help="review again whenever a reviewed file changes; Ctrl+C stops")
+    ap.add_argument("--quiet", action="store_true", help="print only errors; exit code 0 = clean, 1 = findings, 2 = error")
+    ap.add_argument("--config", metavar="FILE", help=f"settings file (default: {config_file.FILENAME} of the repository)")
     ap.add_argument("--report", choices=["json", "md", "html", "sarif", "pdf"],
                     help="also write a report in this format (one report for all files)")
     ap.add_argument("--output", help="report file (default: codereview-report.<format>)")
-    args = ap.parse_args(argv)
-    threshold = args.fail_on or get_settings().gate_severity
-    if threshold not in gate.THRESHOLDS:
-        threshold = "high"
+    return ap
 
+
+def _mistake(args: argparse.Namespace) -> str:
+    """Why these options do not go together, or ""."""
+    change = bool(args.pr or args.diff or args.staged)
     if args.pr and (args.diff or args.staged):
-        print("use --pr or --diff, not both", file=sys.stderr)
-        return 2
-    if args.pr or args.diff or args.staged:
-        return _review_change(args, threshold)
-    if not args.files:
-        print("Nothing to review. Usage: python cli.py path/to/file.py, or python cli.py --diff", file=sys.stderr)
-        return 2
-    paths = [Path(f) for f in args.files]
-    missing = [p for p in paths if not p.is_file()]
-    if len(paths) == 1 and missing:
-        print(f"File not found: {paths[0]}", file=sys.stderr)
-        return 2
-    if missing and len(missing) == len(paths):   # nothing was reviewed, so nothing may "pass"
-        print("None of these files exist: " + ", ".join(map(str, missing)) + "\nUsage: python cli.py path/to/file.py --mode standard",
-              file=sys.stderr)
-        return 2
-    paths = [p for p in paths if p.is_file() and is_reviewable(p.name)]
-    for p in missing:
-        print(f"skipped (not found): {p}", file=sys.stderr)
-    empty = [p for p in paths if not p.read_text(encoding="utf-8", errors="replace").strip()]
-    if empty and len(args.files) == 1:   # an empty file must not "pass" the gate (laptop: Notepad saved 0 characters)
-        print(f"File is empty: {empty[0]} (nothing to review; save the code into it first)", file=sys.stderr)
-        return 2
-    for p in empty:
-        print(f"skipped (empty): {p}", file=sys.stderr)
-    paths = [p for p in paths if p not in empty]
+        return "use --pr or --diff, not both"
+    if not args.files and not change:
+        return "Nothing to review. Usage: python cli.py path/to/file.py, or python cli.py --diff"
+    if args.fix and (args.pr or args.staged or ".." in (args.diff or "")):
+        return "--fix changes files on disk, so it works with file names and with --diff (not with --pr, --staged or a range)"
+    if args.fix and args.static_only:
+        return "--fix needs the agents that make and check fixes: leave --static-only out"
+    if args.watch and (args.pr or ".." in (args.diff or "")):
+        return "--watch works with file names and with --diff"
+    return ""
 
-    def emit(e):
-        if args.json:
-            return
-        if e["type"] == "node" and e["status"] in ("done", "error", "skip"):
-            extra = e.get("count") or e.get("note") or ""
-            print(f"{C['dim']}  {e['node']:<12} {e['status']:<6} {extra}{C['x']}")
 
-    if not paths:
-        print("Nothing to review: no supported source file in the list.", file=sys.stderr)
-    reviews, results = [], []
-    for path in paths:
-        code = path.read_text(encoding="utf-8", errors="replace")
-        name = _name(path, args.repo)
+def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):        # a character the console cannot show must not end the review
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
+    args = _parser().parse_args(argv)
+    _set_colours()
+    if (why := _mistake(args)):
+        print(why, file=sys.stderr)
+        return 2
+
+    def run() -> int:
         try:
-            review = run_static_review(name, code) if args.static_only else \
-                run_review(name, code, repo_dir=args.repo, emit=emit, options=Options(mode=args.mode))
-        except LLMError as e:
-            print(f"LLM error: {e}", file=sys.stderr)
-            return 3
-        reviews.append(review)
-        results.append(gate.evaluate(review.findings, threshold, path=name))
-        if not args.json:
-            _print(review, code)
-
-    verdict = gate.combine(results) if results else gate.evaluate([], threshold)
-    if args.report:
-        _write_report(args, reviews)
-    if args.json:
-        data = [r.model_dump() for r in reviews]
-        print(json.dumps(data[0] if len(data) == 1 and len(args.files) == 1 else
-                         {"reviews": data, "gate": verdict}, indent=2))
-    else:
-        _print_verdict(verdict)
-    return 1 if verdict["blocked"] else 0
+            code = _review_change(args) if args.pr or args.diff or args.staged else _review_files(args)
+        except (ChangeError, config_file.ConfigError) as e:
+            print(str(e), file=sys.stderr)
+            return 2
+        return 2 if args.quiet and code == 3 else code
+    if args.watch:
+        try:
+            return watch(run, lambda: _state(args))
+        except ChangeError as e:
+            print(str(e), file=sys.stderr)
+            return 2
+    try:
+        return run()
+    except KeyboardInterrupt:
+        print("stopped", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

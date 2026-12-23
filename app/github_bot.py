@@ -29,7 +29,7 @@ from github.GithubException import GithubException
 
 from app.config import get_settings
 from app.pr_queue import PullJob, PullQueue
-from core import change_source, gate, sandbox
+from core import change_source, config_file, gate, sandbox
 from core.change_source import ChangeError, ChangeSet
 from core.diff_parser import FileChange, parse_diff
 from core.diff_utils import added_lines, commentable_lines
@@ -301,6 +301,15 @@ def load_change(repo: Repository, pr: PullRequest, token: str, folder: str,
     return change_source.from_files([_file_change(f) for f in pr.get_files()], folder, label, title=title)
 
 
+def repo_settings(cs: ChangeSet) -> tuple[config_file.ReviewConfig, list[str]]:
+    """.codereview.yml from the base commit (a pull request cannot loosen the rules it is reviewed by), and what is wrong with
+    it. `llm_provider` is not followed: where code is sent is decided by whoever runs the server."""
+    try:
+        return config_file.parse(cs.config_text), []
+    except config_file.ConfigError as e:
+        return config_file.ReviewConfig(), [f"The settings of this repository were not used: {e}"]
+
+
 def tests_allowed() -> bool:
     """Generated tests run the code of the pull request. SANDBOX_MODE=local is meant for your own files, and here it would
     also run next to the App's private key, so it needs a second, explicit yes."""
@@ -310,7 +319,8 @@ def tests_allowed() -> bool:
 def _queue_review(job: FileJob, source: str, cancelled: Callable[[], bool]) -> tuple[str, Review | None]:
     from app.runs import manager
     s = get_settings()
-    run = manager.start(job.path, job.code, job.repo_dir, s.review_mode, source=source, change=job.change, use_tests=tests_allowed())
+    run = manager.start(job.path, job.code, job.repo_dir, job.mode, source=source, change=job.change, use_tests=tests_allowed(),
+                        rules=job.rules)
     end = time.time() + s.pr_review_timeout
     while True:
         status, data = manager.wait(run.id, timeout=min(1.0, max(0.0, end - time.time())))
@@ -351,7 +361,11 @@ def run_pr_review(repo: Repository, pr: PullRequest, token: str, fetch: Callable
             cs = load_change(repo, pr, token, tmp, fetch)
             handle = check or start_check(repo, sha)
             log.info("Reviewing %s#%d @%s (%d files)", name, pr.number, sha[:7], len(cs.files))
-            change = review_change(cs, mode=s.review_mode, review_file=one, cancelled=cancelled, threshold=s.gate_severity)
+            cfg, problem = repo_settings(cs)
+            change = review_change(cs, mode=cfg.mode or s.review_mode, review_file=one, cancelled=cancelled, threshold=cfg.fail_on or s.gate_severity,
+                                   ignore_patterns=cfg.ignore_patterns, rules=cfg.custom_rules,
+                                   severities=config_file.shown_severities(cfg.severity_threshold))
+            change.notes += problem
             code = {f.path: cs.read(f.path) or "" for f in change.files if f.review}
     except Cancelled:
         close_check(repo, handle, "cancelled", "Stopped: a newer commit was pushed")

@@ -74,6 +74,7 @@ class Options:
     use_critic: bool = True
     use_fixes: bool = True   # standard/deep: patch verified findings and validate the patch (core/fixes.py)
     use_static: bool = True  # deterministic tools + code quality agent (benchmark ablation: False)
+    rules: tuple[str, ...] = ()  # the project's own rules in words (.codereview.yml), told to the bug, security and critic agents
     use_verifier: bool = True  # evidence checks, restore and protect (benchmark ablation: False = raw AI findings)
 
 
@@ -305,9 +306,10 @@ def make_specialist(kind: str) -> Callable[[State, RunnableConfig], dict]:
             if kind not in state.get("selected", []):
                 return {"_status": "skip", "_note": "not needed for this file (supervisor)"}
             combined = rt.options.mode == "fast" and kind == "bug"
-            p = (prompts.single_agent_prompt(state["filename"], state["language"], state["code"], state.get("change")) if combined else
+            p = (prompts.single_agent_prompt(state["filename"], state["language"], state["code"], state.get("change"), rt.options.rules) if combined else
                  prompts.specialist_prompt(kind, state["filename"], state["language"], state["code"],
-                                           state.get("plan"), state.get("context"), state.get("change")))
+                                           state.get("plan"), state.get("context"), state.get("change"),
+                                           rt.options.rules if kind != "performance" else ()))
             cl = rt.client("single" if combined else kind)
             res = cl.generate(p, SpecialistResult)
             found = clean_findings(res.findings, state["code"], agent="Reviewer" if combined else name)
@@ -481,7 +483,7 @@ def critic_node(state: State, config: RunnableConfig) -> dict:
                     "_note": "every AI finding is supported by the code: nothing for the critic to remove"}
         cl = rt.client("critic")
         res = cl.generate(prompts.critic_prompt(filename, state["language"], code, raw, tests, "", state.get("sandbox_mode", "off"),
-                                                facts), CriticResult)
+                                                facts, rt.options.rules), CriticResult)
         kept_by_critic = verify.disown(clean_findings(res.kept, code))
         if verifying:
             own = verify.not_reported(kept_by_critic, raw, facts, tests)

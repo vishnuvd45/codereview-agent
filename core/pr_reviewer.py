@@ -86,6 +86,7 @@ class FileJob(BaseModel):
     change: ChangeContext | None = None
     mode: str = "standard"
     static_only: bool = False
+    rules: tuple[str, ...] = ()                    # the project's own rules (.codereview.yml)
     partial: bool = False                          # only the part of the file that the diff shows is known
 
 
@@ -97,7 +98,9 @@ def review_here(job: FileJob, emit: Emit, cancelled: Callable[[], bool] | None =
     if job.static_only:
         return run_static_review(job.path, job.code)
     # half a file cannot be linted, tested or patched: the tools would report the missing half
-    options = Options(mode=job.mode, use_static=False, use_tests=False, use_fixes=False, use_rag=False) if job.partial else Options(mode=job.mode)
+    options = Options(mode=job.mode, rules=job.rules)
+    if job.partial:
+        options.use_static = options.use_tests = options.use_fixes = options.use_rag = False
     return run_review(job.path, job.code, repo_dir=job.repo_dir, emit=emit, cancelled=cancelled, options=options, change=job.change)
 
 
@@ -188,6 +191,16 @@ def keep_changed(review: Review, change: FileChange, context: ChangeContext, cod
     return review.model_copy(update={
         "findings": kept, "fixes": [x for x in review.fixes if x.finding_id in ids], "risk": policy.overall_risk(kept),
         "summary": verify.summarize(kept, 0, review.tests), "counts": {**review.counts, "final": len(kept), "outside_change": left_out}}), left_out
+
+
+def only_severities(review: Review, severities: Sequence[str]) -> tuple[Review, int]:
+    """The review with only these severities, and how many findings that leaves out."""
+    kept = [f for f in review.findings if f.severity in severities]
+    if len(kept) == len(review.findings):
+        return review, 0
+    ids = {f.id for f in kept}
+    return review.model_copy(update={"findings": kept, "fixes": [x for x in review.fixes if x.finding_id in ids], "risk": policy.overall_risk(kept),
+                                     "summary": verify.summarize(kept, 0, review.tests)}), len(review.findings) - len(kept)
 
 
 NAMES = re.compile(r"[`'\"]([A-Za-z_]\w*)(?:\(\))?[`'\"]|\b([A-Za-z_]\w*_\w+|[a-z]+[A-Z]\w*)\b")
@@ -306,11 +319,13 @@ def batch_size() -> int:
 
 def review_change(cs: ChangeSet, *, mode: str = "standard", static_only: bool = False, emit: Emit | None = None,
                   cancelled: Callable[[], bool] | None = None, review_file: ReviewFile | None = None, threshold: str | None = None,
-                  max_files: int | None = None, scope: str | None = None, ignore_patterns: Sequence[str] = ()) -> ChangeReview:
+                  max_files: int | None = None, scope: str | None = None, ignore_patterns: Sequence[str] = (),
+                  rules: Sequence[str] = (), severities: Sequence[str] = gate.SEVERITIES) -> ChangeReview:
     """Reviews every changed file and the effects between files.
 
     `review_file`: how one file is reviewed (default: here; the GitHub App uses the job queue). `max_files`: files that get
-    the AI agents (default MAX_PR_FILES). `scope`: "changed" or "file" (default PR_REVIEW_SCOPE)."""
+    the AI agents (default MAX_PR_FILES). `scope`: "changed" or "file" (default PR_REVIEW_SCOPE). `ignore_patterns` and
+    `rules`: from .codereview.yml or the command line; `severities`: which findings are shown and count for the gate."""
     s = get_settings()
     start = time.perf_counter()
     emit = emit or (lambda e: None)
@@ -319,7 +334,7 @@ def review_change(cs: ChangeSet, *, mode: str = "standard", static_only: bool = 
     threshold = threshold or s.gate_severity
     whole_file = (scope or s.pr_review_scope) == "file"
     limit = s.max_pr_files if max_files is None else max_files
-    rules = ignore.IgnoreRules(cs.ignore_text, ignore_patterns)
+    skip = ignore.IgnoreRules(cs.ignore_text, ignore_patterns)
     out = ChangeReview(id=uuid.uuid4().hex[:12], label=cs.label, url=cs.url, title=cs.title, base=cs.base, head=cs.head,
                        mode="static" if static_only else mode, notes=list(cs.notes))
     changes = {c.path: c for c in cs.files}
@@ -334,7 +349,7 @@ def review_change(cs: ChangeSet, *, mode: str = "standard", static_only: bool = 
                          additions=c.additions, deletions=c.deletions)
         out.files.append(res)
         code = cs.read(c.path) if c.status not in ("deleted", "unmerged") and not c.binary else None
-        res.skipped = why_skipped(c, rules, code)
+        res.skipped = why_skipped(c, skip, code)
         if res.skipped:
             continue
         partial = code is None
@@ -350,7 +365,7 @@ def review_change(cs: ChangeSet, *, mode: str = "standard", static_only: bool = 
             fi = index.files.get(c.path)
             uses |= {m for i in (fi.imports if fi else []) if (m := index.module_file(i["module"], c.path, i.get("level", 0)))}
         elsewhere = "\n".join(f"- {p}: {t}" for p, t in notes.items() if p != c.path and (p in uses or p not in (index.files if index else {})))
-        jobs.append((res, FileJob(path=c.path, code=code, repo_dir=cs.root, mode=mode, static_only=static_only, partial=partial,
+        jobs.append((res, FileJob(path=c.path, code=code, repo_dir=cs.root, mode=mode, static_only=static_only, partial=partial, rules=tuple(rules),
                                   change=context_for(c, code, elsewhere[:1200], whole_file))))
         if partial:
             out.notes.append(f"{c.path}: only the part shown in the diff was reviewed (no static tools, tests or fixes), because the "
@@ -401,8 +416,17 @@ def review_change(cs: ChangeSet, *, mode: str = "standard", static_only: bool = 
 
     located = cross_file.check(cs.files, cs.read, cs.before, index, dependency_files(cs.root) if cs.root else {})
     settle_across_files(out.files, located, index, notes)
-    out.affected = add_located(out.files, located, changes, rules)
+    out.affected = add_located(out.files, located, changes, skip)
     emit({"type": "log", "tag": "cross-file", "level": "info", "msg": f"{len(located)} problem(s) between files"})
+    hidden = 0
+    for holder in out.files:
+        if holder.review:
+            holder.review, n_hidden = only_severities(holder.review, severities)
+            hidden += n_hidden
+    affected = [only_severities(r, severities) for r in out.affected]
+    out.affected, hidden = [r for r, _ in affected if r.findings], hidden + sum(n for _, n in affected)
+    if hidden:
+        out.notes.append(f"{hidden} finding(s) of other severities are not shown.")
     verdicts = [gate.evaluate(r.findings, threshold, path=r.filename) for r in out.reviews]
     out.gate = gate.combine(verdicts) if verdicts else gate.evaluate([], threshold)
     out.tokens = sum(r.tokens for r in out.reviews)

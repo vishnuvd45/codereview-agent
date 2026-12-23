@@ -18,13 +18,13 @@ from pathlib import Path
 from typing import Any
 
 from app.config import get_settings
-from core import apply_fixes, change_source, gate, repo_index
+from core import apply_fixes, change_source, config_file, gate, repo_index
 from core.change_source import ChangeError
 from core.code_utils import is_reviewable
 from core.graph import Options, run_review, run_static_review
 from core.llm import LLMError
 from core.models import Fix, Review
-from core.pr_reviewer import review_change
+from core.pr_reviewer import only_severities, review_change
 
 MODES = ("fast", "standard", "deep", "static")
 MAX_DIFF_CHARS = 2_000_000
@@ -121,6 +121,13 @@ def _mode(mode: str) -> str:
     return mode
 
 
+def _config(text: str) -> config_file.ReviewConfig:
+    try:
+        return config_file.parse(text)
+    except config_file.ConfigError as e:
+        raise ToolError(str(e)) from e
+
+
 def review_file(ctx: Context, path: str, mode: str = "standard") -> dict:
     _mode(mode)
     p = ctx.inside(path)
@@ -133,14 +140,19 @@ def review_file(ctx: Context, path: str, mode: str = "standard") -> dict:
         raise ToolError(f"{path} is empty, too large or not text")
     name = p.relative_to(ctx.workdir).as_posix() if p.is_relative_to(ctx.workdir) else p.name
     repo = str(ctx.workdir) if p.is_relative_to(ctx.workdir) else str(p.parent)
+    cfg = _config(change_source.safe_read(str(ctx.workdir), config_file.FILENAME) or "")
     review = run_static_review(name, code) if mode == "static" else \
-        run_review(name, code, repo_dir=repo, emit=ctx.emit, cancelled=ctx.cancelled, options=Options(mode=mode))
-    verdict = gate.evaluate(review.findings, get_settings().gate_severity, path=name)
+        run_review(name, code, repo_dir=repo, emit=ctx.emit, cancelled=ctx.cancelled, options=Options(mode=mode, rules=cfg.custom_rules))
+    review, _ = only_severities(review, config_file.shown_severities(cfg.severity_threshold))
+    verdict = gate.evaluate(review.findings, cfg.fail_on or get_settings().gate_severity, path=name)
     return _result("file", name, mode, [(review, code, str(p))], verdict, errors=review.errors)
 
 
 def _review_changes(ctx: Context, cs: change_source.ChangeSet, mode: str, local: bool) -> dict:
-    r = review_change(cs, mode="standard" if mode == "static" else mode, static_only=mode == "static", emit=ctx.emit, cancelled=ctx.cancelled)
+    cfg = _config(cs.config_text)
+    r = review_change(cs, mode="standard" if mode == "static" else mode, static_only=mode == "static", emit=ctx.emit, cancelled=ctx.cancelled,
+                      threshold=cfg.fail_on or None, ignore_patterns=cfg.ignore_patterns, rules=cfg.custom_rules,
+                      severities=config_file.shown_severities(cfg.severity_threshold))
     # fixes can be written only when the reviewed text is the file in the working folder
     files = [(x, cs.read(x.filename) or "", str(ctx.workdir / x.filename) if local else "") for x in r.reviews]
     skipped = {f.path: f.skipped for f in r.files if f.skipped}

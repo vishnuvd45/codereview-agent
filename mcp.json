@@ -1,0 +1,16 @@
+{
+  "name": "codereview-agent",
+  "description": "Code review with proof: static tools, AI agents, sandboxed tests and verified fixes. Local with Ollama.",
+  "version": "2.0.0",
+  "transports": ["stdio", "streamable-http", "sse"],
+  "tools": ["review_file", "review_diff", "review_pr", "get_findings", "apply_fix"],
+  "mcpServers": {
+    "codereview-agent": {
+      "command": "python",
+      "args": ["-P", "-m", "mcp_server"],
+      "env": {
+        "OLLAMA_BASE_URL": "http://localhost:11434"
+      }
+    }
+  }
+}

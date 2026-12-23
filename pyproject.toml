@@ -1,3 +1,35 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+# For `pip install -e .` in a clone (adds the commands codereview-agent and codereview-mcp). The program reads web/, migrations/
+# and sandbox/ from the clone, so a plain wheel would not be complete; it is not published on PyPI.
+[project]
+name = "codereview-agent"
+version = "2.0.0"
+description = "Multi-agent code review with evidence-checked findings, sandboxed tests and verified fixes. Runs locally with Ollama."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+dynamic = ["dependencies"]
+
+[project.optional-dependencies]
+# the MCP server needs nothing beyond the standard dependencies; the extra exists so that the usual install command works
+mcp = []
+
+[project.scripts]
+codereview-agent = "cli:main"
+codereview-mcp = "mcp_server.__main__:main"
+
+[tool.setuptools]
+py-modules = ["cli"]
+
+[tool.setuptools.packages.find]
+include = ["app*", "core*", "mcp_server*"]
+
+[tool.setuptools.dynamic]
+dependencies = { file = ["requirements.txt"] }
+
 [tool.ruff]
 line-length = 120
 target-version = "py311"

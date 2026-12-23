@@ -11,3 +11,6 @@ evals/results/*
 evals/candidates/
 deploy/full.env
 backups/
+*.egg-info/
+build/
+dist/

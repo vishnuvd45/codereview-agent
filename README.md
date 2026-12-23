@@ -16,7 +16,7 @@ Free by default (local models); larger GPUs, your own model server and 14 hosted
 > **Validation status in one line:** the full pipeline has run end to end on the target laptop with real Qwen2.5-Coder
 > models and the Docker sandbox (10 recorded reviews, [results below](#real-reviews-on-the-laptop)); the test suite is
 > green on Windows and in CI; the deterministic layer has benchmark numbers; **the per-model benchmark (1.5B / 3B / 7B /
-> routed on the 64 labelled cases) has not been run yet**; one [preliminary run](docs/BENCHMARK_BASELINE.md) of a 70B model on 12 cases exists. The exact split is in
+> routed on the 64 labelled cases) has not been run yet**; [preliminary runs](docs/BENCHMARK_BASELINE.md) of 14B, 32B and 70B models on 12 cases exist. The exact split is in
 > [docs/VALIDATION_STATUS.md](docs/VALIDATION_STATUS.md).
 
 ---

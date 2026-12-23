@@ -160,15 +160,24 @@ powershell -ExecutionPolicy Bypass -File scripts\benchmark.ps1
 Each run writes `evals\results\<date>.md` (tables + hardware + tool versions) and `.json` (every case). Paste the
 tables here with the date and machine line. Also re-run the 132-line file in standard mode and add a row to table A.
 
-## First model on the labelled cases (cloud GPU, 2026-12-23, preliminary)
+## First models on the labelled cases (cloud GPU, 2026-12-23, preliminary)
 
-Reported by the user: NVIDIA A100 80 GB, standard mode, suite v1 (12 files, 33 problems, 2 traps), generated tests off (`SANDBOX_MODE=off`), file `20261223-0704`.
+Reported by the user from three runs on one NVIDIA A100 80 GB: standard mode, suite v1 (12 files, 33 problems, 2 traps, 3 clean files), one model for
+every agent, generated tests off (`SANDBOX_MODE=off`). Result files `20261223-0704`, `-0732` and `-0740`.
 
-| Run | Recall | Precision | F1 | Hallucinations | Comments on clean files | Verified patches | Avg s per file | Tokens/s | Peak VRAM |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| llama3.3:70b, every agent | 97% | 79% | 0.87 | 0 | 7 | 48% | 82.8 | 13.0 | 43.5 GB |
-| static tools alone, same machine | 79% | 84% | 0.81 | 0 | 1 | 27% | 0.3 | - | - |
+| Run | Recall | Precision | F1 | Hallucinations | Comments on clean files | Verified patches | Avg s per file | P50 s | Tokens/s | Peak VRAM |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| qwen2.5-coder:14b | 100% | 87% | 0.93 | 0 | 2 | 32% | 20.9 | 16.5 | 49.8 | 30.7 GB * |
+| qwen2.5-coder:32b | 97% | 85% | 0.90 | 0 | 3 | 40% | 105.3 | 39.0 | 24.7 | 21.5 GB |
+| llama3.3:70b | 97% | 79% | 0.87 | 0 | 7 | 48% | 82.8 | 68.3 | 13.0 | 43.5 GB |
+| static tools alone | 79% | 84% | 0.81 | 0 | 1 | 27% | 0.3 | 0.3 | - | - |
 
-The second row was meant to be qwen2.5-coder 32B and 14B. Both answered nothing (0 tokens), so their rows show the static tools only; the
-benchmark now refuses to start without its models. Bandit, mypy and radon were not installed on that machine, so the numbers cannot be compared with
-the other tables here, and the v1 files belong to the development set the rules were tuned on. To be repeated with all tools and all 64 cases.
+\* More than the model needs by itself; probably another model was still loaded.
+
+How to read this:
+
+- 97% and 100% differ by one problem out of 33, in one run each. That is not proof that 14B is better than 70B. The speed difference is clear.
+- These 12 files belong to the development set the rules were tuned on. The 20 held-out files are the honest test, and no model has run on them yet.
+- Bandit, mypy and radon were missing in the first run, and the static row was the same in the second. It is not known whether they were there for
+  the 14B run, so that row may have had better tools.
+- The static row comes from models that were not installed and answered nothing. The benchmark now refuses to start in that case.

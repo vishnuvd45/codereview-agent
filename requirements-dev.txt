@@ -7,3 +7,4 @@ jsonschema>=4
 pypdf>=4
 pyyaml>=6
 opentelemetry-sdk>=1.25
+python3-saml>=1.16            # optional on a server: only for SAML sign-in

@@ -60,7 +60,9 @@ async def webhook(request: Request, background: BackgroundTasks) -> dict:
         if not installation:                         # a webhook of the repository itself, not of the App
             raise HTTPException(400, "No installation in the payload: the webhook must belong to the GitHub App")
         repo, number = payload["repository"]["full_name"], pr["number"]
-        from app import team_memory
+        from app import accounts, team_memory
+        if repo in accounts.org().paused:
+            return {"msg": "this repository is switched off on the admin pages"}
         if team_memory.is_paused(repo, number):
             return {"msg": "automatic reviews of this pull request are paused"}
         sha = (pr.get("head") or {}).get("sha", "")

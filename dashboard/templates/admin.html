@@ -1,0 +1,87 @@
+{% macro when(t) %}{% if t %}<span class="nowrap">{{ t|date }}</span>{% else %}<span class="muted">never</span>{% endif %}{% endmacro %}
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{{ title }} · CodeReview administration</title><link rel="stylesheet" href="/dashboard/static/style.css"></head>
+<body>
+<header>
+  <a class="name" href="/dashboard/overview">CodeReview</a>
+  <nav aria-label="Administration">{% for key, page in pages.items() %}<a href="/admin/{{ key }}"{% if key == view %} aria-current="page"{% endif %}>{{ page }}</a>{% endfor %}</nav>
+  {% include "account.html" %}
+</header>
+<main>
+<div class="head"><h1>{{ title }}</h1></div>
+{% if done %}<p class="note" role="status">{{ done }}</p>{% endif %}
+{% if error %}<p class="note critical" role="alert">{{ error }}</p>{% endif %}
+
+{% if view == "settings" %}
+<form method="post" class="card fields">
+  <p class="muted lead">These hold for every repository. A repository's own <code>.codereview.yml</code> wins for mode and threshold; files that are never reviewed stay out in any case.</p>
+  <label>Mode <select name="mode">{% for m in ["", "fast", "standard", "deep"] %}<option value="{{ m }}"{% if org.mode == m %} selected{% endif %}>{{ m or "the server's setting (" ~ server.mode ~ ")" }}</option>{% endfor %}</select></label>
+  <label>Verified findings block a merge from <select name="threshold">{% for t in ["", "critical", "high", "medium", "low", "info", "none"] %}<option value="{{ t }}"{% if org.threshold == t %} selected{% endif %}>{{ t or "the server's setting (" ~ server.threshold ~ ")" }}</option>{% endfor %}</select></label>
+  <label>Files that are never reviewed, one pattern per line, as in .gitignore <textarea name="blocked" rows="6" spellcheck="false" placeholder="secrets/&#10;*.pem">{{ org.blocked|join("\n") }}</textarea></label>
+  <button class="main">Save</button>
+</form>
+
+{% elif view == "people" %}
+<form method="post" class="card row">
+  <input type="hidden" name="do" value="add">
+  <label>E-mail <input type="email" name="email" required></label>
+  <label>Role <select name="role">{% for r in roles %}<option value="{{ r }}">{{ titles[r] }}</option>{% endfor %}</select></label>
+  <label>First password{% if ways %} (empty: single sign-on only){% endif %} <input type="password" name="password" autocomplete="new-password" minlength="12"{% if not ways %} required{% endif %}></label>
+  <button class="main">Add</button>
+</form>
+<div class="card scroll"><table>
+<thead><tr><th>Person</th><th>Role</th><th>Signs in with</th><th>Last time</th><th>Access</th></tr></thead>
+<tbody>{% for u in users %}<tr>
+  <td>{{ u.name }}{% if u.name != u.email %}<br><span class="muted">{{ u.email }}</span>{% endif %}</td>
+  <td><form method="post" class="inline"><input type="hidden" name="do" value="role"><input type="hidden" name="id" value="{{ u.id }}"><select name="role" aria-label="Role of {{ u.email }}">{% for r in roles %}<option value="{{ r }}"{% if u.role == r %} selected{% endif %}>{{ titles[r] }}</option>{% endfor %}</select><button>Change</button></form></td>
+  <td>{{ [u.provider, "password" if u.has_password]|select|join(", ") or "not yet" }}</td>
+  <td>{{ when(u.last_login) }}</td>
+  <td><form method="post" class="inline"><input type="hidden" name="do" value="{{ 'block' if u.active else 'unblock' }}"><input type="hidden" name="id" value="{{ u.id }}"><button>{{ "Block" if u.active else "Let in again" }}</button></form></td>
+</tr>{% endfor %}</tbody></table></div>
+<div class="card"><h2>Roles</h2><table><tbody>{% for r in roles %}<tr><th scope="row">{{ titles[r] }}</th><td>{{ does[r] }}</td></tr>{% endfor %}</tbody></table></div>
+
+{% elif view == "repositories" %}
+{% if not repos %}<p class="empty">No repository was reviewed yet. Repositories show up here after the GitHub App reviewed their first pull request.</p>{% else %}
+<div class="card scroll"><table>
+<thead><tr><th>Repository</th><th class="n">Pull requests</th><th class="n">Unsolved</th><th>Tickets</th><th>Reviews</th></tr></thead>
+<tbody>{% for r in repos %}<tr>
+  <td>{{ r.name }}</td><td class="n">{{ r.pulls }}</td><td class="n">{{ r.open }}</td>
+  <td>{% if r.tracker %}<form method="post" class="inline"><input type="hidden" name="do" value="tickets"><input type="hidden" name="repo" value="{{ r.name }}"><button{% if not r.open %} disabled{% endif %}>Make {{ r.tracker }} tickets</button></form>{% else %}<span class="muted">not set up</span>{% endif %}</td>
+  <td>{% if person.may("repos.manage") %}<form method="post" class="inline"><input type="hidden" name="do" value="{{ 'resume' if r.paused else 'pause' }}"><input type="hidden" name="repo" value="{{ r.name }}"><button>{{ "Switch on" if r.paused else "Switch off" }}</button></form>{% else %}{{ "off" if r.paused else "on" }}{% endif %}</td>
+</tr>{% endfor %}</tbody></table></div>
+<p class="muted lead">"Unsolved" counts critical and high findings that were merged and are not fixed, dismissed or solved with a ticket. Tickets are made for these, at most 25 at once.</p>{% endif %}
+
+{% elif view == "keys" %}
+<p class="lead muted">Keys are stored encrypted and never shown again. A variable of the server's environment wins over a stored key. Which provider gets code is decided by <code>LLM_PROVIDER</code> on the server (now: {{ server.provider }}), not by a key that is stored here.</p>
+<form method="post" class="card row">
+  <label>Key <select name="name">{% for k in keys %}<option>{{ k.name }}</option>{% endfor %}</select></label>
+  <label>Value (empty: remove it) <input type="password" name="value" autocomplete="off"></label>
+  <button class="main">Save</button>
+</form>
+<div class="card scroll"><table>
+<thead><tr><th>Key</th><th>Comes from</th><th>Ends with</th><th>Changed</th></tr></thead>
+<tbody>{% for k in keys if k.stored or k.environment %}<tr><td><code>{{ k.name }}</code></td><td>{{ "the environment" if k.environment else "here" }}{% if k.environment and k.stored %} (the stored one is not used){% endif %}</td><td><code>{{ k.hint }}</code></td><td>{{ when(k.updated) if k.stored }}{% if k.by %} by {{ k.by }}{% endif %}</td></tr>{% else %}<tr><td colspan="4" class="muted">No key is set. Ollama needs none.</td></tr>{% endfor %}</tbody></table></div>
+
+{% elif view == "audit" %}
+<form method="get" class="filters"><label>Person or action <input name="q" value="{{ q }}"></label><button>Search</button></form>
+<p class="export">Export <a href="/admin/audit.csv?{{ {'q': q}|urlencode }}">CSV</a></p>
+<div class="card scroll"><table>
+<thead><tr><th>When</th><th>Who</th><th>What</th><th>About</th><th>Details</th></tr></thead>
+<tbody>{% for r in log %}<tr><td>{{ when(r.created) }}</td><td>{{ r.actor }}</td><td class="nowrap">{{ r.action }}</td><td>{{ r.target }}</td><td class="muted"><code>{{ r.detail }}</code></td></tr>{% else %}<tr><td colspan="5" class="muted">Nothing found.</td></tr>{% endfor %}</tbody></table></div>
+{% if more %}<p><a href="?{{ {'q': q, 'before': log[-1].id}|urlencode }}">Older entries</a></p>{% endif %}
+
+{% elif view == "account" %}
+<div class="card"><p>{{ person.name }}, {{ titles[person.role] }}: {{ does[person.role] }}.</p></div>
+{% if person.has_password %}<form method="post" class="card row"><input type="hidden" name="do" value="password">
+  <label>Password now <input type="password" name="old" autocomplete="current-password" required></label>
+  <label>New password <input type="password" name="new" autocomplete="new-password" minlength="12" required></label>
+  <button class="main">Change</button></form>{% endif %}
+<div class="card"><h2>Tokens</h2><p class="muted">For programs that use the REST API and for the VS Code extension: send it as <code>X-API-Key</code>. A token has your rights.</p>
+{% if token %}<p class="note">Your new token, shown only now: <code>{{ token }}</code></p>{% endif %}
+<table><tbody>{% for t in tokens %}<tr><td>{{ t.name }}</td><td>made {{ when(t.created) }}</td><td>used {{ when(t.last_used) }}</td><td><form method="post" class="inline"><input type="hidden" name="do" value="drop"><input type="hidden" name="id" value="{{ t.id }}"><button>Remove</button></form></td></tr>{% endfor %}</tbody></table>
+<form method="post" class="row"><input type="hidden" name="do" value="token"><label>Name <input name="name" maxlength="80" required placeholder="laptop"></label><button class="main">Make a token</button></form></div>
+{% endif %}
+</main>
+</body>
+</html>

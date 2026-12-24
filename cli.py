@@ -787,6 +787,22 @@ def _tickets(args: argparse.Namespace) -> int:
     return 1 if made_now.failed else 0
 
 
+def _create_admin(email: str) -> int:
+    """--create-admin: an admin, or an existing person made one and given a new password."""
+    import getpass
+
+    from app import accounts
+    password = os.getenv("ADMIN_PASSWORD") or getpass.getpass("Password (at least 12 characters): ")
+    try:
+        have = next((u for u in accounts.users() if u.email == email.strip().lower()), None)
+        user = accounts.change_user(have.id, "command line", role="admin", active=True, password=password) if have else accounts.add_user(email, "admin", password)
+    except accounts.AccountError as e:
+        print(str(e), file=sys.stderr)
+        return 2
+    print(f"{user.email} is an admin." + ("" if accounts.enabled() else " Set ACCOUNTS=true for the server, otherwise nobody has to sign in."))
+    return 0
+
+
 def _sync_tickets() -> int:
     """--sync-tickets: findings whose ticket is closed count as solved."""
     from app import tickets
@@ -1048,6 +1064,7 @@ def _parser() -> argparse.ArgumentParser:
     ap.add_argument("--coverage", nargs="?", const="", metavar="REPORT", help="with --qa: aim at the lines no test reaches, measured before and after, or taken from a report")
     ap.add_argument("--maintain", action="store_true", help="with --qa: bring the tests up to date with the changes since the last commit (or --diff REV); shows a diff")
     ap.add_argument("--write", action="store_true", help="with --qa --maintain: write it into the project")
+    ap.add_argument("--create-admin", metavar="EMAIL", help="make the first admin for a server with ACCOUNTS=true; asks for a password (or reads it from ADMIN_PASSWORD)")
     ap.add_argument("--tickets", metavar="ID", help="make Jira or Linear tickets for the unsolved findings of a review (\"last\") or of a repository the GitHub App reviews (owner/name); "
                     "--severity decides which (default critical,high)")
     ap.add_argument("--sync-tickets", action="store_true", help="look which tickets are closed and count their findings as solved (the server does this by itself)")
@@ -1149,6 +1166,8 @@ def main(argv: list[str] | None = None) -> int:
         return _after_merge(args.after_merge)
     if args.rules:
         return _rules(args.repo or ".")
+    if args.create_admin:
+        return _create_admin(args.create_admin)
     if args.tickets or args.sync_tickets:
         try:
             return _tickets(args) if args.tickets else _sync_tickets()

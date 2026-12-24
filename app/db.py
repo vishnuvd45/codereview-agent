@@ -270,6 +270,57 @@ class RatingRow(Base):
     created: Mapped[float] = mapped_column(Float, default=time.time)
 
 
+class UserRow(Base):
+    """A person (app/accounts.py)."""
+    __tablename__ = "users"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    email: Mapped[str] = mapped_column(String(254), unique=True)
+    name: Mapped[str | None] = mapped_column(String(120), default="")
+    role: Mapped[str] = mapped_column(String(12), default="viewer")
+    password: Mapped[str | None] = mapped_column(String(200))              # scrypt; None: single sign-on only
+    provider: Mapped[str | None] = mapped_column(String(12))
+    subject: Mapped[str | None] = mapped_column(String(300))               # who the identity provider says this is
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+    created: Mapped[float | None] = mapped_column(Float, default=time.time)
+    last_login: Mapped[float | None] = mapped_column(Float)
+
+
+class SessionRow(Base):
+    __tablename__ = "sessions"
+    hash: Mapped[str] = mapped_column(String(64), primary_key=True)        # of the cookie; the cookie itself is not stored
+    user_id: Mapped[int] = mapped_column(Integer, ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    created: Mapped[float | None] = mapped_column(Float, default=time.time)
+    expires: Mapped[float | None] = mapped_column(Float, index=True)
+
+
+class ApiTokenRow(Base):
+    __tablename__ = "api_tokens"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    hash: Mapped[str] = mapped_column(String(64), unique=True)
+    user_id: Mapped[int] = mapped_column(Integer, ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    name: Mapped[str | None] = mapped_column(String(80))
+    created: Mapped[float | None] = mapped_column(Float, default=time.time)
+    last_used: Mapped[float | None] = mapped_column(Float)
+
+
+class OrgSettingRow(Base):
+    __tablename__ = "org_settings"
+    key: Mapped[str] = mapped_column(String(60), primary_key=True)
+    value: Mapped[str | None] = mapped_column(Text)
+    updated: Mapped[float | None] = mapped_column(Float, default=time.time)
+    updated_by: Mapped[str | None] = mapped_column(String(254))
+
+
+class StoredKeyRow(Base):
+    """A key of a model provider or a ticket system, encrypted."""
+    __tablename__ = "stored_keys"
+    name: Mapped[str] = mapped_column(String(60), primary_key=True)
+    locked: Mapped[str] = mapped_column(Text)
+    hint: Mapped[str | None] = mapped_column(String(8))                    # the last characters
+    updated: Mapped[float | None] = mapped_column(Float, default=time.time)
+    updated_by: Mapped[str | None] = mapped_column(String(254))
+
+
 # ---------------- engine ----------------
 
 _engines: dict[str, Engine] = {}

@@ -6,6 +6,9 @@ Health, liveness and readiness probes, the web page, static files and the OpenAP
 webhook is authenticated by its HMAC signature instead.
 
 Rate limiting: a sliding one-minute window per client (API key, else IP address), kept in this process.
+With ACCOUNTS=true (app/accounts.py) a signed-in person or a person's token is needed instead, also on this machine, and the role decides what a
+request may do.
+
 RATE_LIMIT_PER_MINUTE for all API requests, RATE_LIMIT_REVIEWS_PER_MINUTE for starting reviews. 0 turns a limit off.
 """
 from __future__ import annotations
@@ -79,6 +82,30 @@ class RateLimiter:
 limiter = RateLimiter()
 
 
+def same_origin(request: Request) -> bool:
+    """Whether a request that changes something comes from a page of this server. A browser says so by itself; a request that does not is refused."""
+    origin = request.headers.get("origin", "")
+    if origin and origin != "null":
+        return origin.partition("://")[2].lower() == request.headers.get("host", "").lower()
+    return request.headers.get("sec-fetch-site", "") == "same-origin"
+
+
+def _check_person(request: Request, path: str) -> Response | None:
+    """With accounts: who asks, and may they? None when they may."""
+    from app import accounts
+    from core.auth import rbac
+    key = _presented_key(request)
+    user = accounts.of_token(key) if key else accounts.of_session(request.cookies.get(accounts.COOKIE, ""))
+    if user is None:
+        return JSONResponse({"detail": "Sign in, or send a token of yours as X-API-Key"}, status_code=401, headers={"WWW-Authenticate": "Bearer"})
+    if not key and request.method not in ("GET", "HEAD", "OPTIONS") and not same_origin(request):
+        return JSONResponse({"detail": "This request did not come from a page of this server"}, status_code=403)
+    request.state.actor = user.email
+    if not user.may(permission := rbac.permission_for(request.method, path)):
+        return JSONResponse({"detail": f"Your role ({user.role}) does not allow this ({permission})"}, status_code=403)
+    return None
+
+
 async def auth_and_rate_limit(request: Request, call_next: Callable[[Request], Awaitable[Response]]) -> Response:
     path = request.url.path
     if not (path.startswith("/api/") or path == "/webhook"):
@@ -86,7 +113,13 @@ async def auth_and_rate_limit(request: Request, call_next: Callable[[Request], A
     s = get_settings()
     host = request.client.host if request.client else ""
     request.state.actor = "local" if host in LOCAL_HOSTS else host
-    needs_key = path.startswith("/api/") and path not in OPEN_PATHS and bool(s.api_keys)
+    from app import accounts
+    if accounts.enabled() and path.startswith("/api/") and path not in OPEN_PATHS:
+        if refused := _check_person(request, path):
+            return refused
+        needs_key = False
+    else:
+        needs_key = path.startswith("/api/") and path not in OPEN_PATHS and bool(s.api_keys)
     if needs_key and not (s.auth_localhost_bypass and host in LOCAL_HOSTS):
         key = _presented_key(request)
         if not key or not _valid(key, s.api_keys):

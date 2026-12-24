@@ -9,7 +9,7 @@ from fastapi import APIRouter, HTTPException, Path, Query, Request
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
 
-from app import store
+from app import accounts, store
 from app.auth import actor
 from app.config import get_settings
 from app.jobs import QueueFull, RedisQueue
@@ -42,6 +42,13 @@ class ReviewCreated(BaseModel):
     position: int | None = None
 
 
+def blocked(filename: str) -> bool:
+    """Whether the organisation's settings keep a file away from reviews."""
+    from core.ignore import IgnoreRules
+    patterns = accounts.org().blocked
+    return bool(patterns) and IgnoreRules("", patterns, defaults=False).match(filename.replace("\\", "/").lstrip("/"))
+
+
 def _start(request: Request, filename: str, code: str, repo_path: str | None, mode: str, source: str = "web") -> ReviewCreated:
     if len(code) > MAX_CODE_CHARS:
         raise HTTPException(413, f"File too large for one review ({len(code)} chars, max {MAX_CODE_CHARS}).")
@@ -50,7 +57,9 @@ def _start(request: Request, filename: str, code: str, repo_path: str | None, mo
         repo = os.path.expanduser(repo_path.strip())
         if not os.path.isdir(repo):
             raise HTTPException(400, f"Repo folder not found: {repo}")
-    mode = (mode or get_settings().review_mode).lower()
+    mode = (mode or accounts.org().mode or get_settings().review_mode).lower()
+    if blocked(filename):
+        raise HTTPException(403, "The organisation's settings say that this file is not reviewed")
     if mode not in supervisor.MODES:
         raise HTTPException(400, f"mode must be one of {', '.join(supervisor.MODES)}")
     try:

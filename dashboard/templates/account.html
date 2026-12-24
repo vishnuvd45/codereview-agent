@@ -1,0 +1,1 @@
+<div class="account">{% if person.may("settings.edit") %}<a href="/admin/settings">Administration</a>{% endif %}<a href="/account">{{ person.email }}</a><form method="post" action="/logout"><button class="quiet">Sign out</button></form></div>

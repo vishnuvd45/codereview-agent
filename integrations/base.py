@@ -36,7 +36,7 @@ class AutoCreate:
 class JiraConfig:
     url: str
     project: str
-    api_token_env: str = "JIRA_API_TOKEN"              # nosec B105 - the name of a variable
+    api_token_env: str = "JIRA_API_TOKEN"              # a name, not a token
     issue_type: str = "Bug"
     labels: tuple[str, ...] = ("code-review", "ai-detected")
     auto_create: AutoCreate = AutoCreate()

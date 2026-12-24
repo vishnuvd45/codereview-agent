@@ -13,6 +13,7 @@
 <header>
   <a class="name" href="/dashboard/overview">CodeReview</a>
   <nav aria-label="Pages">{% for key, title in titles.items() %}<a href="/dashboard/{{ key }}{{ '?' ~ query if query }}"{% if key == view %} aria-current="page"{% endif %}>{{ title }}</a>{% endfor %}</nav>
+  {% if person %}{% include "account.html" %}{% endif %}
 </header>
 <main>
   <form class="filters" action="/dashboard/{{ view }}" method="get" hx-get="/dashboard/{{ view }}" hx-target="#view" hx-trigger="change" hx-push-url="true" aria-label="Filters">

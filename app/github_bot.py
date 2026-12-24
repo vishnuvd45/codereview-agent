@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING, Any
 from github import Auth, GithubIntegration
 from github.GithubException import GithubException
 
-from app import pr_state, store, team_memory, tickets
+from app import accounts, pr_state, store, team_memory, tickets
 from app.config import get_settings
 from app.pr_queue import PullJob, PullQueue
 from core import (
@@ -615,10 +615,11 @@ def run_pr_review(repo: Repository, pr: PullRequest, token: str, fetch: Callable
             log.info("Reviewing %s#%d @%s (%d files)", name, pr.number, sha[:7], len(cs.files))
             cfg, problem = repo_settings(cs)
             remembered = team_memory.instructions(name)
+            org = accounts.org()
             _reactions(repo, pr)
             learned = feedback.learn(pr_state.ratings(name))
-            change = review_change(cs, mode=cfg.mode or s.review_mode, review_file=one, cancelled=cancelled, threshold=cfg.fail_on or s.gate_severity,
-                                   ignore_patterns=cfg.ignore_patterns, rules_for=lambda path: (*cfg.rules_for(path), *remembered), mute=dismissals.both(team_memory.muter(name, fingerprint), dismissals.muter(dismissals.for_change(cs))), checks=cfg.checks,
+            change = review_change(cs, mode=cfg.mode or org.mode or s.review_mode, review_file=one, cancelled=cancelled, threshold=cfg.fail_on or org.threshold or s.gate_severity,
+                                   ignore_patterns=(*cfg.ignore_patterns, *org.blocked), rules_for=lambda path: (*cfg.rules_for(path), *remembered), mute=dismissals.both(team_memory.muter(name, fingerprint), dismissals.muter(dismissals.for_change(cs))), checks=cfg.checks,
                                    builtin_checks=dict(cfg.builtin_checks), describe=True, reuse=not full,
                                    severities=config_file.shown_severities(cfg.severity_threshold), client=client, slop=cfg.slop_detection, policy=cfg.merge_policy, learned=learned, custom=cfg.rules,
                                    security="scan" if cfg.security_scan else "", cve=cfg.security_cve,

@@ -10,10 +10,10 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, Request
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from app import store, tickets
+from app import accounts, store, tickets
 from app.api import editor as editor_api
 from app.api import github as github_api
 from app.api import reviews as reviews_api
@@ -46,6 +46,11 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
                      store.purge_older_than(s.retention_days), s.retention_days)
     except Exception:
         log.exception("startup database maintenance failed")
+    try:
+        if names := accounts.apply_keys():
+            log.info("stored keys in use: %s", ", ".join(names))
+    except Exception:
+        log.exception("the stored keys could not be read")
     stop = threading.Event()
     tickets.start_timer(stop)
     yield
@@ -70,6 +75,14 @@ async def correlation_id(request: Request, call_next: Callable[[Request], Awaita
         response = await call_next(request)
         response.headers["X-Request-ID"] = obs.correlation_id()
         return response
+
+
+@app.middleware("http")
+async def signed_in_pages(request: Request, call_next: Callable[[Request], Awaitable[Response]]) -> Response:
+    """With accounts the web page and the API's description are for signed-in people; the REST API checks by itself (app/auth.py)."""
+    if accounts.enabled() and request.url.path in ("/", "/docs", "/redoc", "/openapi.json") and accounts.of_session(request.cookies.get(accounts.COOKIE, "")) is None:
+        return RedirectResponse(f"/login?next={request.url.path}", status_code=303)
+    return await call_next(request)
 
 
 PUBLIC_PATHS = ("/webhook", "/health", "/healthz", "/readyz")

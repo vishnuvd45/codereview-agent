@@ -9,7 +9,8 @@ from fastapi.responses import RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
-from dashboard import data
+from app import accounts
+from dashboard import admin, data
 from dashboard.access import viewer
 
 HERE = Path(__file__).resolve().parent
@@ -43,13 +44,14 @@ def page(view: str, request: Request, who: str = Depends(viewer)) -> Response:
     part = request.headers.get("HX-Request") == "true"
     return templates.TemplateResponse(request, f"{view}.html" if part else "page.html", {
         "view": view, "titles": data.TITLES, "f": f, "d": found, "rows": data.table(view, found), "ranges": data.RANGES, "options": {} if part else data.options(), "query": urlencode(f.query()),
-        "who": who, "severities": data.SEVERITIES, "few": data.FEW}, headers=HEADERS)
+        "who": who, "severities": data.SEVERITIES, "few": data.FEW, "person": accounts.of_session(request.cookies.get(accounts.COOKIE, "")) if accounts.enabled() else None}, headers=HEADERS)
 
 
 def mount(app: FastAPI) -> None:
     """Adds the dashboard to a server."""
     app.mount("/dashboard/static", StaticFiles(directory=HERE / "static"), name="dashboard-static")
     app.include_router(router)
+    app.include_router(admin.router)
 
 
 app = FastAPI(title="CodeReview dashboard", docs_url=None, redoc_url=None, openapi_url=None)

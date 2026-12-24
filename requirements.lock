@@ -10,7 +10,7 @@ cffi==2.1.1 ; platform_python_implementation != 'PyPy'  # via cryptography, pyna
 charset-normalizer==3.5.3  # via reportlab, requests
 click==8.5.1              # via uvicorn
 colorama==0.4.6           # via bandit, pytest, radon
-cryptography==51.0.1      # via pyjwt
+cryptography==51.0.1      # via pyjwt, -r requirements.txt
 distro==1.9.0             # via langsmith
 fastapi==0.165.2          # via -r requirements.txt
 h11==0.16.0               # via httpcore, httpcore2, uvicorn
@@ -58,7 +58,7 @@ pydantic==2.14.4          # via fastapi, langchain-core, langgraph, langsmith, -
 pydantic-core==2.50.5     # via pydantic
 pygithub==2.11.0          # via -r requirements.txt
 pygments==2.21.0          # via pytest, rich
-pyjwt==2.15.1             # via pygithub
+pyjwt==2.15.1             # via pygithub, -r requirements.txt
 pynacl==1.6.2             # via pygithub
 pytest==9.2.0             # via -r requirements.txt
 python-dotenv==1.2.4      # via uvicorn, -r requirements.txt

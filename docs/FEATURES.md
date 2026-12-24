@@ -242,3 +242,36 @@ integrations:
 gets one ticket, at most 25 per run. When a ticket is closed, its finding counts as solved: the server looks every hour (`TICKET_SYNC_MINUTES`), `--sync-tickets` looks now.
 
 Jira Cloud also needs `JIRA_EMAIL`. A Jira server of your own must be named in `JIRA_URL` too: otherwise the settings file of any repository could have your token sent to a server of its choice.
+
+## Accounts and administration
+
+For a server that several people use. Off by default: without `ACCOUNTS=true` nothing changes.
+
+```bash
+export ACCOUNTS=true SECRET_KEY=$(python -c "import secrets; print(secrets.token_urlsafe(48))") PUBLIC_URL=https://review.example.com
+python cli.py --create-admin you@example.com
+```
+
+Then the web page, the dashboard and the REST API want a signed-in person or a person's token (`X-API-Key`), also from the same machine.
+
+| Role | May |
+| --- | --- |
+| Viewer | see reviews and the dashboard |
+| Developer | also start reviews, dismiss and rate findings |
+| Manager | also change the review settings, delete reviews, make tickets |
+| Admin | also manage people, repositories and keys, and see the audit log |
+
+`/admin` has settings for every repository (mode, threshold, files that are never reviewed), people, repositories (switch off, make tickets), keys and the audit log (CSV). Keys are encrypted with `SECRET_KEY` and never shown again. Without `SECRET_KEY` the server
+makes a key file next to its database: back it up with the database, or the stored keys are lost.
+
+**Single sign-on.** The address to enter at the provider is `PUBLIC_URL/login/oidc/callback`, `/login/github/callback` or `/login/saml/acs`.
+
+| Way | Settings |
+| --- | --- |
+| OpenID Connect (Google, Entra, Okta, Keycloak) | `OIDC_ISSUER`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET`, `OIDC_ROLE_CLAIM` (default `groups`). For Entra use the address of your own tenant, not `common` |
+| GitHub | `GITHUB_OAUTH_CLIENT_ID`, `GITHUB_OAUTH_CLIENT_SECRET`, `GITHUB_OAUTH_ORG` |
+| SAML 2.0 | `SAML_IDP_ENTITY_ID`, `SAML_IDP_SSO_URL`, `SAML_IDP_CERT`, `SAML_ROLE_ATTRIBUTE`; `pip install python3-saml` |
+
+Who gets in: people an admin added, addresses of `SSO_ALLOWED_DOMAINS`, members of the GitHub organisation, `ADMIN_EMAILS` (as admins), and groups named in `SSO_ROLE_MAP=eng-admins=admin,eng=developer`. New people get `SSO_DEFAULT_ROLE` (viewer).
+
+Sessions are in the database (PostgreSQL or SQLite), end after `SESSION_HOURS` (12), and stop at once when a person is blocked. PostgreSQL and the Redis queue: `scripts/compose.sh full`.

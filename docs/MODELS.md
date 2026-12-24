@@ -57,7 +57,7 @@ generated tests passed" says nothing about missed bugs. The benchmark has 64 fil
 ```bash
 ollama pull llama3.3:70b && ollama pull qwen2.5-coder:32b && ollama pull qwen2.5-coder:14b
 pip install -r requirements.lock        # bandit, mypy and radon belong to the benchmark
-export LLM_TIMEOUT=900 SANDBOX_MODE=off
+export LLM_TIMEOUT=900 SANDBOX_MODE=off LLM_NUM_CTX=16384 LLM_NUM_CTX_LARGE=16384       # 24 GB or more: fewer files are split into parts
 python evals/run_evals.py --models llama3.3:70b,qwen2.5-coder:32b,qwen2.5-coder:14b,routed --suite v1      # 12 files first
 python evals/run_evals.py --models llama3.3:70b,qwen2.5-coder:32b,qwen2.5-coder:14b,routed                 # all 64
 python evals/run_evals.py --models qwen2.5-coder:14b,qwen2.5-coder:32b --mode hybrid+rag --suite realistic # 19 large files, the hardest test

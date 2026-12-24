@@ -1,0 +1,135 @@
+{
+ "id": "ex_ts_chat",
+ "filename": "src/routes/chat.ts",
+ "context": [
+  "src/db.ts",
+  "src/membership.ts",
+  "src/notifications.ts",
+  "src/middleware/auth.ts"
+ ],
+ "tags": [
+  "typescript",
+  "express",
+  "postgres",
+  "multer"
+ ],
+ "bugs": [
+  {
+   "match": "if (BROADCAST_PATTERN.test(body)) {",
+   "severity": "medium",
+   "category": "state",
+   "keywords": [
+    "lastindex",
+    "global flag",
+    "/g flag",
+    "g flag",
+    "stateful",
+    "sticky",
+    "every other",
+    "alternat",
+    "intermittent"
+   ],
+   "expected": "BROADCAST_PATTERN is a module-level regex with the g flag, so test() keeps lastIndex between calls. After a match the next message is searched from the middle and its @channel or @here mention is missed."
+  },
+  {
+   "match": "if (!canRead(req.user, channelId)) {",
+   "severity": "critical",
+   "category": "authorization",
+   "keywords": [
+    "await",
+    "promise",
+    "always truthy",
+    "always false",
+    "never true",
+    "bypass"
+   ],
+   "expected": "canRead is async and is not awaited. A promise is truthy, so the check never rejects and any signed-in user can read the history of every channel, private ones and other workspaces included."
+  },
+  {
+   "match": "createReadStream(path.join(UPLOAD_DIR, attachment.storage_key)).pipe(res);",
+   "severity": "high",
+   "category": "error-handling",
+   "keywords": [
+    "error handler",
+    "error event",
+    "'error'",
+    "\"error\"",
+    "unhandled",
+    "uncaught",
+    "enoent",
+    "pipeline",
+    "crash",
+    "stream error"
+   ],
+   "expected": "The read stream has no error handler. When the file is missing or unreadable the error event is unhandled and the whole Node process crashes. Use stream.pipeline or handle the error."
+  },
+  {
+   "match": "AND cm.user_id IS NOT NULL OR c.visibility = 'public'",
+   "severity": "critical",
+   "category": "sql-logic",
+   "keywords": [
+    "precedence",
+    "parenthes",
+    "bracket",
+    "binds tighter",
+    "other workspace",
+    "another workspace",
+    "all workspaces",
+    "cross-workspace",
+    "cross-tenant",
+    "every public"
+   ],
+   "expected": "AND binds tighter than OR, so every message of every public channel matches: of other workspaces, deleted ones, and without regard to the search term. The OR needs parentheses."
+  },
+  {
+   "match": "if (added.rowCount === 0) {",
+   "severity": "high",
+   "category": "resource-leak",
+   "keywords": [
+    "release",
+    "leak",
+    "pool exhaust",
+    "exhaust",
+    "never returned",
+    "not returned to the pool",
+    "finally",
+    "connection pool"
+   ],
+   "expected": "The early return for an existing member does not release the client. Each such request leaks a pooled connection, and after ten of them every query that needs the pool hangs. Release in finally.",
+   "until": "res.status(409).json({ error: \"already a member\" });"
+  }
+ ],
+ "traps": [
+  {
+   "keywords": [
+    "lastindex",
+    "stateful",
+    "global flag",
+    "g flag"
+   ],
+   "match": "const handles = Array.from(body.matchAll(HANDLE_PATTERN)",
+   "why": "matchAll works on a copy of the regex, so no state is kept, and it requires the g flag."
+  },
+  {
+   "keywords": [
+    "header injection",
+    "path traversal",
+    "sanitize",
+    "xss"
+   ],
+   "match": "res.attachment(attachment.original_name);",
+   "why": "Express encodes the name in the header, and the file on disk is found by the random storage key."
+  },
+  {
+   "keywords": [
+    "missing await",
+    "not awaited",
+    "floating promise",
+    "fire and forget",
+    "fire-and-forget"
+   ],
+   "match": "sendMentions(channelId, message.id, req.user.id, body).catch(",
+   "why": "Deliberately in the background, and rejections are caught and logged."
+  }
+ ]
+}

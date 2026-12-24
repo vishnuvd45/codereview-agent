@@ -1,0 +1,141 @@
+{
+  "id": "ex_go_ratelimit",
+  "filename": "internal/gateway/gateway.go",
+  "split": "dev",
+  "suite": "realistic-dev",
+  "tags": [
+    "realistic-dev",
+    "go",
+    "net/http",
+    "middleware",
+    "rate-limit",
+    "concurrency"
+  ],
+  "code": "// Package gateway authenticates API clients, applies their per-minute quota and gives\n// operators a small admin API for keys, limits and usage.\n//\n// The gateway runs as a single instance, so quotas and the key cache live in memory.\npackage gateway\n\nimport (\n\t\"context\"\n\t\"crypto/sha256\"\n\t\"crypto/subtle\"\n\t\"errors\"\n\t\"log/slog\"\n\t\"net/http\"\n\t\"sort\"\n\t\"strconv\"\n\t\"strings\"\n\t\"sync\"\n\t\"time\"\n)\n\nconst (\n\tkeyCacheTTL    = 15 * time.Minute\n\twindowLength   = time.Minute\n\tdayLayout      = \"2006-01-02\"\n\tmaxReportDays  = 92\n\tmaxLimit       = 100_000\n\tflushTimeout   = 10 * time.Second\n\tminAdminSecret = 24\n)\n\ntype cachedKey struct {\n\tkey       Key\n\texpiresAt time.Time\n}\n\ntype window struct {\n\tcount   int\n\tresetAt time.Time\n}\n\n// Gateway holds the shared state of the middleware and the admin handlers.\ntype Gateway struct {\n\tstore     Store\n\tadminHash [sha256.Size]byte\n\tnow       func() time.Time\n\n\tcacheMu  sync.RWMutex\n\tcache    map[string]cachedKey // by key hash\n\tcacheGen uint64               // grows with every admin change\n\n\twindowMu sync.Mutex\n\twindows  map[string]*window // by key id\n\n\tusage usageTracker\n}\n\n// New returns a Gateway. The admin secret protects every route of AdminRoutes.\nfunc New(store Store, adminSecret string) (*Gateway, error) {\n\tif len(adminSecret) < minAdminSecret {\n\t\treturn nil, errors.New(\"gateway: admin secret is too short\")\n\t}\n\treturn &Gateway{\n\t\tstore:     store,\n\t\tadminHash: sha256.Sum256([]byte(adminSecret)),\n\t\tnow:       time.Now,\n\t\tcache:     make(map[string]cachedKey),\n\t\twindows:   make(map[string]*window),\n\t\tusage:     usageTracker{pending: make(map[UsageKey]int64)},\n\t}, nil\n}\n\n// lookup resolves a secret to its key, from the cache when possible.\nfunc (g *Gateway) lookup(ctx context.Context, secret string) (Key, error) {\n\thash := hashSecret(secret)\n\n\tg.cacheMu.RLock()\n\tentry, ok := g.cache[hash]\n\tgen := g.cacheGen\n\tg.cacheMu.RUnlock()\n\tif ok && g.now().Before(entry.expiresAt) {\n\t\treturn entry.key, nil\n\t}\n\n\tkey, err := g.store.FindByHash(ctx, hash)\n\tif err != nil {\n\t\t// Misses are not cached, so random secrets cannot grow the map.\n\t\treturn Key{}, err\n\t}\n\tg.cacheMu.Lock()\n\t// Skip the write when an admin change overtook the read above.\n\tif g.cacheGen == gen {\n\t\tg.cache[hash] = cachedKey{key: key, expiresAt: g.now().Add(keyCacheTTL)}\n\t}\n\tg.cacheMu.Unlock()\n\treturn key, nil\n}\n\n// allow counts one request against the key's window. It returns the requests left, the\n// end of the window, and whether this request fits.\nfunc (g *Gateway) allow(key Key) (int, time.Time, bool) {\n\tg.windowMu.Lock()\n\tdefer g.windowMu.Unlock()\n\n\tnow := g.now()\n\tw, ok := g.windows[key.ID]\n\tif !ok {\n\t\tw = &window{resetAt: now.Add(windowLength)}\n\t\tg.windows[key.ID] = w\n\t}\n\tif !now.Before(w.resetAt) {\n\t\tw.count = 0\n\t}\n\tif w.count >= key.LimitPerMinute {\n\t\treturn 0, w.resetAt, false\n\t}\n\tw.count++\n\treturn key.LimitPerMinute - w.count, w.resetAt, true\n}\n\n// Middleware lets a request through when it carries a live key with quota left.\nfunc (g *Gateway) Middleware(next http.Handler) http.Handler {\n\treturn http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n\t\tsecret := r.Header.Get(\"X-Api-Key\")\n\t\tif secret == \"\" {\n\t\t\twriteError(w, http.StatusUnauthorized, \"missing API key\")\n\t\t\treturn\n\t\t}\n\t\tkey, err := g.lookup(r.Context(), secret)\n\t\tif errors.Is(err, ErrNotFound) {\n\t\t\twriteError(w, http.StatusUnauthorized, \"invalid API key\")\n\t\t\treturn\n\t\t}\n\t\tif err != nil {\n\t\t\tslog.Error(\"api key lookup failed\", \"err\", err)\n\t\t\twriteError(w, http.StatusServiceUnavailable, \"try again later\")\n\t\t\treturn\n\t\t}\n\n\t\tremaining, resetAt, ok := g.allow(key)\n\t\tw.Header().Set(\"X-RateLimit-Limit\", strconv.Itoa(key.LimitPerMinute))\n\t\tw.Header().Set(\"X-RateLimit-Remaining\", strconv.Itoa(remaining))\n\t\tw.Header().Set(\"X-RateLimit-Reset\", strconv.FormatInt(resetAt.Unix(), 10))\n\t\tif !ok {\n\t\t\twait := int(resetAt.Sub(g.now()).Seconds()) + 1\n\t\t\tw.Header().Set(\"Retry-After\", strconv.Itoa(wait))\n\t\t\twriteError(w, http.StatusTooManyRequests, \"quota exceeded\")\n\t\t\treturn\n\t\t}\n\n\t\tg.usage.add(UsageKey{Day: g.now().UTC().Format(dayLayout), KeyID: key.ID})\n\t\tnext.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), contextKey{}, key.ID)))\n\t})\n}\n\n// usageTracker collects counts between two flushes to the store.\ntype usageTracker struct {\n\tmu      sync.Mutex\n\tpending map[UsageKey]int64\n}\n\nfunc (u *usageTracker) add(key UsageKey) {\n\tu.mu.Lock()\n\tdefer u.mu.Unlock()\n\tu.pending[key]++\n}\n\n// take hands the collected counts to the caller and starts over with an empty map.\nfunc (u *usageTracker) take() map[UsageKey]int64 {\n\tu.mu.Lock()\n\tdefer u.mu.Unlock()\n\tcounts := u.pending\n\tu.pending = make(map[UsageKey]int64)\n\treturn counts\n}\n\n// putBack returns counts that could not be stored.\nfunc (u *usageTracker) putBack(counts map[UsageKey]int64) {\n\tu.mu.Lock()\n\tdefer u.mu.Unlock()\n\tfor key, n := range counts {\n\t\tu.pending[key] += n\n\t}\n}\n\n// snapshot returns the counts that are not in the store yet.\nfunc (u *usageTracker) snapshot() map[UsageKey]int64 {\n\tu.mu.Lock()\n\tdefer u.mu.Unlock()\n\treturn u.pending\n}\n\n// RunFlusher writes usage to the store at every interval, and once more when ctx ends.\nfunc (g *Gateway) RunFlusher(ctx context.Context, interval time.Duration) {\n\tticker := time.NewTicker(interval)\n\tdefer ticker.Stop()\n\tfor {\n\t\tselect {\n\t\tcase <-ticker.C:\n\t\t\tg.flush()\n\t\tcase <-ctx.Done():\n\t\t\tg.flush()\n\t\t\treturn\n\t\t}\n\t}\n}\n\nfunc (g *Gateway) flush() {\n\tcounts := g.usage.take()\n\tif len(counts) == 0 {\n\t\treturn\n\t}\n\t// Not derived from the caller's context: the last flush runs after it was cancelled.\n\tctx, cancel := context.WithTimeout(context.Background(), flushTimeout)\n\tdefer cancel()\n\tif err := g.store.AddUsage(ctx, counts); err != nil {\n\t\tslog.Error(\"usage flush failed, keeping the counts\", \"err\", err)\n\t\tg.usage.putBack(counts)\n\t}\n}\n\n// AdminRoutes returns the operator API.\nfunc (g *Gateway) AdminRoutes() http.Handler {\n\tmux := http.NewServeMux()\n\tmux.HandleFunc(\"POST /admin/keys\", g.createKey)\n\tmux.HandleFunc(\"PUT /admin/keys/{id}/limit\", g.updateLimit)\n\tmux.HandleFunc(\"DELETE /admin/keys/{id}\", g.revokeKey)\n\tmux.HandleFunc(\"GET /admin/usage\", g.usageReport)\n\treturn g.requireAdmin(mux)\n}\n\nfunc (g *Gateway) requireAdmin(next http.Handler) http.Handler {\n\treturn http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n\t\ttoken, _ := strings.CutPrefix(r.Header.Get(\"Authorization\"), \"Bearer \")\n\t\tsum := sha256.Sum256([]byte(token))\n\t\tif subtle.ConstantTimeCompare(sum[:], g.adminHash[:]) != 1 {\n\t\t\twriteError(w, http.StatusUnauthorized, \"admin token required\")\n\t\t\treturn\n\t\t}\n\t\tnext.ServeHTTP(w, r)\n\t})\n}\n\n// createKey answers with the secret. It is shown once and cannot be read again.\nfunc (g *Gateway) createKey(w http.ResponseWriter, r *http.Request) {\n\tvar in struct {\n\t\tName           string `json:\"name\"`\n\t\tLimitPerMinute int    `json:\"limit_per_minute\"`\n\t}\n\tif !readJSON(w, r, &in) {\n\t\treturn\n\t}\n\tin.Name = strings.TrimSpace(in.Name)\n\tif in.Name == \"\" || in.LimitPerMinute < 1 || in.LimitPerMinute > maxLimit {\n\t\twriteError(w, http.StatusBadRequest, \"name and a limit from 1 to 100000 are required\")\n\t\treturn\n\t}\n\n\tsecret, err := randomHex(32)\n\tif err != nil {\n\t\tserverError(w, \"generate secret\", err)\n\t\treturn\n\t}\n\tid, err := randomHex(8)\n\tif err != nil {\n\t\tserverError(w, \"generate id\", err)\n\t\treturn\n\t}\n\tkey := Key{\n\t\tID:             id,\n\t\tName:           in.Name,\n\t\tHash:           hashSecret(secret),\n\t\tLimitPerMinute: in.LimitPerMinute,\n\t\tCreatedAt:      g.now().UTC(),\n\t}\n\tif err := g.store.Insert(r.Context(), key); err != nil {\n\t\tserverError(w, \"insert key\", err)\n\t\treturn\n\t}\n\twriteJSON(w, http.StatusCreated, map[string]any{\"key\": key, \"secret\": secret})\n}\n\n// updateLimit changes the quota. It applies from the next request on.\nfunc (g *Gateway) updateLimit(w http.ResponseWriter, r *http.Request) {\n\tvar in struct {\n\t\tLimitPerMinute int `json:\"limit_per_minute\"`\n\t}\n\tif !readJSON(w, r, &in) {\n\t\treturn\n\t}\n\tif in.LimitPerMinute < 1 || in.LimitPerMinute > maxLimit {\n\t\twriteError(w, http.StatusBadRequest, \"limit must be from 1 to 100000\")\n\t}\n\n\tkey, err := g.store.SetLimit(r.Context(), r.PathValue(\"id\"), in.LimitPerMinute)\n\tif errors.Is(err, ErrNotFound) {\n\t\twriteError(w, http.StatusNotFound, \"key not found\")\n\t\treturn\n\t}\n\tif err != nil {\n\t\tserverError(w, \"update limit\", err)\n\t\treturn\n\t}\n\n\tg.cacheMu.Lock()\n\tdelete(g.cache, key.Hash)\n\tg.cacheGen++\n\tg.cacheMu.Unlock()\n\twriteJSON(w, http.StatusOK, key)\n}\n\n// revokeKey turns a key off for good, for example after it leaked.\nfunc (g *Gateway) revokeKey(w http.ResponseWriter, r *http.Request) {\n\tid := r.PathValue(\"id\")\n\terr := g.store.Revoke(r.Context(), id)\n\tif errors.Is(err, ErrNotFound) {\n\t\twriteError(w, http.StatusNotFound, \"key not found\")\n\t\treturn\n\t}\n\tif err != nil {\n\t\tserverError(w, \"revoke key\", err)\n\t\treturn\n\t}\n\n\tg.cacheMu.Lock()\n\tdelete(g.cache, id)\n\tg.cacheGen++\n\tg.cacheMu.Unlock()\n\n\tg.windowMu.Lock()\n\tdelete(g.windows, id)\n\tg.windowMu.Unlock()\n\tw.WriteHeader(http.StatusNoContent)\n}\n\n// usageReport lists the requests per key for a range of UTC days, busiest key first.\n// Counts that move to the store during the request may be missing until the next call.\nfunc (g *Gateway) usageReport(w http.ResponseWriter, r *http.Request) {\n\tfrom, errFrom := time.Parse(dayLayout, r.URL.Query().Get(\"from\"))\n\tto, errTo := time.Parse(dayLayout, r.URL.Query().Get(\"to\"))\n\tif errFrom != nil || errTo != nil || to.Before(from) || to.Sub(from) >= maxReportDays*24*time.Hour {\n\t\twriteError(w, http.StatusBadRequest, \"from and to must be days at most 92 days apart\")\n\t\treturn\n\t}\n\tfirstDay, lastDay := from.Format(dayLayout), to.Format(dayLayout)\n\n\tkeys, err := g.store.ListKeys(r.Context())\n\tif err != nil {\n\t\tserverError(w, \"list keys\", err)\n\t\treturn\n\t}\n\ttotals, err := g.store.UsageBetween(r.Context(), firstDay, lastDay)\n\tif err != nil {\n\t\tserverError(w, \"read usage\", err)\n\t\treturn\n\t}\n\n\tlines := make([]usageLine, 0, len(keys))\n\tpending := make(map[string]int64)\n\tfor key, n := range g.usage.snapshot() {\n\t\t// ISO days sort like dates.\n\t\tif key.Day >= firstDay && key.Day <= lastDay {\n\t\t\tpending[key.KeyID] += n\n\t\t}\n\t}\n\tfor _, key := range keys {\n\t\trequests := totals[key.ID] + pending[key.ID]\n\t\tlines = append(lines, usageLine{KeyID: key.ID, Name: key.Name, Requests: requests})\n\t}\n\tsort.SliceStable(lines, func(i, j int) bool { return lines[i].Requests > lines[j].Requests })\n\twriteJSON(w, http.StatusOK, map[string]any{\"from\": firstDay, \"to\": lastDay, \"keys\": lines})\n}\n",
+  "context_files": {
+    "internal/gateway/store.go": "package gateway\n\nimport (\n\t\"context\"\n\t\"errors\"\n\t\"time\"\n)\n\n// ErrNotFound is returned by a Store when no live key matches.\nvar ErrNotFound = errors.New(\"api key not found\")\n\n// Key is an API key as it is stored. The secret itself is never kept, only its hash.\ntype Key struct {\n\tID             string    `json:\"id\"`\n\tName           string    `json:\"name\"`\n\tHash           string    `json:\"-\"`\n\tLimitPerMinute int       `json:\"limit_per_minute\"`\n\tCreatedAt      time.Time `json:\"created_at\"`\n}\n\n// UsageKey identifies one counter: one API key on one UTC day.\ntype UsageKey struct {\n\tDay   string\n\tKeyID string\n}\n\n// Store persists keys and daily usage. Revoked keys are invisible to FindByHash and\n// SetLimit. The Postgres implementation lives in internal/postgres.\ntype Store interface {\n\tInsert(ctx context.Context, key Key) error\n\tFindByHash(ctx context.Context, hash string) (Key, error)\n\t// SetLimit writes the limit as given and returns the updated key.\n\tSetLimit(ctx context.Context, id string, perMinute int) (Key, error)\n\t// Revoke marks the key with this id as revoked.\n\tRevoke(ctx context.Context, id string) error\n\t// ListKeys returns all keys, revoked ones included.\n\tListKeys(ctx context.Context) ([]Key, error)\n\t// AddUsage adds the counts to the stored daily totals, all or nothing.\n\tAddUsage(ctx context.Context, counts map[UsageKey]int64) error\n\t// UsageBetween sums the stored totals per key id. Both days are included.\n\tUsageBetween(ctx context.Context, from, to string) (map[string]int64, error)\n}\n",
+    "internal/gateway/httputil.go": "package gateway\n\nimport (\n\t\"context\"\n\t\"crypto/rand\"\n\t\"crypto/sha256\"\n\t\"encoding/hex\"\n\t\"encoding/json\"\n\t\"log/slog\"\n\t\"net/http\"\n)\n\nconst maxAdminBody = 16 << 10\n\ntype contextKey struct{}\n\n// KeyID returns the id of the API key that Middleware accepted for this request.\nfunc KeyID(ctx context.Context) string {\n\tid, _ := ctx.Value(contextKey{}).(string)\n\treturn id\n}\n\n// hashSecret is a plain SHA-256: secrets are 256 random bits, so they need no slow hash.\nfunc hashSecret(secret string) string {\n\tsum := sha256.Sum256([]byte(secret))\n\treturn hex.EncodeToString(sum[:])\n}\n\ntype usageLine struct {\n\tKeyID    string `json:\"key_id\"`\n\tName     string `json:\"name\"`\n\tRequests int64  `json:\"requests\"`\n}\n\nfunc randomHex(size int) (string, error) {\n\tbuf := make([]byte, size)\n\tif _, err := rand.Read(buf); err != nil {\n\t\treturn \"\", err\n\t}\n\treturn hex.EncodeToString(buf), nil\n}\n\n// readJSON decodes the body into dst. When it returns false it has already answered.\nfunc readJSON(w http.ResponseWriter, r *http.Request, dst any) bool {\n\tdecoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxAdminBody))\n\tif err := decoder.Decode(dst); err != nil {\n\t\twriteError(w, http.StatusBadRequest, \"body must be valid JSON\")\n\t\treturn false\n\t}\n\treturn true\n}\n\nfunc writeJSON(w http.ResponseWriter, status int, body any) {\n\tw.Header().Set(\"Content-Type\", \"application/json\")\n\tw.WriteHeader(status)\n\tif err := json.NewEncoder(w).Encode(body); err != nil {\n\t\tslog.Warn(\"write response\", \"err\", err)\n\t}\n}\n\nfunc writeError(w http.ResponseWriter, status int, message string) {\n\twriteJSON(w, status, map[string]string{\"error\": message})\n}\n\nfunc serverError(w http.ResponseWriter, action string, err error) {\n\tslog.Error(\"admin request failed\", \"action\", action, \"err\", err)\n\twriteError(w, http.StatusInternalServerError, \"internal error\")\n}\n"
+  },
+  "bugs": [
+    {
+      "match": "if !now.Before(w.resetAt) {",
+      "severity": "high",
+      "category": "logic",
+      "keywords": [
+        "resetat",
+        "reset time",
+        "never advanced",
+        "not advanced",
+        "never updated",
+        "not updated",
+        "never moved",
+        "window never",
+        "new window",
+        "unlimited",
+        "quota is not enforced",
+        "limit is not enforced",
+        "after the first window",
+        "first minute"
+      ],
+      "expected": "When the window has ended only the count is reset, resetAt stays in the past. From then on every request resets the count to zero, so after the first minute the quota is never enforced again and X-RateLimit-Reset is wrong.",
+      "until": "w.count = 0",
+      "line": 110,
+      "end_line": 111
+    },
+    {
+      "match": "return u.pending",
+      "severity": "high",
+      "category": "concurrency",
+      "keywords": [
+        "data race",
+        "race condition",
+        "concurrent map",
+        "live map",
+        "internal map",
+        "shared map",
+        "same map",
+        "copy of the map",
+        "return a copy",
+        "copy the map",
+        "maps.clone",
+        "after the lock",
+        "outside the lock",
+        "without the lock"
+      ],
+      "expected": "snapshot returns the live map, not a copy. usageReport iterates over it after the mutex was released while requests write to it, which ends in the fatal error 'concurrent map iteration and map write' and takes the gateway down.",
+      "line": 189,
+      "end_line": 189
+    },
+    {
+      "match": "writeError(w, http.StatusBadRequest, \"limit must be from 1 to 100000\")",
+      "severity": "high",
+      "category": "control-flow",
+      "keywords": [
+        "missing return",
+        "return after",
+        "no return",
+        "does not return",
+        "doesn't return",
+        "falls through",
+        "fall through",
+        "continues",
+        "still saved",
+        "still stored",
+        "invalid limit"
+      ],
+      "expected": "There is no return after the 400. The invalid limit is still written to the store and a second JSON body is sent. A limit of 0 or below locks the client out, a huge one lifts the quota.",
+      "line": 291,
+      "end_line": 291
+    },
+    {
+      "match": "delete(g.cache, id)",
+      "severity": "critical",
+      "category": "cache-invalidation",
+      "keywords": [
+        "wrong key",
+        "keyed by hash",
+        "key hash",
+        "by hash",
+        "not the hash",
+        "instead of the hash",
+        "cache is not invalidated",
+        "never invalidated",
+        "not evicted",
+        "never evicted",
+        "stays in the cache",
+        "still cached",
+        "no-op",
+        "revoked key"
+      ],
+      "expected": "The cache is keyed by the hash of the secret, but the entry is deleted by key id, so nothing is removed. A revoked, possibly leaked key keeps working until its cache entry expires, up to 15 minutes.",
+      "line": 325,
+      "end_line": 325
+    }
+  ],
+  "traps": [
+    {
+      "keywords": [
+        "bcrypt",
+        "weak hash",
+        "slow hash",
+        "timing attack"
+      ],
+      "match": "sum := sha256.Sum256([]byte(token))",
+      "why": "Hashing gives equal lengths for the constant-time comparison; it is not password storage.",
+      "line": 234,
+      "end_line": 234
+    },
+    {
+      "keywords": [
+        "ignores the context",
+        "propagate the context",
+        "should use ctx",
+        "context.background"
+      ],
+      "match": "ctx, cancel := context.WithTimeout(context.Background(), flushTimeout)",
+      "why": "The last flush runs after the caller's context was cancelled, so it must not derive from it.",
+      "line": 213,
+      "end_line": 213
+    }
+  ]
+}

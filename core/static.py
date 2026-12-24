@@ -164,7 +164,10 @@ def _is_fixed(node: ast.AST, names: dict[str, list[ast.AST]], depth: int = 0) ->
     if isinstance(node, (ast.ListComp, ast.GeneratorExp)):
         return _is_fixed(node.elt, names, depth)
     if isinstance(node, ast.Subscript):
-        return isinstance(node.value, ast.Name) and node.value.id.isupper() and _is_fixed(node.value, names, depth)
+        # TABLE[key]: whatever the key is, only an entry of a constant table comes out
+        return isinstance(node.value, ast.Name) and node.value.id.isupper() or _is_fixed(node.value, names, depth)
+    if isinstance(node, ast.Attribute):
+        return _is_fixed(node.value, names, depth)
     if isinstance(node, ast.Call):
         if isinstance(node.func, ast.Attribute) and node.func.attr == "join" and len(node.args) == 1:
             return _is_fixed(node.func.value, names, depth) and _is_fixed(node.args[0], names, depth)
@@ -268,12 +271,13 @@ def run_mypy(path: Path) -> list[Finding]:
                 "--no-error-summary", "--no-color-output", "--hide-error-context", "--no-pretty",
                 "--cache-dir", _cache_dir("mypy"), path.name], str(path.parent), timeout=120)
     findings = []
+    stops = re.search(r"\babort\(", path.read_text(encoding="utf-8"))      # ends the function, which mypy cannot know without the framework
     for line in out.splitlines():
         m = MYPY_LINE.match(line.strip())
         if not m:
             continue
         row, msg, code = int(m.group(1)), m.group(2).strip(), m.group(3) or "misc"
-        if code in MYPY_IGNORE:
+        if code in MYPY_IGNORE or code == "union-attr" and '"None"' in msg and stops:
             continue
         findings.append(_f("mypy", row, row, MYPY_SEVERITY.get(code, "low"), f"Type error: {msg[:70]}", msg,
                            f"mypy [{code}]: {msg}", rule_id=f"mypy:{code}"))
@@ -300,6 +304,8 @@ def run_go_vet(path: Path) -> tuple[list[Finding], str]:
     text = (p.stdout or "") + (p.stderr or "")
     if GO_NEEDS_DEPS.search(text):
         return [], "skipped (the file imports packages outside the standard library)"
+    if re.search(r": undefined: \w+", text):
+        return [], "skipped (the file uses names from other files of its package)"
     findings = []
     for line in text.splitlines():
         m = GOVET_LINE.match(line.strip().removeprefix("vet: "))
@@ -425,13 +431,14 @@ INSERTED = re.compile(r"\$\{([^{}]*)\}|(?<![$\w])\{([^{}]*)\}")
 
 def _only_constants(text: str, code: str) -> bool:
     """SQL text whose inserted parts are constants of this file (`${ORDER_COLUMNS}`) or lists of placeholders ("$1, $2")."""
-    parts = [(a or b).strip() for a, b in INSERTED.findall(text)]
+    literals = [x for x in re.findall(r"`[^`]*`", text) if SQL_KW.search(x.replace("\n", " "))]
+    parts = [(a or b).strip() for a, b in INSERTED.findall("\n".join(literals) or text)]       # the text itself, not the bound values behind it
     if not parts or re.search(r"[\"'`]\s*\+|\+\s*[\"'`]", text):
         return False
 
     def fixed(part: str) -> bool:
         if re.fullmatch(r"[A-Z][A-Z0-9_]*", part):
-            return bool(re.search(rf"\b{part}\b\s*(?::[^=\n]+)?=\s*[(\[]?\s*(?:[rbuf]?[\"'`]|Object\.freeze)", code))
+            return bool(re.search(rf"(?s)\bimport\b[^;=]*\b{part}\b[^;=]*\bfrom\b|\b{part}\b\s*(?::[^=\n]+)?=\s*[(\[]?\s*(?:[rbuf]?[\"'`]|Object\.freeze)", code))
         listed = re.match(r"(\w+)\.join\(", part)
         return bool(listed and re.search(rf"\b{listed.group(1)}\b(?:\.push\(|\s*=)[^;]{{0,200}}\$\$\{{", code))
     return all(fixed(p) for p in parts)

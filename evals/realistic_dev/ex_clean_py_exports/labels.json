@@ -1,0 +1,87 @@
+{
+ "id": "ex_clean_py_exports",
+ "filename": "app/exports/views.py",
+ "context": [
+  "app/db.py",
+  "app/auth.py",
+  "app/queue.py",
+  "app/exports/models.py"
+ ],
+ "tags": [
+  "python",
+  "flask",
+  "sqlalchemy",
+  "csv",
+  "clean"
+ ],
+ "bugs": [],
+ "traps": [
+  {
+   "keywords": [
+    "sql injection",
+    "injection",
+    "f-string",
+    "string interpolation",
+    "parameterize",
+    "parameterise"
+   ],
+   "match": "f\"SELECT {', '.join(definition.columns)} FROM {definition.table}\"",
+   "why": "Table, columns and order come from constants in DATASETS. The user only picks keys that are checked in _parse_spec, and all values are bound parameters."
+  },
+  {
+   "keywords": [
+    "off-by-one",
+    "off by one",
+    "extra day",
+    "one day too many",
+    "includes the next day"
+   ],
+   "match": "\"end\": datetime.combine(spec.last_day + timedelta(days=1), time.min, timezone.utc),",
+   "why": "The end is exclusive (<), so adding one day includes exactly the whole last day."
+  },
+  {
+   "keywords": [
+    "stream_with_context",
+    "request context",
+    "application context",
+    "working outside of",
+    "connection closed",
+    "session closed"
+   ],
+   "match": "response = Response(_csv_chunks(spec), mimetype=\"text/csv\")",
+   "why": "The generator uses no request data and opens its own connection."
+  },
+  {
+   "keywords": [
+    "broad except",
+    "too broad",
+    "bare except",
+    "swallow",
+    "catch-all",
+    "overly broad"
+   ],
+   "match": "except Exception:",
+   "why": "It cleans up, marks the job as failed and raises again, so nothing is hidden."
+  },
+  {
+   "keywords": [
+    "path traversal",
+    "directory traversal",
+    "arbitrary file",
+    "sanitize"
+   ],
+   "match": "return EXPORT_DIR / f\"{job_id}.csv\"",
+   "why": "The id is a server-made uuid and the row is looked up for the account before the path is built."
+  },
+  {
+   "keywords": [
+    "race condition",
+    "toctou",
+    "check-then-act",
+    "atomic"
+   ],
+   "match": "if active >= MAX_ACTIVE_JOBS:",
+   "why": "The limit is documented as a courtesy limit, exceeding it slightly does no harm."
+  }
+ ]
+}

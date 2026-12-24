@@ -1,0 +1,128 @@
+{
+ "id": "ex_java_invoices",
+ "filename": "src/main/java/com/acme/billing/invoice/InvoiceService.java",
+ "context": [
+  "src/main/java/com/acme/billing/invoice/Invoice.java",
+  "src/main/java/com/acme/billing/invoice/InvoiceLine.java",
+  "src/main/java/com/acme/billing/invoice/InvoiceStatus.java",
+  "src/main/java/com/acme/billing/invoice/InvoiceRepository.java",
+  "src/main/java/com/acme/billing/invoice/Payment.java",
+  "src/main/java/com/acme/billing/invoice/PaymentRepository.java",
+  "src/main/java/com/acme/billing/invoice/ReminderOutbox.java"
+ ],
+ "tags": [
+  "java",
+  "spring",
+  "jpa",
+  "pdf",
+  "scheduling"
+ ],
+ "bugs": [
+  {
+   "match": "NUMBER_YEAR = DateTimeFormatter.ofPattern(\"YYYY\")",
+   "severity": "medium",
+   "category": "datetime",
+   "keywords": [
+    "week-based",
+    "week based",
+    "week year",
+    "week-year",
+    "yyyy vs",
+    "use yyyy",
+    "\"yyyy\"",
+    "'yyyy'",
+    "`yyyy`",
+    "uuuu",
+    "wrong year",
+    "end of december",
+    "last days of december"
+   ],
+   "expected": "YYYY is the week-based year, not the calendar year. Invoices issued in the last days of December (or the first of January) can get the wrong year in their legal number, for example INV-2026 on 2025-12-30."
+  },
+  {
+   "match": "if (invoice.outstanding().equals(BigDecimal.ZERO)) {",
+   "severity": "high",
+   "category": "comparison",
+   "keywords": [
+    "compareto",
+    "signum",
+    "scale",
+    "0.00",
+    "bigdecimal.equals",
+    "equals on bigdecimal",
+    "equals() on bigdecimal",
+    "never paid",
+    "never marked",
+    "never set to paid"
+   ],
+   "expected": "BigDecimal.equals also compares the scale, and 0.00 is not equal to 0. A fully paid invoice never becomes PAID, so the customer keeps getting reminders. Use signum() == 0 or compareTo."
+  },
+  {
+   "match": "remind(id, today);",
+   "severity": "high",
+   "category": "transaction",
+   "keywords": [
+    "self-invocation",
+    "self invocation",
+    "self-call",
+    "proxy",
+    "same class",
+    "same bean",
+    "internal call",
+    "requires_new",
+    "not transactional",
+    "no transaction",
+    "without a transaction",
+    "detached",
+    "not persisted",
+    "never persisted",
+    "never saved"
+   ],
+   "expected": "remind is called on this, so the Spring proxy is bypassed and @Transactional(REQUIRES_NEW) has no effect. The loaded invoice is detached and its status, reminder date and count are never saved, while the mail is queued. Customers get the first reminder again every day."
+  },
+  {
+   "match": "return buffer.toByteArray();",
+   "severity": "high",
+   "category": "resource-order",
+   "keywords": [
+    "before the document is closed",
+    "before document.close",
+    "before close",
+    "before closing",
+    "not closed",
+    "until close",
+    "closed after",
+    "close the document",
+    "truncated",
+    "incomplete",
+    "corrupt",
+    "invalid pdf",
+    "trailer",
+    "unflushed"
+   ],
+   "expected": "The bytes are copied before document.close() runs in finally. The PDF writer only writes the remaining content, the cross-reference table and the trailer on close, so the returned file is incomplete and cannot be opened."
+  }
+ ],
+ "traps": [
+  {
+   "keywords": [
+    "arithmeticexception",
+    "non-terminating",
+    "rounding mode",
+    "precision loss"
+   ],
+   "match": "BigDecimal tax = net.multiply(input.taxRate()).divide(HUNDRED, 2, RoundingMode.HALF_UP);",
+   "why": "divide has a scale and a rounding mode, and rounding per line is the documented rule."
+  },
+  {
+   "keywords": [
+    "race condition",
+    "check-then-act",
+    "toctou",
+    "duplicate payment"
+   ],
+   "match": "if (payments.existsByInvoiceIdAndReference(invoiceId, reference)) {",
+   "why": "The invoice row is locked before the check, and the table has a unique constraint."
+  }
+ ]
+}

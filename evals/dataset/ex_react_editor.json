@@ -1,0 +1,133 @@
+{
+  "id": "ex_react_editor",
+  "filename": "src/features/editor/DocumentEditor.tsx",
+  "split": "dev",
+  "suite": "realistic-dev",
+  "tags": [
+    "realistic-dev",
+    "typescript",
+    "react",
+    "tsx",
+    "frontend"
+  ],
+  "code": "import { memo, useCallback, useEffect, useMemo, useState } from \"react\";\nimport type { FormEvent, KeyboardEvent } from \"react\";\n\nimport {\n  ConflictError,\n  createComment,\n  deleteComment,\n  fetchComments,\n  fetchDocument,\n  saveDocument,\n  setCommentResolved,\n} from \"../../api/documents\";\nimport type { CommentDto } from \"../../api/documents\";\n\nconst AUTOSAVE_DELAY_MS = 1500;\nconst RETRY_DELAY_MS = 10_000;\nconst MAX_COMMENT_LENGTH = 2000;\n\ninterface DocumentEditorProps {\n  /** The page renders this component with key={documentId}, so state never crosses documents. */\n  documentId: string;\n  currentUserId: string;\n  /** The page blocks in-app navigation while this reports true. Pass a stable function. */\n  onDirtyChange?: (dirty: boolean) => void;\n}\n\nfunction escapeRegExp(text: string): string {\n  return text.replace(/[.*+?^${}()|[\\]\\\\]/g, \"\\\\$&\");\n}\n\n/** Wrap every occurrence of the filter text in a <mark>. */\nfunction highlight(body: string, filter: string): string {\n  if (!filter) {\n    return body;\n  }\n  return body.replace(new RegExp(escapeRegExp(filter), \"gi\"), \"<mark>$&</mark>\");\n}\n\nfunction countWords(text: string): number {\n  const trimmed = text.trim();\n  return trimmed === \"\" ? 0 : trimmed.split(/\\s+/).length;\n}\n\ninterface CommentItemProps {\n  comment: CommentDto;\n  filter: string;\n  canDelete: boolean;\n  onToggle: (commentId: string, resolved: boolean) => void;\n  onDelete: (commentId: string) => void;\n}\n\n/** Long documents collect hundreds of comments, so rows only render when their props change. */\nconst CommentItem = memo(function CommentItem({\n  comment,\n  filter,\n  canDelete,\n  onToggle,\n  onDelete,\n}: CommentItemProps) {\n  return (\n    <li className={comment.resolved ? \"comment comment--resolved\" : \"comment\"}>\n      <header>\n        <strong>{comment.authorName}</strong>\n        <time dateTime={comment.createdAt}>{new Date(comment.createdAt).toLocaleString()}</time>\n      </header>\n      <p dangerouslySetInnerHTML={{ __html: highlight(comment.body, filter) }} />\n      <footer>\n        <button type=\"button\" onClick={() => onToggle(comment.id, !comment.resolved)}>\n          {comment.resolved ? \"Reopen\" : \"Resolve\"}\n        </button>\n        {canDelete && (\n          <button type=\"button\" onClick={() => onDelete(comment.id)}>\n            Delete\n          </button>\n        )}\n      </footer>\n    </li>\n  );\n});\n\nexport function DocumentEditor({ documentId, currentUserId, onDirtyChange }: DocumentEditorProps) {\n  const [loading, setLoading] = useState(true);\n  const [loadError, setLoadError] = useState(false);\n\n  const [title, setTitle] = useState(\"\");\n  const [content, setContent] = useState(\"\");\n  const [version, setVersion] = useState(0);\n  const [dirty, setDirty] = useState(false);\n  const [saving, setSaving] = useState(false);\n  const [saveFailed, setSaveFailed] = useState(false);\n  const [conflict, setConflict] = useState(false);\n  const [savedAt, setSavedAt] = useState<Date | null>(null);\n\n  const [comments, setComments] = useState<CommentDto[]>([]);\n  const [filter, setFilter] = useState(\"\");\n  const [showResolved, setShowResolved] = useState(true);\n  const [draft, setDraft] = useState(\"\");\n  const [posting, setPosting] = useState(false);\n  const [commentError, setCommentError] = useState<string | null>(null);\n\n  useEffect(() => {\n    const controller = new AbortController();\n    Promise.all([\n      fetchDocument(documentId, controller.signal),\n      fetchComments(documentId, controller.signal),\n    ])\n      .then(([doc, loadedComments]) => {\n        if (controller.signal.aborted) {\n          return;\n        }\n        setTitle(doc.title);\n        setContent(doc.content);\n        setVersion(doc.version);\n        setSavedAt(new Date(doc.updatedAt));\n        setComments(loadedComments);\n        setLoading(false);\n      })\n      .catch(() => {\n        if (!controller.signal.aborted) {\n          setLoadError(true);\n          setLoading(false);\n        }\n      });\n    return () => controller.abort();\n  }, [documentId]);\n\n  useEffect(() => {\n    onDirtyChange?.(dirty);\n  }, [dirty, onDirtyChange]);\n\n  const save = useCallback(async () => {\n    setSaving(true);\n    try {\n      const saved = await saveDocument(documentId, { title, content, version });\n      setVersion(saved.version);\n      setSavedAt(new Date(saved.updatedAt));\n      setSaveFailed(false);\n      setDirty(false);\n    } catch (error) {\n      if (error instanceof ConflictError) {\n        setConflict(true);\n      } else {\n        setSaveFailed(true);\n      }\n    } finally {\n      setSaving(false);\n    }\n  }, [documentId, title, content, version]);\n\n  // Autosave after a pause in typing. Only one save runs at a time, because each one\n  // needs the version that the previous one returned.\n  useEffect(() => {\n    if (!dirty || saving || conflict) {\n      return;\n    }\n    const timer = window.setTimeout(() => void save(), saveFailed ? RETRY_DELAY_MS : AUTOSAVE_DELAY_MS);\n    return () => window.clearTimeout(timer);\n  }, [dirty, saving, conflict, saveFailed, save]);\n\n  // Do not wait for the timer when the tab is closed or sent to the background.\n  useEffect(() => {\n    const handleVisibilityChange = () => {\n      if (document.visibilityState === \"hidden\" && dirty && !saving && !conflict) {\n        void save();\n      }\n    };\n    document.addEventListener(\"visibilitychange\", handleVisibilityChange);\n    return () => document.removeEventListener(\"visibilitychange\", handleVisibilityChange);\n  }, []);\n\n  const handleKeyDown = (event: KeyboardEvent<HTMLElement>) => {\n    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === \"s\") {\n      event.preventDefault();\n      if (dirty && !saving && !conflict) {\n        void save();\n      }\n    }\n  };\n\n  const handleToggle = useCallback(\n    async (commentId: string, resolved: boolean) => {\n      setCommentError(null);\n      try {\n        const updated = await setCommentResolved(documentId, commentId, resolved);\n        setComments((current) => {\n          const next = [...current];\n          const target = next.find((comment) => comment.id === commentId);\n          if (target) {\n            target.resolved = updated.resolved;\n          }\n          return next;\n        });\n      } catch {\n        setCommentError(\"The comment could not be updated.\");\n      }\n    },\n    [documentId],\n  );\n\n  const handleDelete = useCallback(\n    async (commentId: string) => {\n      if (!window.confirm(\"Delete this comment?\")) {\n        return;\n      }\n      setCommentError(null);\n      try {\n        await deleteComment(documentId, commentId);\n        setComments((current) => current.filter((comment) => comment.id !== commentId));\n      } catch {\n        setCommentError(\"The comment could not be deleted.\");\n      }\n    },\n    [documentId],\n  );\n\n  const handleSubmitComment = async (event: FormEvent) => {\n    event.preventDefault();\n    const body = draft.trim();\n    if (!body || posting) {\n      return;\n    }\n    setPosting(true);\n    setCommentError(null);\n    try {\n      const created = await createComment(documentId, body);\n      setComments((current) => [...current, created]);\n      setDraft(\"\");\n    } catch {\n      setCommentError(\"The comment could not be posted.\");\n    } finally {\n      setPosting(false);\n    }\n  };\n\n  const activeFilter = filter.trim();\n  const visibleComments = useMemo(() => {\n    const needle = activeFilter.toLowerCase();\n    return comments\n      .filter((comment) => showResolved || !comment.resolved)\n      .filter((comment) => comment.body.toLowerCase().includes(needle))\n      .sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));\n  }, [comments, activeFilter, showResolved]);\n  const openCount = comments.filter((comment) => !comment.resolved).length;\n\n  if (loading) {\n    return <p role=\"status\">Loading...</p>;\n  }\n  if (loadError) {\n    return <p role=\"alert\">This document could not be loaded. Reload the page to try again.</p>;\n  }\n\n  let saveStatus = savedAt ? `Saved ${savedAt.toLocaleTimeString()}` : \"\";\n  if (conflict) {\n    saveStatus = \"Somebody else changed this document. Copy your text and reload the page.\";\n  } else if (saving) {\n    saveStatus = \"Saving...\";\n  } else if (saveFailed) {\n    saveStatus = \"Not saved. Trying again shortly.\";\n  } else if (dirty) {\n    saveStatus = \"Unsaved changes\";\n  }\n\n  return (\n    <div className=\"editor\">\n      <main onKeyDown={handleKeyDown}>\n        <input\n          aria-label=\"Title\"\n          value={title}\n          onChange={(event) => {\n            setTitle(event.target.value);\n            setDirty(true);\n          }}\n        />\n        <textarea\n          aria-label=\"Content\"\n          value={content}\n          onChange={(event) => {\n            setContent(event.target.value);\n            setDirty(true);\n          }}\n        />\n        <p role=\"status\">\n          {saveStatus} - {countWords(content)} words\n        </p>\n      </main>\n\n      <aside aria-label=\"Comments\">\n        <h2>Comments ({openCount} open)</h2>\n        <input\n          type=\"search\"\n          aria-label=\"Filter comments\"\n          value={filter}\n          onChange={(event) => setFilter(event.target.value)}\n        />\n        <label>\n          <input\n            type=\"checkbox\"\n            checked={showResolved}\n            onChange={(event) => setShowResolved(event.target.checked)}\n          />\n          Show resolved\n        </label>\n        {commentError && <p role=\"alert\">{commentError}</p>}\n        <ul>\n          {visibleComments.map((comment) => (\n            <CommentItem\n              key={comment.id}\n              comment={comment}\n              filter={activeFilter}\n              canDelete={comment.authorId === currentUserId}\n              onToggle={handleToggle}\n              onDelete={handleDelete}\n            />\n          ))}\n        </ul>\n        <form onSubmit={handleSubmitComment}>\n          <textarea\n            aria-label=\"New comment\"\n            maxLength={MAX_COMMENT_LENGTH}\n            value={draft}\n            disabled={posting}\n            onChange={(event) => setDraft(event.target.value)}\n          />\n          <button type=\"submit\" disabled={posting || draft.trim() === \"\"}>\n            Comment\n          </button>\n        </form>\n      </aside>\n    </div>\n  );\n}\n",
+  "context_files": {
+    "src/api/documents.ts": "export interface DocumentDto {\n  id: string;\n  title: string;\n  content: string;\n  version: number;\n  updatedAt: string;\n}\n\nexport interface CommentDto {\n  id: string;\n  authorId: string;\n  authorName: string;\n  /** Exactly what the author typed. */\n  body: string;\n  resolved: boolean;\n  createdAt: string;\n}\n\n/** Somebody else saved the document after the version that was sent. */\nexport class ConflictError extends Error {}\n\n// Browsers refuse keepalive requests with more than 64 KiB of body.\nconst KEEPALIVE_LIMIT = 60_000;\n\nasync function request<T>(method: string, url: string, body?: unknown, signal?: AbortSignal): Promise<T> {\n  const payload = body === undefined ? undefined : JSON.stringify(body);\n  const response = await fetch(url, {\n    method,\n    signal,\n    credentials: \"same-origin\",\n    headers: payload ? { \"Content-Type\": \"application/json\" } : undefined,\n    body: payload,\n    keepalive: payload !== undefined && new Blob([payload]).size < KEEPALIVE_LIMIT,\n  });\n  if (response.status === 409) {\n    throw new ConflictError(\"version conflict\");\n  }\n  if (!response.ok) {\n    throw new Error(`${method} ${url} answered ${response.status}`);\n  }\n  return response.status === 204 ? (undefined as T) : ((await response.json()) as T);\n}\n\nconst base = (documentId: string) => `/api/documents/${encodeURIComponent(documentId)}`;\n\nexport const fetchDocument = (id: string, signal?: AbortSignal) =>\n  request<DocumentDto>(\"GET\", base(id), undefined, signal);\n\nexport const saveDocument = (id: string, changes: Pick<DocumentDto, \"title\" | \"content\" | \"version\">) =>\n  request<DocumentDto>(\"PUT\", base(id), changes);\n\nexport const fetchComments = (id: string, signal?: AbortSignal) =>\n  request<CommentDto[]>(\"GET\", `${base(id)}/comments`, undefined, signal);\n\nexport const createComment = (id: string, body: string) =>\n  request<CommentDto>(\"POST\", `${base(id)}/comments`, { body });\n\nexport const setCommentResolved = (id: string, commentId: string, resolved: boolean) =>\n  request<CommentDto>(\"PATCH\", `${base(id)}/comments/${encodeURIComponent(commentId)}`, { resolved });\n\nexport const deleteComment = (id: string, commentId: string) =>\n  request<void>(\"DELETE\", `${base(id)}/comments/${encodeURIComponent(commentId)}`);\n"
+  },
+  "bugs": [
+    {
+      "match": "<p dangerouslySetInnerHTML={{ __html: highlight(comment.body, filter) }} />",
+      "severity": "critical",
+      "category": "xss",
+      "keywords": [
+        "xss",
+        "cross-site scripting",
+        "dangerouslysetinnerhtml",
+        "sanitiz",
+        "sanitis",
+        "unescaped",
+        "not escaped",
+        "escape the",
+        "html injection",
+        "script injection"
+      ],
+      "expected": "The comment text is exactly what another user typed and is inserted as HTML without escaping. Any commenter can run scripts in the session of everybody who opens the document (stored XSS).",
+      "line": 66,
+      "end_line": 66
+    },
+    {
+      "match": "setDirty(false);",
+      "severity": "high",
+      "category": "data-loss",
+      "keywords": [
+        "while the save",
+        "while saving",
+        "during the save",
+        "during save",
+        "in flight",
+        "in-flight",
+        "newer edits",
+        "typed during",
+        "typed while",
+        "edits made",
+        "changes made",
+        "lost edit",
+        "unsaved edits",
+        "race"
+      ],
+      "expected": "When a save finishes, dirty is cleared even if the user typed on while the request was running. Those edits are shown as saved and the autosave does not run for them, so they are lost unless the user types again.",
+      "line": 138,
+      "end_line": 138
+    },
+    {
+      "match": "if (document.visibilityState === \"hidden\" && dirty && !saving && !conflict) {",
+      "severity": "high",
+      "category": "stale-closure",
+      "keywords": [
+        "stale",
+        "closure",
+        "dependency array",
+        "dependencies",
+        "deps",
+        "empty array",
+        "first render",
+        "initial render",
+        "initial value",
+        "never fires",
+        "never saves",
+        "exhaustive-deps"
+      ],
+      "expected": "The listener is registered once with an empty dependency list and keeps the values of the first render, where dirty is false. It never saves, so the last edits are lost when the tab is closed.",
+      "until": "}, []);",
+      "line": 163,
+      "end_line": 169
+    },
+    {
+      "match": "target.resolved = updated.resolved;",
+      "severity": "medium",
+      "category": "state-mutation",
+      "keywords": [
+        "mutat",
+        "same reference",
+        "same object",
+        "immutab",
+        "in place",
+        "in-place",
+        "memo",
+        "does not re-render",
+        "doesn't re-render",
+        "not rerender",
+        "new object"
+      ],
+      "expected": "The comment object is changed in place. CommentItem is memoized and receives the same reference, so the row does not render again and still shows the old state and button after resolving or reopening.",
+      "line": 189,
+      "end_line": 189
+    }
+  ],
+  "traps": [
+    {
+      "keywords": [
+        "redos",
+        "regex injection",
+        "invalid regular expression",
+        "catastrophic"
+      ],
+      "match": "return body.replace(new RegExp(escapeRegExp(filter), \"gi\")",
+      "why": "The filter is escaped before it goes into the RegExp.",
+      "line": 36,
+      "end_line": 36
+    },
+    {
+      "keywords": [
+        "mutates state",
+        "sorts in place",
+        "sort mutates",
+        "copy before"
+      ],
+      "match": ".sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));",
+      "why": "filter() has already created new arrays, so the state is not sorted in place.",
+      "line": 241,
+      "end_line": 241
+    }
+  ]
+}

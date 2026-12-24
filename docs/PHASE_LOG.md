@@ -538,3 +538,9 @@ around them as fits. One limit remains: when code removed at a single place woul
 `REVIEW_PART_LINES=400` replaces `COMPRESS_OVER_LINES`. Long files take more requests: a 1,600-line file is 5 parts per agent.
 
 Tested with stand-in models and mocked servers only (`tests/test_long_files.py`), not yet with a real model.
+
+## 2026-12-23, evening: after 12% on the realistic files
+
+The pipeline is the same; its parts were repaired: verifier (names, kinds, quotes), critic (proof rule), specialists (complete scope, questions about
+lines from `core/leads.py`, entry-point table), merging of double findings, answers with small slips, false alarms of ruff, tsc, bandit, semgrep, go vet and the
+built-in rules on framework code. New: suite `realistic-dev` (22 practice files, 81 problems). Causes, numbers and limits: `docs/BENCHMARK_BASELINE.md`.

@@ -1,0 +1,132 @@
+{
+  "id": "ex_py_booking",
+  "filename": "app/routers/appointments.py",
+  "split": "dev",
+  "suite": "realistic-dev",
+  "tags": [
+    "realistic-dev",
+    "python",
+    "fastapi",
+    "sqlalchemy",
+    "payments"
+  ],
+  "code": "\"\"\"Appointment endpoints: free slots, booking, moving, cancelling, receipts.\n\nA booking is written as `pending` first, then paid, then `confirmed`. Pending rows\nhold the slot. If the process dies in between, jobs/reconcile_payments.py asks the\nprocessor what happened and confirms or releases the row within fifteen minutes.\n\"\"\"\nimport logging\nfrom datetime import date, datetime, timedelta, timezone\nfrom zoneinfo import ZoneInfo\n\nfrom fastapi import APIRouter, Depends, HTTPException, Query, status\nfrom pydantic import AwareDatetime, BaseModel, ConfigDict\nfrom sqlalchemy import select\nfrom sqlalchemy.orm import Session\n\nfrom app import payments\nfrom app.deps import get_current_customer, get_db\nfrom app.models import Appointment, Customer, Practitioner, Service\n\nlogger = logging.getLogger(__name__)\n\nrouter = APIRouter(prefix=\"/appointments\", tags=[\"appointments\"])\n\nSLOT_STEP = timedelta(minutes=15)\nMAX_ADVANCE = timedelta(days=180)\nRESCHEDULE_NOTICE = timedelta(hours=24)\n\n# Customers get everything back with a day of notice, half of it after that.\nFULL_REFUND_NOTICE_HOURS = 24\nLATE_REFUND_PERCENT = 50\n\nACTIVE_STATUSES = (\"pending\", \"confirmed\")\n\n\nclass BookingRequest(BaseModel):\n    service_id: int\n    starts_at: AwareDatetime\n\n\nclass RescheduleRequest(BaseModel):\n    starts_at: AwareDatetime\n\n\nclass AppointmentOut(BaseModel):\n    model_config = ConfigDict(from_attributes=True)\n\n    id: int\n    service_id: int\n    practitioner_id: int\n    starts_at: datetime\n    ends_at: datetime\n    status: str\n    price_cents: int\n    refunded_cents: int\n\n\nclass SlotOut(BaseModel):\n    starts_at: datetime\n    ends_at: datetime\n\n\nclass ReceiptOut(BaseModel):\n    appointment_id: int\n    customer_name: str\n    customer_email: str\n    service_title: str\n    starts_at: datetime\n    paid_cents: int\n    refunded_cents: int\n    payment_reference: str\n\n\ndef _utcnow() -> datetime:\n    return datetime.now(timezone.utc)\n\n\ndef _get_active_service(db: Session, service_id: int) -> Service:\n    service = db.get(Service, service_id)\n    if service is None or not service.active:\n        raise HTTPException(status.HTTP_404_NOT_FOUND, \"Service not found\")\n    return service\n\n\ndef _load_owned(\n    db: Session, appointment_id: int, customer: Customer, for_update: bool = False\n) -> Appointment:\n    \"\"\"Load an appointment of the signed-in customer, or answer 404.\"\"\"\n    query = select(Appointment).where(\n        Appointment.id == appointment_id,\n        Appointment.customer_id == customer.id,\n    )\n    if for_update:\n        query = query.with_for_update()\n    appointment = db.scalars(query).one_or_none()\n    if appointment is None:\n        raise HTTPException(status.HTTP_404_NOT_FOUND, \"Appointment not found\")\n    return appointment\n\n\ndef _lock_calendar(db: Session, practitioner_id: int) -> None:\n    \"\"\"Serialize writes to one calendar until the transaction ends.\"\"\"\n    db.execute(\n        select(Practitioner.id).where(Practitioner.id == practitioner_id).with_for_update()\n    )\n\n\ndef _has_conflict(\n    db: Session,\n    practitioner_id: int,\n    start: datetime,\n    end: datetime,\n    ignore_id: int | None = None,\n) -> bool:\n    \"\"\"Tell whether the practitioner is already taken between start and end.\"\"\"\n    query = select(Appointment.id).where(\n        Appointment.practitioner_id == practitioner_id,\n        Appointment.status.in_(ACTIVE_STATUSES),\n        Appointment.starts_at >= start,\n        Appointment.starts_at < end,\n    )\n    if ignore_id is not None:\n        query = query.where(Appointment.id != ignore_id)\n    return db.scalars(query.limit(1)).first() is not None\n\n\ndef _check_bookable(practitioner: Practitioner, start: datetime, end: datetime) -> None:\n    \"\"\"Reject times in the past, too far ahead, or outside opening hours.\"\"\"\n    now = _utcnow()\n    if start <= now:\n        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, \"Start time is in the past\")\n    if start - now > MAX_ADVANCE:\n        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, \"Start time is too far ahead\")\n\n    # Opening hours are wall-clock times at the practice.\n    zone = ZoneInfo(practitioner.timezone)\n    local_start = start.astimezone(zone)\n    local_end = end.astimezone(zone)\n    same_day = local_start.date() == local_end.date()\n    if (\n        not same_day\n        or local_start.time() < practitioner.opens_at\n        or local_end.time() > practitioner.closes_at\n    ):\n        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, \"Outside opening hours\")\n\n\n@router.get(\"/slots\", response_model=list[SlotOut])\ndef list_free_slots(\n    service_id: int,\n    day: date,\n    db: Session = Depends(get_db),\n) -> list[SlotOut]:\n    \"\"\"Return the free start times for a service on one calendar day. Public.\"\"\"\n    service = _get_active_service(db, service_id)\n    practitioner = service.practitioner\n    zone = ZoneInfo(practitioner.timezone)\n    opening = datetime.combine(day, practitioner.opens_at, zone).astimezone(timezone.utc)\n    closing = datetime.combine(day, practitioner.closes_at, zone).astimezone(timezone.utc)\n\n    busy = db.execute(\n        select(Appointment.starts_at, Appointment.ends_at).where(\n            Appointment.practitioner_id == practitioner.id,\n            Appointment.status.in_(ACTIVE_STATUSES),\n            Appointment.starts_at < closing,\n            Appointment.ends_at > opening,\n        )\n    ).all()\n\n    duration = timedelta(minutes=service.duration_minutes)\n    now = _utcnow()\n    slots = []\n    start = opening\n    while start + duration <= closing:\n        end = start + duration\n        taken = any(b.starts_at < end and b.ends_at > start for b in busy)\n        if start > now and not taken:\n            slots.append(SlotOut(starts_at=start, ends_at=end))\n        start += SLOT_STEP\n    return slots\n\n\n@router.post(\"\", response_model=AppointmentOut, status_code=status.HTTP_201_CREATED)\ndef book_appointment(\n    payload: BookingRequest,\n    db: Session = Depends(get_db),\n    customer: Customer = Depends(get_current_customer),\n) -> Appointment:\n    \"\"\"Reserve the slot, charge the stored card and confirm the booking.\"\"\"\n    service = _get_active_service(db, payload.service_id)\n    start = payload.starts_at.astimezone(timezone.utc)\n    end = start + timedelta(minutes=service.duration_minutes)\n    _check_bookable(service.practitioner, start, end)\n\n    _lock_calendar(db, service.practitioner_id)\n    if _has_conflict(db, service.practitioner_id, start, end):\n        raise HTTPException(status.HTTP_409_CONFLICT, \"This time is no longer available\")\n\n    appointment = Appointment(\n        customer_id=customer.id,\n        practitioner_id=service.practitioner_id,\n        service_id=service.id,\n        starts_at=start,\n        ends_at=end,\n        status=\"pending\",\n        price_cents=service.price_cents,\n        refunded_cents=0,\n    )\n    db.add(appointment)\n    # Commit before talking to the processor so the calendar lock is not held meanwhile.\n    db.commit()\n\n    try:\n        payment_id = payments.charge(\n            token=customer.payment_token,\n            amount_cents=appointment.price_cents,\n            idempotency_key=f\"booking-{customer.id}-{service.id}\",\n        )\n    except payments.PaymentDeclined as exc:\n        appointment.status = \"cancelled\"\n        db.commit()\n        raise HTTPException(status.HTTP_402_PAYMENT_REQUIRED, \"Card was declined\") from exc\n    except payments.PaymentGatewayError as exc:\n        # The outcome is unknown, so the row stays pending for the reconcile job.\n        logger.exception(\"Charge for appointment %s has no result\", appointment.id)\n        raise HTTPException(status.HTTP_502_BAD_GATEWAY, \"Payment is being checked\") from exc\n\n    appointment.payment_id = payment_id\n    appointment.status = \"confirmed\"\n    db.commit()\n    return appointment\n\n\n@router.get(\"\", response_model=list[AppointmentOut])\ndef list_my_appointments(\n    page: int = Query(1, ge=1),\n    per_page: int = Query(20, ge=1, le=100),\n    db: Session = Depends(get_db),\n    customer: Customer = Depends(get_current_customer),\n) -> list[Appointment]:\n    \"\"\"List the customer's appointments, newest first.\"\"\"\n    query = (\n        select(Appointment)\n        .where(Appointment.customer_id == customer.id)\n        .order_by(Appointment.starts_at.desc(), Appointment.id.desc())\n        .offset((page - 1) * per_page)\n        .limit(per_page)\n    )\n    return list(db.scalars(query))\n\n\n@router.post(\"/{appointment_id}/reschedule\", response_model=AppointmentOut)\ndef reschedule_appointment(\n    appointment_id: int,\n    payload: RescheduleRequest,\n    db: Session = Depends(get_db),\n    customer: Customer = Depends(get_current_customer),\n) -> Appointment:\n    \"\"\"Move a confirmed appointment. The price stays as it was paid.\"\"\"\n    appointment = _load_owned(db, appointment_id, customer, for_update=True)\n    if appointment.status != \"confirmed\":\n        raise HTTPException(status.HTTP_409_CONFLICT, \"Only confirmed appointments can move\")\n    if appointment.starts_at - _utcnow() < RESCHEDULE_NOTICE:\n        raise HTTPException(status.HTTP_409_CONFLICT, \"Too late to move this appointment\")\n\n    start = payload.starts_at.astimezone(timezone.utc)\n    end = start + (appointment.ends_at - appointment.starts_at)\n    _check_bookable(appointment.service.practitioner, start, end)\n\n    _lock_calendar(db, appointment.practitioner_id)\n    if _has_conflict(db, appointment.practitioner_id, start, end, ignore_id=appointment.id):\n        raise HTTPException(status.HTTP_409_CONFLICT, \"This time is no longer available\")\n\n    appointment.starts_at = start\n    appointment.ends_at = end\n    db.commit()\n    return appointment\n\n\ndef _refund_amount(appointment: Appointment, now: datetime) -> int:\n    \"\"\"Apply the cancellation policy to the price that was paid.\"\"\"\n    notice_hours = (appointment.starts_at - now).seconds / 3600\n    if notice_hours >= FULL_REFUND_NOTICE_HOURS:\n        return appointment.price_cents\n    return appointment.price_cents * LATE_REFUND_PERCENT // 100\n\n\n@router.post(\"/{appointment_id}/cancel\", response_model=AppointmentOut)\ndef cancel_appointment(\n    appointment_id: int,\n    db: Session = Depends(get_db),\n    customer: Customer = Depends(get_current_customer),\n) -> Appointment:\n    \"\"\"Cancel a confirmed appointment and send the refund.\"\"\"\n    appointment = _load_owned(db, appointment_id, customer, for_update=True)\n    now = _utcnow()\n    if appointment.status != \"confirmed\" or appointment.starts_at <= now:\n        raise HTTPException(status.HTTP_409_CONFLICT, \"This appointment cannot be cancelled\")\n\n    amount = _refund_amount(appointment, now)\n    if amount > 0:\n        # The key makes a retry after a failed commit return the same refund.\n        try:\n            payments.refund(\n                payment_id=appointment.payment_id,\n                amount_cents=amount,\n                idempotency_key=f\"refund-{appointment.id}\",\n            )\n        except (payments.PaymentDeclined, payments.PaymentGatewayError) as exc:\n            logger.exception(\"Refund for appointment %s failed\", appointment.id)\n            raise HTTPException(status.HTTP_502_BAD_GATEWAY, \"Refund failed, try again\") from exc\n\n    appointment.status = \"cancelled\"\n    appointment.refunded_cents = amount\n    db.commit()\n    return appointment\n\n\n@router.get(\"/{appointment_id}/receipt\", response_model=ReceiptOut)\ndef get_receipt(\n    appointment_id: int,\n    db: Session = Depends(get_db),\n    customer: Customer = Depends(get_current_customer),\n) -> ReceiptOut:\n    \"\"\"Return the data for the printable receipt of a paid appointment.\"\"\"\n    appointment = db.get(Appointment, appointment_id)\n    if appointment is None or appointment.payment_id is None:\n        raise HTTPException(status.HTTP_404_NOT_FOUND, \"Receipt not found\")\n    return ReceiptOut(\n        appointment_id=appointment.id,\n        customer_name=appointment.customer.full_name,\n        customer_email=appointment.customer.email,\n        service_title=appointment.service.title,\n        starts_at=appointment.starts_at,\n        paid_cents=appointment.price_cents,\n        refunded_cents=appointment.refunded_cents,\n        payment_reference=appointment.payment_id,\n    )\n",
+  "context_files": {
+    "app/models.py": "\"\"\"ORM models for the booking service.\"\"\"\nfrom datetime import datetime, time, timezone\n\nfrom sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Time\nfrom sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship\nfrom sqlalchemy.types import TypeDecorator\n\n\nclass UtcDateTime(TypeDecorator):\n    \"\"\"Stores UTC and always hands back timezone-aware values.\"\"\"\n\n    impl = DateTime(timezone=True)\n    cache_ok = True\n\n    def process_bind_param(self, value, dialect):\n        return None if value is None else value.astimezone(timezone.utc)\n\n    def process_result_value(self, value, dialect):\n        if value is None:\n            return None\n        if value.tzinfo is None:\n            return value.replace(tzinfo=timezone.utc)\n        return value.astimezone(timezone.utc)\n\n\nclass Base(DeclarativeBase):\n    pass\n\n\nclass Customer(Base):\n    __tablename__ = \"customers\"\n\n    id: Mapped[int] = mapped_column(primary_key=True)\n    email: Mapped[str] = mapped_column(String(255), unique=True)\n    full_name: Mapped[str] = mapped_column(String(120))\n    payment_token: Mapped[str] = mapped_column(String(80))\n\n\nclass Practitioner(Base):\n    __tablename__ = \"practitioners\"\n\n    id: Mapped[int] = mapped_column(primary_key=True)\n    display_name: Mapped[str] = mapped_column(String(120))\n    timezone: Mapped[str] = mapped_column(String(64), default=\"Europe/Dublin\")\n    opens_at: Mapped[time] = mapped_column(Time)\n    closes_at: Mapped[time] = mapped_column(Time)\n\n\nclass Service(Base):\n    __tablename__ = \"services\"\n\n    id: Mapped[int] = mapped_column(primary_key=True)\n    practitioner_id: Mapped[int] = mapped_column(ForeignKey(\"practitioners.id\"), index=True)\n    title: Mapped[str] = mapped_column(String(120))\n    duration_minutes: Mapped[int] = mapped_column(Integer)\n    price_cents: Mapped[int] = mapped_column(Integer)\n    active: Mapped[bool] = mapped_column(Boolean, default=True)\n\n    practitioner: Mapped[Practitioner] = relationship()\n\n\nclass Appointment(Base):\n    __tablename__ = \"appointments\"\n\n    id: Mapped[int] = mapped_column(primary_key=True)\n    customer_id: Mapped[int] = mapped_column(ForeignKey(\"customers.id\"), index=True)\n    practitioner_id: Mapped[int] = mapped_column(ForeignKey(\"practitioners.id\"), index=True)\n    service_id: Mapped[int] = mapped_column(ForeignKey(\"services.id\"))\n    starts_at: Mapped[datetime] = mapped_column(UtcDateTime, index=True)\n    ends_at: Mapped[datetime] = mapped_column(UtcDateTime)\n    status: Mapped[str] = mapped_column(String(16), default=\"pending\")\n    price_cents: Mapped[int] = mapped_column(Integer)\n    refunded_cents: Mapped[int] = mapped_column(Integer, default=0)\n    payment_id: Mapped[str | None] = mapped_column(String(64))\n\n    customer: Mapped[Customer] = relationship()\n    service: Mapped[Service] = relationship()\n",
+    "app/deps.py": "\"\"\"Request-scoped dependencies.\"\"\"\nimport os\n\nfrom fastapi import Depends, HTTPException, Request\nfrom sqlalchemy import create_engine\nfrom sqlalchemy.orm import Session, sessionmaker\n\nfrom app.models import Customer\n\nengine = create_engine(os.environ.get(\"DATABASE_URL\", \"sqlite://\"), pool_pre_ping=True)\nSessionLocal = sessionmaker(bind=engine)\n\n\ndef get_db():\n    with SessionLocal() as session:\n        yield session\n\n\ndef get_current_customer(request: Request, db: Session = Depends(get_db)) -> Customer:\n    \"\"\"SessionMiddleware has already verified the signed cookie.\"\"\"\n    customer_id = request.session.get(\"customer_id\")\n    customer = db.get(Customer, customer_id) if customer_id else None\n    if customer is None:\n        raise HTTPException(status_code=401, detail=\"Sign in first\")\n    return customer\n",
+    "app/payments.py": "\"\"\"Thin client for the card processor.\"\"\"\nimport os\n\nimport httpx\n\nBASE_URL = os.environ.get(\"PAYMENTS_URL\", \"https://payments.internal\")\nAPI_KEY = os.environ.get(\"PAYMENTS_API_KEY\", \"\")\n\n\nclass PaymentDeclined(Exception):\n    \"\"\"The issuer refused the charge. No money has moved.\"\"\"\n\n\nclass PaymentGatewayError(Exception):\n    \"\"\"The processor could not be reached or answered with a server error.\"\"\"\n\n\ndef _post(path: str, body: dict, idempotency_key: str) -> dict:\n    headers = {\"Authorization\": f\"Bearer {API_KEY}\", \"Idempotency-Key\": idempotency_key}\n    try:\n        response = httpx.post(f\"{BASE_URL}{path}\", json=body, headers=headers, timeout=10.0)\n    except httpx.HTTPError as exc:\n        raise PaymentGatewayError(str(exc)) from exc\n    if response.status_code == 402:\n        raise PaymentDeclined(response.json().get(\"reason\", \"declined\"))\n    if response.status_code >= 400:\n        raise PaymentGatewayError(f\"processor answered {response.status_code}\")\n    return response.json()\n\n\ndef charge(token: str, amount_cents: int, idempotency_key: str) -> str:\n    \"\"\"Charge a stored card and return the payment id.\n\n    The processor remembers idempotency keys for 90 days. A repeated key moves no\n    money: it returns the payment that was created by the first call.\n    \"\"\"\n    body = {\"source\": token, \"amount\": amount_cents, \"currency\": \"eur\"}\n    return _post(\"/v1/charges\", body, idempotency_key)[\"id\"]\n\n\ndef refund(payment_id: str, amount_cents: int, idempotency_key: str) -> str:\n    \"\"\"Refund part or all of a payment and return the refund id.\"\"\"\n    body = {\"payment\": payment_id, \"amount\": amount_cents}\n    return _post(\"/v1/refunds\", body, idempotency_key)[\"id\"]\n"
+  },
+  "bugs": [
+    {
+      "match": "Appointment.starts_at >= start,",
+      "severity": "high",
+      "category": "logic",
+      "keywords": [
+        "overlap",
+        "double-book",
+        "double book",
+        "ends_at",
+        "started earlier",
+        "starts earlier",
+        "starts before",
+        "already running",
+        "already in progress",
+        "in progress",
+        "spans the"
+      ],
+      "expected": "The conflict check only finds appointments that START inside the new interval. One that started earlier and is still running is missed, so the practitioner gets double-booked. It must be starts_at < end AND ends_at > start.",
+      "until": "Appointment.starts_at < end,",
+      "line": 118,
+      "end_line": 119
+    },
+    {
+      "match": "idempotency_key=f\"booking-{customer.id}-{service.id}\"",
+      "severity": "critical",
+      "category": "payments",
+      "keywords": [
+        "idempotency",
+        "idempotent",
+        "same key",
+        "key is reused",
+        "reuses the key",
+        "not unique per",
+        "never charged",
+        "not charged",
+        "without being charged",
+        "free booking",
+        "second booking"
+      ],
+      "expected": "The idempotency key is the same for every booking of one service by one customer. The processor replays the first payment for 90 days, so later bookings are confirmed without a charge and share one payment id. The key must contain the appointment id.",
+      "line": 216,
+      "end_line": 216
+    },
+    {
+      "match": "notice_hours = (appointment.starts_at - now).seconds / 3600",
+      "severity": "high",
+      "category": "datetime",
+      "keywords": [
+        ".seconds",
+        "total_seconds",
+        "ignores days",
+        "ignores the days",
+        "drops the days",
+        "days component",
+        "always less than 24",
+        "never reaches 24",
+        "never 24",
+        "full refund"
+      ],
+      "expected": "timedelta.seconds leaves out the days, so the notice is always under 24 hours and customers who cancel days ahead only get half of their money back. Use total_seconds().",
+      "line": 281,
+      "end_line": 281
+    },
+    {
+      "match": "appointment = db.get(Appointment, appointment_id)",
+      "severity": "critical",
+      "category": "authorization",
+      "keywords": [
+        "idor",
+        "ownership",
+        "owner",
+        "authorization",
+        "authorisation",
+        "belongs to",
+        "another customer",
+        "other customer",
+        "any customer",
+        "customer_id",
+        "_load_owned",
+        "access control"
+      ],
+      "expected": "The receipt is loaded by id only, without checking that it belongs to the signed-in customer. Any customer can read names, e-mails and payment references of others by counting ids.",
+      "line": 325,
+      "end_line": 325
+    }
+  ],
+  "traps": [
+    {
+      "keywords": [
+        "overlap",
+        "wrong comparison",
+        "misses appointments",
+        "boundary"
+      ],
+      "match": "Appointment.starts_at < closing,",
+      "why": "Together with ends_at > opening this is the correct interval overlap test.",
+      "line": 164,
+      "end_line": 164
+    },
+    {
+      "keywords": [
+        "off-by-one",
+        "off by one",
+        "skips the first",
+        "negative offset"
+      ],
+      "match": ".offset((page - 1) * per_page)",
+      "why": "page is 1-based and validated with ge=1.",
+      "line": 245,
+      "end_line": 245
+    }
+  ]
+}

@@ -1,0 +1,144 @@
+{
+  "id": "ex_java_invoices",
+  "filename": "src/main/java/com/acme/billing/invoice/InvoiceService.java",
+  "split": "dev",
+  "suite": "realistic-dev",
+  "tags": [
+    "realistic-dev",
+    "java",
+    "spring",
+    "jpa",
+    "pdf",
+    "scheduling"
+  ],
+  "code": "package com.acme.billing.invoice;\n\nimport com.lowagie.text.Document;\nimport com.lowagie.text.DocumentException;\nimport com.lowagie.text.PageSize;\nimport com.lowagie.text.Paragraph;\nimport com.lowagie.text.pdf.PdfPTable;\nimport com.lowagie.text.pdf.PdfWriter;\nimport java.io.ByteArrayOutputStream;\nimport java.math.BigDecimal;\nimport java.math.RoundingMode;\nimport java.time.Clock;\nimport java.time.LocalDate;\nimport java.time.Year;\nimport java.time.YearMonth;\nimport java.time.format.DateTimeFormatter;\nimport java.util.ArrayList;\nimport java.util.List;\nimport java.util.SortedMap;\nimport java.util.TreeMap;\nimport org.slf4j.Logger;\nimport org.slf4j.LoggerFactory;\nimport org.springframework.scheduling.annotation.Scheduled;\nimport org.springframework.stereotype.Service;\nimport org.springframework.transaction.annotation.Propagation;\nimport org.springframework.transaction.annotation.Transactional;\n\n/**\n * Life cycle of an invoice: draft, issue, payments, reminders and the PDF copy.\n *\n * <p>Callers pass the account of the signed-in user. An invoice of another account is reported\n * as missing. The clock bean runs in the time zone of the company.\n */\n@Service\npublic class InvoiceService {\n\n    private static final Logger log = LoggerFactory.getLogger(InvoiceService.class);\n\n    private static final BigDecimal HUNDRED = new BigDecimal(\"100\");\n    private static final int PAYMENT_TERM_DAYS = 14;\n    private static final int REMINDER_INTERVAL_DAYS = 7;\n\n    private static final DateTimeFormatter NUMBER_YEAR = DateTimeFormatter.ofPattern(\"YYYY\");\n    private static final DateTimeFormatter PRINT_DATE = DateTimeFormatter.ofPattern(\"dd.MM.yyyy\");\n\n    private final InvoiceRepository invoices;\n    private final PaymentRepository payments;\n    private final ReminderOutbox outbox;\n    private final Clock clock;\n\n    public InvoiceService(\n            InvoiceRepository invoices, PaymentRepository payments, ReminderOutbox outbox, Clock clock) {\n        this.invoices = invoices;\n        this.payments = payments;\n        this.outbox = outbox;\n        this.clock = clock;\n    }\n\n    /** One position as entered by the user. The tax rate is a percentage, such as 19. */\n    public record LineInput(String description, BigDecimal quantity, BigDecimal unitPrice, BigDecimal taxRate) {\n    }\n\n    /** Thrown when the invoice does not exist for this account. */\n    public static class InvoiceNotFoundException extends RuntimeException {\n        public InvoiceNotFoundException(Long id) {\n            super(\"Invoice \" + id + \" not found\");\n        }\n    }\n\n    /** Creates a draft. Net and tax are rounded per line, as the tax office expects. */\n    @Transactional\n    public Invoice createDraft(Long accountId, String recipient, List<LineInput> inputs) {\n        if (inputs.isEmpty()) {\n            throw new IllegalArgumentException(\"An invoice needs at least one line\");\n        }\n        List<InvoiceLine> lines = new ArrayList<>();\n        BigDecimal total = new BigDecimal(\"0.00\");\n        for (LineInput input : inputs) {\n            if (input.quantity().signum() <= 0 || input.unitPrice().signum() < 0 || input.taxRate().signum() < 0) {\n                throw new IllegalArgumentException(\"Invalid line: \" + input.description());\n            }\n            BigDecimal net = input.quantity().multiply(input.unitPrice()).setScale(2, RoundingMode.HALF_UP);\n            BigDecimal tax = net.multiply(input.taxRate()).divide(HUNDRED, 2, RoundingMode.HALF_UP);\n            lines.add(new InvoiceLine(input.description(), input.quantity(), net, tax));\n            total = total.add(net).add(tax);\n        }\n        if (total.signum() == 0) {\n            throw new IllegalArgumentException(\"The total must be greater than zero\");\n        }\n        return invoices.save(new Invoice(accountId, recipient, lines, total));\n    }\n\n    /** Gives a draft its number and dates. It cannot be edited from here on. */\n    @Transactional\n    public Invoice issue(Long invoiceId, Long accountId) {\n        Invoice invoice = loadForUpdate(invoiceId, accountId);\n        if (invoice.getStatus() != InvoiceStatus.DRAFT) {\n            throw new IllegalStateException(\"Only drafts can be issued\");\n        }\n        LocalDate today = LocalDate.now(clock);\n        invoice.setNumber(nextInvoiceNumber(today));\n        invoice.setIssuedOn(today);\n        invoice.setDueOn(today.plusDays(PAYMENT_TERM_DAYS));\n        invoice.setStatus(InvoiceStatus.ISSUED);\n        return invoice;\n    }\n\n    /** The year of issue and a running number that never restarts, for example INV-2025-004211. */\n    private String nextInvoiceNumber(LocalDate issuedOn) {\n        return String.format(\"INV-%s-%06d\", issuedOn.format(NUMBER_YEAR), invoices.nextNumber());\n    }\n\n    /**\n     * Books a payment. The bank import can deliver the same reference twice, so a known reference\n     * changes nothing.\n     */\n    @Transactional\n    public Invoice recordPayment(Long invoiceId, Long accountId, BigDecimal amount, String reference) {\n        if (amount.signum() <= 0 || amount.stripTrailingZeros().scale() > 2) {\n            throw new IllegalArgumentException(\"Amount must be positive with at most two decimals\");\n        }\n        // The row lock also covers the check for a known reference.\n        Invoice invoice = loadForUpdate(invoiceId, accountId);\n        if (payments.existsByInvoiceIdAndReference(invoiceId, reference)) {\n            return invoice;\n        }\n        if (!invoice.isOpen()) {\n            throw new IllegalStateException(\"Invoice is not open for payments\");\n        }\n        if (amount.compareTo(invoice.outstanding()) > 0) {\n            throw new IllegalArgumentException(\"Payment exceeds the outstanding amount\");\n        }\n\n        LocalDate today = LocalDate.now(clock);\n        payments.save(new Payment(invoiceId, reference, amount, today));\n        invoice.setPaidAmount(invoice.getPaidAmount().add(amount));\n        if (invoice.outstanding().equals(BigDecimal.ZERO)) {\n            invoice.setStatus(InvoiceStatus.PAID);\n            invoice.setPaidOn(today);\n        }\n        return invoice;\n    }\n\n    /** Cancels an invoice that nobody has paid anything for. */\n    @Transactional\n    public Invoice cancel(Long invoiceId, Long accountId) {\n        Invoice invoice = loadForUpdate(invoiceId, accountId);\n        boolean cancellable = invoice.getStatus() == InvoiceStatus.DRAFT || invoice.isOpen();\n        if (!cancellable || invoice.getPaidAmount().signum() > 0) {\n            throw new IllegalStateException(\"This invoice cannot be cancelled\");\n        }\n        invoice.setStatus(InvoiceStatus.CANCELLED);\n        return invoice;\n    }\n\n    /**\n     * Reminds customers of overdue invoices, at most once a week per invoice. Scheduling is only\n     * enabled on the worker, which runs as a single instance.\n     */\n    @Scheduled(cron = \"0 15 6 * * *\", zone = \"Europe/Berlin\")\n    public void sendOverdueReminders() {\n        LocalDate today = LocalDate.now(clock);\n        List<Long> ids = invoices.findIdsToRemind(today, today.minusDays(REMINDER_INTERVAL_DAYS));\n        int failed = 0;\n        for (Long id : ids) {\n            try {\n                remind(id, today);\n            } catch (RuntimeException e) {\n                failed++;\n                log.error(\"Reminder for invoice {} failed\", id, e);\n            }\n        }\n        log.info(\"Reminders finished: {} due, {} failed\", ids.size(), failed);\n    }\n\n    /** Marks one invoice as overdue and queues the mail, independent of the other invoices. */\n    @Transactional(propagation = Propagation.REQUIRES_NEW)\n    public void remind(Long invoiceId, LocalDate today) {\n        Invoice invoice = invoices.findById(invoiceId).orElseThrow(() -> new InvoiceNotFoundException(invoiceId));\n        if (!invoice.isOpen()) {\n            return; // paid or cancelled since the ids were read\n        }\n        invoice.setStatus(InvoiceStatus.OVERDUE);\n        invoice.setLastReminderOn(today);\n        invoice.setReminderCount(invoice.getReminderCount() + 1);\n        outbox.queueReminder(invoiceId, invoice.getNumber(), invoice.getReminderCount());\n    }\n\n    /** Invoiced totals per month of one year, without cancelled invoices. Empty months are zero. */\n    @Transactional(readOnly = true)\n    public SortedMap<YearMonth, BigDecimal> monthlyTotals(Long accountId, Year year) {\n        SortedMap<YearMonth, BigDecimal> totals = new TreeMap<>();\n        for (int month = 1; month <= 12; month++) {\n            totals.put(year.atMonth(month), BigDecimal.ZERO);\n        }\n        LocalDate from = year.atDay(1);\n        LocalDate to = year.atMonth(12).atEndOfMonth();\n        for (Invoice invoice : invoices.findByAccountIdAndIssuedOnBetween(accountId, from, to)) {\n            if (invoice.getStatus() != InvoiceStatus.CANCELLED) {\n                totals.merge(YearMonth.from(invoice.getIssuedOn()), invoice.getTotal(), BigDecimal::add);\n            }\n        }\n        return totals;\n    }\n\n    /** Renders the customer copy of an issued invoice as a PDF file. */\n    @Transactional(readOnly = true)\n    public byte[] exportPdf(Long invoiceId, Long accountId) {\n        Invoice invoice = invoices.findByIdAndAccountId(invoiceId, accountId)\n                .orElseThrow(() -> new InvoiceNotFoundException(invoiceId));\n        if (invoice.getNumber() == null) {\n            throw new IllegalStateException(\"Drafts have no PDF\");\n        }\n\n        ByteArrayOutputStream buffer = new ByteArrayOutputStream();\n        Document document = new Document(PageSize.A4);\n        try {\n            PdfWriter.getInstance(document, buffer);\n            document.open();\n            document.add(new Paragraph(\"Invoice \" + invoice.getNumber()));\n            document.add(new Paragraph(invoice.getRecipient()));\n            document.add(new Paragraph(\"Date: \" + invoice.getIssuedOn().format(PRINT_DATE)));\n            document.add(new Paragraph(\"Due: \" + invoice.getDueOn().format(PRINT_DATE)));\n            document.add(lineTable(invoice));\n            document.add(new Paragraph(\"Total: \" + money(invoice.getTotal())));\n            if (invoice.getStatus() == InvoiceStatus.CANCELLED) {\n                document.add(new Paragraph(\"CANCELLED\"));\n            }\n            return buffer.toByteArray();\n        } catch (DocumentException e) {\n            throw new IllegalStateException(\"Could not render invoice \" + invoiceId, e);\n        } finally {\n            document.close();\n        }\n    }\n\n    private static PdfPTable lineTable(Invoice invoice) {\n        PdfPTable table = new PdfPTable(4);\n        for (String heading : List.of(\"Description\", \"Quantity\", \"Net\", \"Tax\")) {\n            table.addCell(heading);\n        }\n        table.setHeaderRows(1);\n        for (InvoiceLine line : invoice.getLines()) {\n            table.addCell(line.getDescription());\n            table.addCell(line.getQuantity().stripTrailingZeros().toPlainString());\n            table.addCell(money(line.getNet()));\n            table.addCell(money(line.getTax()));\n        }\n        return table;\n    }\n\n    private static String money(BigDecimal amount) {\n        return amount.setScale(2, RoundingMode.HALF_UP).toPlainString() + \" EUR\";\n    }\n\n    private Invoice loadForUpdate(Long invoiceId, Long accountId) {\n        return invoices.findForUpdate(invoiceId, accountId)\n                .orElseThrow(() -> new InvoiceNotFoundException(invoiceId));\n    }\n}\n",
+  "context_files": {
+    "src/main/java/com/acme/billing/invoice/Invoice.java": "package com.acme.billing.invoice;\n\nimport jakarta.persistence.Column;\nimport jakarta.persistence.ElementCollection;\nimport jakarta.persistence.Entity;\nimport jakarta.persistence.EnumType;\nimport jakarta.persistence.Enumerated;\nimport jakarta.persistence.GeneratedValue;\nimport jakarta.persistence.GenerationType;\nimport jakarta.persistence.Id;\nimport jakarta.persistence.OrderColumn;\nimport jakarta.persistence.Version;\nimport java.math.BigDecimal;\nimport java.time.LocalDate;\nimport java.util.ArrayList;\nimport java.util.List;\n\n/** All amounts are in euro with two decimals. */\n@Entity\npublic class Invoice {\n\n    @Id\n    @GeneratedValue(strategy = GenerationType.IDENTITY)\n    private Long id;\n\n    @Version\n    private long version;\n\n    @Column(nullable = false)\n    private Long accountId;\n\n    @Column(unique = true, length = 32)\n    private String number;\n\n    @Enumerated(EnumType.STRING)\n    @Column(nullable = false, length = 16)\n    private InvoiceStatus status = InvoiceStatus.DRAFT;\n\n    @Column(nullable = false, length = 200)\n    private String recipient;\n\n    @ElementCollection\n    @OrderColumn(name = \"position\")\n    private List<InvoiceLine> lines = new ArrayList<>();\n\n    @Column(nullable = false, precision = 12, scale = 2)\n    private BigDecimal total;\n\n    @Column(nullable = false, precision = 12, scale = 2)\n    private BigDecimal paidAmount = new BigDecimal(\"0.00\");\n\n    private LocalDate issuedOn;\n    private LocalDate dueOn;\n    private LocalDate paidOn;\n    private LocalDate lastReminderOn;\n    private int reminderCount;\n\n    protected Invoice() {\n    }\n\n    public Invoice(Long accountId, String recipient, List<InvoiceLine> lines, BigDecimal total) {\n        this.accountId = accountId;\n        this.recipient = recipient;\n        this.lines = new ArrayList<>(lines);\n        this.total = total;\n    }\n\n    /** What the customer still has to pay. */\n    public BigDecimal outstanding() {\n        return total.subtract(paidAmount);\n    }\n\n    /** Issued and not settled yet. */\n    public boolean isOpen() {\n        return status == InvoiceStatus.ISSUED || status == InvoiceStatus.OVERDUE;\n    }\n\n    public Long getId() { return id; }\n    public Long getAccountId() { return accountId; }\n    public String getNumber() { return number; }\n    public void setNumber(String number) { this.number = number; }\n    public InvoiceStatus getStatus() { return status; }\n    public void setStatus(InvoiceStatus status) { this.status = status; }\n    public String getRecipient() { return recipient; }\n    public List<InvoiceLine> getLines() { return lines; }\n    public BigDecimal getTotal() { return total; }\n    public BigDecimal getPaidAmount() { return paidAmount; }\n    public void setPaidAmount(BigDecimal paidAmount) { this.paidAmount = paidAmount; }\n    public LocalDate getIssuedOn() { return issuedOn; }\n    public void setIssuedOn(LocalDate issuedOn) { this.issuedOn = issuedOn; }\n    public LocalDate getDueOn() { return dueOn; }\n    public void setDueOn(LocalDate dueOn) { this.dueOn = dueOn; }\n    public LocalDate getPaidOn() { return paidOn; }\n    public void setPaidOn(LocalDate paidOn) { this.paidOn = paidOn; }\n    public LocalDate getLastReminderOn() { return lastReminderOn; }\n    public void setLastReminderOn(LocalDate lastReminderOn) { this.lastReminderOn = lastReminderOn; }\n    public int getReminderCount() { return reminderCount; }\n    public void setReminderCount(int reminderCount) { this.reminderCount = reminderCount; }\n}\n",
+    "src/main/java/com/acme/billing/invoice/InvoiceLine.java": "package com.acme.billing.invoice;\n\nimport jakarta.persistence.Column;\nimport jakarta.persistence.Embeddable;\nimport java.math.BigDecimal;\n\n@Embeddable\npublic class InvoiceLine {\n\n    @Column(nullable = false, length = 200)\n    private String description;\n\n    @Column(nullable = false, precision = 10, scale = 3)\n    private BigDecimal quantity;\n\n    @Column(nullable = false, precision = 12, scale = 2)\n    private BigDecimal net;\n\n    @Column(nullable = false, precision = 12, scale = 2)\n    private BigDecimal tax;\n\n    protected InvoiceLine() {\n    }\n\n    public InvoiceLine(String description, BigDecimal quantity, BigDecimal net, BigDecimal tax) {\n        this.description = description;\n        this.quantity = quantity;\n        this.net = net;\n        this.tax = tax;\n    }\n\n    public String getDescription() {\n        return description;\n    }\n\n    public BigDecimal getQuantity() {\n        return quantity;\n    }\n\n    public BigDecimal getNet() {\n        return net;\n    }\n\n    public BigDecimal getTax() {\n        return tax;\n    }\n}\n",
+    "src/main/java/com/acme/billing/invoice/InvoiceStatus.java": "package com.acme.billing.invoice;\n\npublic enum InvoiceStatus {\n    DRAFT,\n    ISSUED,\n    OVERDUE,\n    PAID,\n    CANCELLED\n}\n",
+    "src/main/java/com/acme/billing/invoice/InvoiceRepository.java": "package com.acme.billing.invoice;\n\nimport jakarta.persistence.LockModeType;\nimport java.time.LocalDate;\nimport java.util.List;\nimport java.util.Optional;\nimport org.springframework.data.jpa.repository.JpaRepository;\nimport org.springframework.data.jpa.repository.Lock;\nimport org.springframework.data.jpa.repository.Query;\nimport org.springframework.data.repository.query.Param;\n\npublic interface InvoiceRepository extends JpaRepository<Invoice, Long> {\n\n    Optional<Invoice> findByIdAndAccountId(Long id, Long accountId);\n\n    @Lock(LockModeType.PESSIMISTIC_WRITE)\n    @Query(\"select i from Invoice i where i.id = :id and i.accountId = :accountId\")\n    Optional<Invoice> findForUpdate(@Param(\"id\") Long id, @Param(\"accountId\") Long accountId);\n\n    /** Both dates are included. */\n    List<Invoice> findByAccountIdAndIssuedOnBetween(Long accountId, LocalDate from, LocalDate to);\n\n    /** Open invoices past their due date that had no reminder since the given day. */\n    @Query(\"\"\"\n            select i.id from Invoice i\n            where i.status in (com.acme.billing.invoice.InvoiceStatus.ISSUED,\n                               com.acme.billing.invoice.InvoiceStatus.OVERDUE)\n              and i.dueOn < :today\n              and (i.lastReminderOn is null or i.lastReminderOn <= :remindedBefore)\n            order by i.id\n            \"\"\")\n    List<Long> findIdsToRemind(@Param(\"today\") LocalDate today, @Param(\"remindedBefore\") LocalDate remindedBefore);\n\n    @Query(value = \"select nextval('invoice_number_seq')\", nativeQuery = true)\n    long nextNumber();\n}\n",
+    "src/main/java/com/acme/billing/invoice/Payment.java": "package com.acme.billing.invoice;\n\nimport jakarta.persistence.Entity;\nimport jakarta.persistence.GeneratedValue;\nimport jakarta.persistence.GenerationType;\nimport jakarta.persistence.Id;\nimport java.math.BigDecimal;\nimport java.time.LocalDate;\n\n@Entity\npublic class Payment {\n\n    @Id\n    @GeneratedValue(strategy = GenerationType.IDENTITY)\n    private Long id;\n\n    private Long invoiceId;\n    private String reference;\n    private BigDecimal amount;\n    private LocalDate receivedOn;\n\n    protected Payment() {\n    }\n\n    public Payment(Long invoiceId, String reference, BigDecimal amount, LocalDate receivedOn) {\n        this.invoiceId = invoiceId;\n        this.reference = reference;\n        this.amount = amount;\n        this.receivedOn = receivedOn;\n    }\n}\n",
+    "src/main/java/com/acme/billing/invoice/PaymentRepository.java": "package com.acme.billing.invoice;\n\nimport org.springframework.data.jpa.repository.JpaRepository;\n\n/** (invoice_id, reference) is unique in the table. */\npublic interface PaymentRepository extends JpaRepository<Payment, Long> {\n\n    boolean existsByInvoiceIdAndReference(Long invoiceId, String reference);\n}\n",
+    "src/main/java/com/acme/billing/invoice/ReminderOutbox.java": "package com.acme.billing.invoice;\n\n/** Stores mails in the outbox table. Joins the caller's transaction, or opens its own. */\npublic interface ReminderOutbox {\n\n    void queueReminder(Long invoiceId, String invoiceNumber, int reminderNumber);\n}\n"
+  },
+  "bugs": [
+    {
+      "match": "NUMBER_YEAR = DateTimeFormatter.ofPattern(\"YYYY\")",
+      "severity": "medium",
+      "category": "datetime",
+      "keywords": [
+        "week-based",
+        "week based",
+        "week year",
+        "week-year",
+        "yyyy vs",
+        "use yyyy",
+        "\"yyyy\"",
+        "'yyyy'",
+        "`yyyy`",
+        "uuuu",
+        "wrong year",
+        "end of december",
+        "last days of december"
+      ],
+      "expected": "YYYY is the week-based year, not the calendar year. Invoices issued in the last days of December (or the first of January) can get the wrong year in their legal number, for example INV-2026 on 2025-12-30.",
+      "line": 43,
+      "end_line": 43
+    },
+    {
+      "match": "if (invoice.outstanding().equals(BigDecimal.ZERO)) {",
+      "severity": "high",
+      "category": "comparison",
+      "keywords": [
+        "compareto",
+        "signum",
+        "scale",
+        "0.00",
+        "bigdecimal.equals",
+        "equals on bigdecimal",
+        "equals() on bigdecimal",
+        "never paid",
+        "never marked",
+        "never set to paid"
+      ],
+      "expected": "BigDecimal.equals also compares the scale, and 0.00 is not equal to 0. A fully paid invoice never becomes PAID, so the customer keeps getting reminders. Use signum() == 0 or compareTo.",
+      "line": 137,
+      "end_line": 137
+    },
+    {
+      "match": "remind(id, today);",
+      "severity": "high",
+      "category": "transaction",
+      "keywords": [
+        "self-invocation",
+        "self invocation",
+        "self-call",
+        "proxy",
+        "same class",
+        "same bean",
+        "internal call",
+        "requires_new",
+        "not transactional",
+        "no transaction",
+        "without a transaction",
+        "detached",
+        "not persisted",
+        "never persisted",
+        "never saved"
+      ],
+      "expected": "remind is called on this, so the Spring proxy is bypassed and @Transactional(REQUIRES_NEW) has no effect. The loaded invoice is detached and its status, reminder date and count are never saved, while the mail is queued. Customers get the first reminder again every day.",
+      "line": 167,
+      "end_line": 167
+    },
+    {
+      "match": "return buffer.toByteArray();",
+      "severity": "high",
+      "category": "resource-order",
+      "keywords": [
+        "before the document is closed",
+        "before document.close",
+        "before close",
+        "before closing",
+        "not closed",
+        "until close",
+        "closed after",
+        "close the document",
+        "truncated",
+        "incomplete",
+        "corrupt",
+        "invalid pdf",
+        "trailer",
+        "unflushed"
+      ],
+      "expected": "The bytes are copied before document.close() runs in finally. The PDF writer only writes the remaining content, the cross-reference table and the trailer on close, so the returned file is incomplete and cannot be opened.",
+      "line": 229,
+      "end_line": 229
+    }
+  ],
+  "traps": [
+    {
+      "keywords": [
+        "arithmeticexception",
+        "non-terminating",
+        "rounding mode",
+        "precision loss"
+      ],
+      "match": "BigDecimal tax = net.multiply(input.taxRate()).divide(HUNDRED, 2, RoundingMode.HALF_UP);",
+      "why": "divide has a scale and a rounding mode, and rounding per line is the documented rule.",
+      "line": 83,
+      "end_line": 83
+    },
+    {
+      "keywords": [
+        "race condition",
+        "check-then-act",
+        "toctou",
+        "duplicate payment"
+      ],
+      "match": "if (payments.existsByInvoiceIdAndReference(invoiceId, reference)) {",
+      "why": "The invoice row is locked before the check, and the table has a unique constraint.",
+      "line": 124,
+      "end_line": 124
+    }
+  ]
+}

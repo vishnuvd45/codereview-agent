@@ -1,0 +1,155 @@
+{
+  "id": "ex_ts_chat",
+  "filename": "src/routes/chat.ts",
+  "split": "dev",
+  "suite": "realistic-dev",
+  "tags": [
+    "realistic-dev",
+    "typescript",
+    "express",
+    "postgres",
+    "multer"
+  ],
+  "code": "/**\n * Channel routes: history, posting, editing, attachments, search and membership.\n *\n * Mounted behind requireUser, so req.user is always set. The app runs on Express 5,\n * which forwards rejected handlers to the error middleware.\n */\nimport { createReadStream } from \"node:fs\";\nimport { unlink } from \"node:fs/promises\";\nimport path from \"node:path\";\nimport { Router, type NextFunction, type Request, type Response } from \"express\";\nimport multer from \"multer\";\n\nimport { pool } from \"../db\";\nimport { canRead, roleIn } from \"../membership\";\nimport { notifyChannel, notifyHandles } from \"../notifications\";\n\nconst UPLOAD_DIR = path.resolve(process.env.UPLOAD_DIR ?? \"var/uploads\");\nconst MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;\nconst MAX_BODY_LENGTH = 4000;\nconst MAX_ATTACHMENTS = 10;\nconst PAGE_SIZE = 50;\n\nconst ID_PATTERN = /^\\d{1,18}$/;\nconst BROADCAST_PATTERN = /(^|\\s)@(channel|here)\\b/gi;\nconst HANDLE_PATTERN = /(?:^|\\s)@([a-z0-9_]{2,32})/gi;\n\nexport const chatRouter = Router();\n\n// Multer picks a random name on disk. The name given by the client is only stored in the table.\nconst upload = multer({ dest: UPLOAD_DIR, limits: { fileSize: MAX_ATTACHMENT_BYTES, files: 1 } });\n\ninterface MessageRow {\n  id: string;\n  authorId: string;\n  body: string;\n  createdAt: Date;\n  editedAt: Date | null;\n}\n\nconst MESSAGE_COLUMNS = `m.id, m.author_id AS \"authorId\", m.body,\n  m.created_at AS \"createdAt\", m.edited_at AS \"editedAt\"`;\n\nfor (const name of [\"channelId\", \"messageId\", \"attachmentId\", \"userId\"]) {\n  chatRouter.param(name, (_req: Request, res: Response, next: NextFunction, value: string) => {\n    if (ID_PATTERN.test(value)) {\n      next();\n    } else {\n      res.status(404).json({ error: \"not found\" });\n    }\n  });\n}\n\n/** Returns the trimmed text, or null when it is missing, empty or too long. */\nfunction parseBody(value: unknown): string | null {\n  if (typeof value !== \"string\") {\n    return null;\n  }\n  const text = value.trim();\n  return text.length > 0 && text.length <= MAX_BODY_LENGTH ? text : null;\n}\n\n/** Returns the distinct attachment ids, or null when the list is malformed. */\nfunction parseAttachmentIds(value: unknown): string[] | null {\n  if (value === undefined) {\n    return [];\n  }\n  if (!Array.isArray(value) || value.length > MAX_ATTACHMENTS) {\n    return null;\n  }\n  const ids = value.map(String);\n  return ids.every((id) => ID_PATTERN.test(id)) ? [...new Set(ids)] : null;\n}\n\n/** Make user input literal inside an ILIKE pattern. */\nfunction escapeLike(term: string): string {\n  return term.replace(/[\\\\%_]/g, (char) => `\\\\${char}`);\n}\n\n/** Queue the pushes for a new message. */\nasync function sendMentions(channelId: string, messageId: string, authorId: string, body: string): Promise<void> {\n  if (BROADCAST_PATTERN.test(body)) {\n    await notifyChannel(channelId, messageId, authorId);\n    return;\n  }\n  const handles = Array.from(body.matchAll(HANDLE_PATTERN), (match) => match[1].toLowerCase());\n  if (handles.length > 0) {\n    await notifyHandles(channelId, messageId, [...new Set(handles)]);\n  }\n}\n\n/** Newest messages first. Pass the last id of a page as `before` to get the next one. */\nchatRouter.get(\"/channels/:channelId/messages\", async (req: Request<{ channelId: string }>, res) => {\n  const { channelId } = req.params;\n  const before = req.query.before;\n  if (before !== undefined && (typeof before !== \"string\" || !ID_PATTERN.test(before))) {\n    res.status(400).json({ error: \"before must be a message id\" });\n    return;\n  }\n  if (!canRead(req.user, channelId)) {\n    res.status(404).json({ error: \"channel not found\" });\n    return;\n  }\n\n  const { rows } = await pool.query<MessageRow>(\n    `SELECT ${MESSAGE_COLUMNS}\n       FROM messages m\n      WHERE m.channel_id = $1\n        AND m.deleted_at IS NULL\n        AND ($2::bigint IS NULL OR m.id < $2::bigint)\n      ORDER BY m.id DESC\n      LIMIT $3`,\n    [channelId, before ?? null, PAGE_SIZE],\n  );\n  res.json({ messages: rows, nextBefore: rows.length === PAGE_SIZE ? rows[rows.length - 1].id : null });\n});\n\nchatRouter.post(\"/channels/:channelId/messages\", async (req: Request<{ channelId: string }>, res) => {\n  const { channelId } = req.params;\n  const body = parseBody(req.body?.body);\n  const attachmentIds = parseAttachmentIds(req.body?.attachmentIds);\n  if (body === null || attachmentIds === null) {\n    res.status(400).json({ error: \"invalid message\" });\n    return;\n  }\n  if ((await roleIn(channelId, req.user.id)) === null) {\n    res.status(403).json({ error: \"join the channel first\" });\n    return;\n  }\n\n  const client = await pool.connect();\n  let message: MessageRow;\n  try {\n    await client.query(\"BEGIN\");\n    const inserted = await client.query<MessageRow>(\n      `INSERT INTO messages AS m (channel_id, author_id, body)\n       VALUES ($1, $2, $3)\n       RETURNING ${MESSAGE_COLUMNS}`,\n      [channelId, req.user.id, body],\n    );\n    message = inserted.rows[0];\n\n    // Only the sender's own uploads to this channel can be used, and only once.\n    const linked = await client.query(\n      `UPDATE attachments SET message_id = $1\n        WHERE id = ANY($2::bigint[]) AND channel_id = $3 AND uploader_id = $4 AND message_id IS NULL`,\n      [message.id, attachmentIds, channelId, req.user.id],\n    );\n    if (linked.rowCount !== attachmentIds.length) {\n      await client.query(\"ROLLBACK\");\n      res.status(400).json({ error: \"unknown attachment\" });\n      return;\n    }\n    await client.query(\"COMMIT\");\n  } catch (err) {\n    await client.query(\"ROLLBACK\").catch(() => undefined);\n    throw err;\n  } finally {\n    client.release();\n  }\n\n  // The message is stored at this point. A failed push must not fail the request.\n  sendMentions(channelId, message.id, req.user.id, body).catch((err) => {\n    console.error(\"could not queue mentions\", { messageId: message.id, err });\n  });\n  res.status(201).json(message);\n});\n\nchatRouter.patch(\"/messages/:messageId\", async (req: Request<{ messageId: string }>, res) => {\n  const body = parseBody(req.body?.body);\n  if (body === null) {\n    res.status(400).json({ error: \"invalid message\" });\n    return;\n  }\n  const { rows } = await pool.query<MessageRow>(\n    `UPDATE messages AS m SET body = $1, edited_at = now()\n      WHERE m.id = $2 AND m.author_id = $3 AND m.deleted_at IS NULL\n        AND EXISTS (SELECT 1 FROM channel_members cm\n                     WHERE cm.channel_id = m.channel_id AND cm.user_id = $3)\n      RETURNING ${MESSAGE_COLUMNS}`,\n    [body, req.params.messageId, req.user.id],\n  );\n  if (rows.length === 0) {\n    res.status(404).json({ error: \"message not found\" });\n    return;\n  }\n  res.json(rows[0]);\n});\n\n/** Files are uploaded first and linked when the message is posted. */\nchatRouter.post(\n  \"/channels/:channelId/attachments\",\n  // Runs before multer, so that outsiders cannot write to the disk.\n  async (req: Request<{ channelId: string }>, res: Response, next: NextFunction) => {\n    if ((await roleIn(req.params.channelId, req.user.id)) === null) {\n      res.status(403).json({ error: \"join the channel first\" });\n      return;\n    }\n    next();\n  },\n  upload.single(\"file\"),\n  async (req: Request<{ channelId: string }>, res: Response) => {\n    const file = req.file;\n    if (!file) {\n      res.status(400).json({ error: \"file is required\" });\n      return;\n    }\n    try {\n      const { rows } = await pool.query(\n        `INSERT INTO attachments (channel_id, uploader_id, original_name, storage_key, byte_size)\n         VALUES ($1, $2, $3, $4, $5)\n         RETURNING id, original_name AS \"name\", byte_size AS \"size\"`,\n        [req.params.channelId, req.user.id, file.originalname, file.filename, file.size],\n      );\n      res.status(201).json(rows[0]);\n    } catch (err) {\n      await unlink(file.path).catch(() => undefined);\n      throw err;\n    }\n  },\n);\n\nchatRouter.get(\"/attachments/:attachmentId\", async (req: Request<{ attachmentId: string }>, res) => {\n  const { rows } = await pool.query(\n    `SELECT a.channel_id, a.original_name, a.storage_key, a.byte_size\n       FROM attachments a\n       LEFT JOIN messages m ON m.id = a.message_id\n      WHERE a.id = $1\n        AND m.deleted_at IS NULL\n        AND (a.message_id IS NOT NULL OR a.uploader_id = $2)`,\n    [req.params.attachmentId, req.user.id],\n  );\n  const attachment = rows[0];\n  if (!attachment || !(await canRead(req.user, attachment.channel_id))) {\n    res.status(404).json({ error: \"attachment not found\" });\n    return;\n  }\n\n  // Always a download with a neutral type, so an uploaded page never runs on our origin.\n  res.attachment(attachment.original_name);\n  res.set(\"Content-Type\", \"application/octet-stream\");\n  res.set(\"X-Content-Type-Options\", \"nosniff\");\n  res.set(\"Content-Length\", String(attachment.byte_size));\n  createReadStream(path.join(UPLOAD_DIR, attachment.storage_key)).pipe(res);\n});\n\n/** Substring search over what the user can read. messages.body has a trigram index. */\nchatRouter.get(\"/search\", async (req, res) => {\n  const term = typeof req.query.q === \"string\" ? req.query.q.trim() : \"\";\n  if (term.length < 2 || term.length > 100) {\n    res.status(400).json({ error: \"q must have 2 to 100 characters\" });\n    return;\n  }\n  const { rows } = await pool.query(\n    `SELECT ${MESSAGE_COLUMNS}, c.id AS \"channelId\", c.name AS \"channelName\"\n       FROM messages m\n       JOIN channels c ON c.id = m.channel_id\n       LEFT JOIN channel_members cm ON cm.channel_id = c.id AND cm.user_id = $2\n      WHERE c.workspace_id = $1\n        AND m.deleted_at IS NULL\n        AND m.body ILIKE $3\n        AND cm.user_id IS NOT NULL OR c.visibility = 'public'\n      ORDER BY m.id DESC\n      LIMIT $4`,\n    [req.user.workspaceId, req.user.id, `%${escapeLike(term)}%`, PAGE_SIZE],\n  );\n  res.json({ results: rows });\n});\n\n/** Owners and admins can add people from their own workspace. */\nchatRouter.post(\"/channels/:channelId/members\", async (req: Request<{ channelId: string }>, res) => {\n  const { channelId } = req.params;\n  const userId = String(req.body?.userId ?? \"\");\n  const role = await roleIn(channelId, req.user.id);\n  if (role !== \"owner\" && role !== \"admin\") {\n    res.status(403).json({ error: \"only channel admins can add members\" });\n    return;\n  }\n  const candidate = ID_PATTERN.test(userId)\n    ? await pool.query(\"SELECT 1 FROM users WHERE id = $1 AND workspace_id = $2\", [userId, req.user.workspaceId])\n    : null;\n  if (!candidate?.rowCount) {\n    res.status(404).json({ error: \"user not found\" });\n    return;\n  }\n\n  const client = await pool.connect();\n  try {\n    await client.query(\"BEGIN\");\n    const added = await client.query(\n      `INSERT INTO channel_members (channel_id, user_id, role)\n       VALUES ($1, $2, 'member') ON CONFLICT (channel_id, user_id) DO NOTHING`,\n      [channelId, userId],\n    );\n    if (added.rowCount === 0) {\n      await client.query(\"ROLLBACK\");\n      res.status(409).json({ error: \"already a member\" });\n      return;\n    }\n    await client.query(\"UPDATE channels SET member_count = member_count + 1 WHERE id = $1\", [channelId]);\n    await client.query(\"COMMIT\");\n    client.release();\n  } catch (err) {\n    await client.query(\"ROLLBACK\").catch(() => undefined);\n    client.release();\n    throw err;\n  }\n  res.status(201).json({ channelId, userId, role: \"member\" });\n});\n\n/** People can leave by themselves. Admins can remove anybody except the owner. */\nchatRouter.delete(\n  \"/channels/:channelId/members/:userId\",\n  async (req: Request<{ channelId: string; userId: string }>, res) => {\n    const { channelId, userId } = req.params;\n    const role = await roleIn(channelId, req.user.id);\n    if (role !== \"owner\" && role !== \"admin\" && userId !== req.user.id) {\n      res.status(403).json({ error: \"only channel admins can remove members\" });\n      return;\n    }\n    if ((await roleIn(channelId, userId)) === \"owner\") {\n      res.status(409).json({ error: \"transfer the channel before the owner leaves\" });\n      return;\n    }\n    // One statement, so the counter only changes when a row was really deleted.\n    const { rowCount } = await pool.query(\n      `WITH gone AS (\n         DELETE FROM channel_members WHERE channel_id = $1 AND user_id = $2 RETURNING 1\n       )\n       UPDATE channels SET member_count = member_count - 1\n        WHERE id = $1 AND EXISTS (SELECT 1 FROM gone)`,\n      [channelId, userId],\n    );\n    res.status(rowCount === 0 ? 404 : 204).end();\n  },\n);\n",
+  "context_files": {
+    "src/db.ts": "import { Pool } from \"pg\";\n\n// bigint columns arrive as strings, which is what the API returns as well.\nexport const pool = new Pool({\n  connectionString: process.env.DATABASE_URL,\n  max: 10,\n  idleTimeoutMillis: 30_000,\n});\n",
+    "src/membership.ts": "import { pool } from \"./db\";\nimport type { SessionUser } from \"./middleware/auth\";\n\nexport type Role = \"owner\" | \"admin\" | \"member\";\n\n/** The user's role in the channel, or null for somebody who has not joined. */\nexport async function roleIn(channelId: string, userId: string): Promise<Role | null> {\n  const { rows } = await pool.query(\n    \"SELECT role FROM channel_members WHERE channel_id = $1 AND user_id = $2\",\n    [channelId, userId],\n  );\n  return rows[0]?.role ?? null;\n}\n\n/** Members can read. So can everybody in the workspace when the channel is public. */\nexport async function canRead(user: SessionUser, channelId: string): Promise<boolean> {\n  const { rowCount } = await pool.query(\n    `SELECT 1\n       FROM channels c\n       LEFT JOIN channel_members cm ON cm.channel_id = c.id AND cm.user_id = $2\n      WHERE c.id = $1\n        AND c.workspace_id = $3\n        AND (c.visibility = 'public' OR cm.user_id IS NOT NULL)`,\n    [channelId, user.id, user.workspaceId],\n  );\n  return rowCount === 1;\n}\n",
+    "src/notifications.ts": "import { pool } from \"./db\";\n\n/** Queue a push for every member of the channel except the author. */\nexport async function notifyChannel(channelId: string, messageId: string, authorId: string): Promise<void> {\n  await pool.query(\n    `INSERT INTO notification_jobs (user_id, message_id)\n     SELECT user_id, $2 FROM channel_members WHERE channel_id = $1 AND user_id <> $3`,\n    [channelId, messageId, authorId],\n  );\n}\n\n/** Queue a push for the named members. Handles that are not in the channel are ignored. */\nexport async function notifyHandles(channelId: string, messageId: string, handles: string[]): Promise<void> {\n  await pool.query(\n    `INSERT INTO notification_jobs (user_id, message_id)\n     SELECT cm.user_id, $2\n       FROM channel_members cm JOIN users u ON u.id = cm.user_id\n      WHERE cm.channel_id = $1 AND lower(u.handle) = ANY($3)`,\n    [channelId, messageId, handles],\n  );\n}\n",
+    "src/middleware/auth.ts": "import type { NextFunction, Request, Response } from \"express\";\nimport { pool } from \"../db\";\n\nexport interface SessionUser {\n  id: string;\n  workspaceId: string;\n  handle: string;\n}\n\ndeclare global {\n  namespace Express {\n    interface Request {\n      user: SessionUser;\n    }\n  }\n}\n\n/** Resolves the bearer token to a user, or answers 401. */\nexport async function requireUser(req: Request, res: Response, next: NextFunction): Promise<void> {\n  const token = req.get(\"authorization\")?.replace(/^Bearer /, \"\");\n  if (token) {\n    const { rows } = await pool.query(\n      `SELECT u.id, u.workspace_id AS \"workspaceId\", u.handle\n         FROM sessions s JOIN users u ON u.id = s.user_id\n        WHERE s.token_hash = encode(sha256($1::bytea), 'hex') AND s.expires_at > now()`,\n      [Buffer.from(token)],\n    );\n    if (rows[0]) {\n      req.user = rows[0];\n      next();\n      return;\n    }\n  }\n  res.status(401).json({ error: \"not signed in\" });\n}\n"
+  },
+  "bugs": [
+    {
+      "match": "if (BROADCAST_PATTERN.test(body)) {",
+      "severity": "medium",
+      "category": "state",
+      "keywords": [
+        "lastindex",
+        "global flag",
+        "/g flag",
+        "g flag",
+        "stateful",
+        "sticky",
+        "every other",
+        "alternat",
+        "intermittent"
+      ],
+      "expected": "BROADCAST_PATTERN is a module-level regex with the g flag, so test() keeps lastIndex between calls. After a match the next message is searched from the middle and its @channel or @here mention is missed.",
+      "line": 81,
+      "end_line": 81
+    },
+    {
+      "match": "if (!canRead(req.user, channelId)) {",
+      "severity": "critical",
+      "category": "authorization",
+      "keywords": [
+        "await",
+        "promise",
+        "always truthy",
+        "always false",
+        "never true",
+        "bypass"
+      ],
+      "expected": "canRead is async and is not awaited. A promise is truthy, so the check never rejects and any signed-in user can read the history of every channel, private ones and other workspaces included.",
+      "line": 99,
+      "end_line": 99
+    },
+    {
+      "match": "createReadStream(path.join(UPLOAD_DIR, attachment.storage_key)).pipe(res);",
+      "severity": "high",
+      "category": "error-handling",
+      "keywords": [
+        "error handler",
+        "error event",
+        "'error'",
+        "\"error\"",
+        "unhandled",
+        "uncaught",
+        "enoent",
+        "pipeline",
+        "crash",
+        "stream error"
+      ],
+      "expected": "The read stream has no error handler. When the file is missing or unreadable the error event is unhandled and the whole Node process crashes. Use stream.pipeline or handle the error.",
+      "line": 243,
+      "end_line": 243
+    },
+    {
+      "match": "AND cm.user_id IS NOT NULL OR c.visibility = 'public'",
+      "severity": "critical",
+      "category": "sql-logic",
+      "keywords": [
+        "precedence",
+        "parenthes",
+        "bracket",
+        "binds tighter",
+        "other workspace",
+        "another workspace",
+        "all workspaces",
+        "cross-workspace",
+        "cross-tenant",
+        "every public"
+      ],
+      "expected": "AND binds tighter than OR, so every message of every public channel matches: of other workspaces, deleted ones, and without regard to the search term. The OR needs parentheses.",
+      "line": 261,
+      "end_line": 261
+    },
+    {
+      "match": "if (added.rowCount === 0) {",
+      "severity": "high",
+      "category": "resource-leak",
+      "keywords": [
+        "release",
+        "leak",
+        "pool exhaust",
+        "exhaust",
+        "never returned",
+        "not returned to the pool",
+        "finally",
+        "connection pool"
+      ],
+      "expected": "The early return for an existing member does not release the client. Each such request leaks a pooled connection, and after ten of them every query that needs the pool hangs. Release in finally.",
+      "until": "res.status(409).json({ error: \"already a member\" });",
+      "line": 294,
+      "end_line": 296
+    }
+  ],
+  "traps": [
+    {
+      "keywords": [
+        "lastindex",
+        "stateful",
+        "global flag",
+        "g flag"
+      ],
+      "match": "const handles = Array.from(body.matchAll(HANDLE_PATTERN)",
+      "why": "matchAll works on a copy of the regex, so no state is kept, and it requires the g flag.",
+      "line": 85,
+      "end_line": 85
+    },
+    {
+      "keywords": [
+        "header injection",
+        "path traversal",
+        "sanitize",
+        "xss"
+      ],
+      "match": "res.attachment(attachment.original_name);",
+      "why": "Express encodes the name in the header, and the file on disk is found by the random storage key.",
+      "line": 239,
+      "end_line": 239
+    },
+    {
+      "keywords": [
+        "missing await",
+        "not awaited",
+        "floating promise",
+        "fire and forget",
+        "fire-and-forget"
+      ],
+      "match": "sendMentions(channelId, message.id, req.user.id, body).catch(",
+      "why": "Deliberately in the background, and rejections are caught and logged.",
+      "line": 162,
+      "end_line": 162
+    }
+  ]
+}

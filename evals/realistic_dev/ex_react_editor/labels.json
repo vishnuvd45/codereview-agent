@@ -1,0 +1,117 @@
+{
+ "id": "ex_react_editor",
+ "filename": "src/features/editor/DocumentEditor.tsx",
+ "context": [
+  "src/api/documents.ts"
+ ],
+ "tags": [
+  "typescript",
+  "react",
+  "tsx",
+  "frontend"
+ ],
+ "bugs": [
+  {
+   "match": "<p dangerouslySetInnerHTML={{ __html: highlight(comment.body, filter) }} />",
+   "severity": "critical",
+   "category": "xss",
+   "keywords": [
+    "xss",
+    "cross-site scripting",
+    "dangerouslysetinnerhtml",
+    "sanitiz",
+    "sanitis",
+    "unescaped",
+    "not escaped",
+    "escape the",
+    "html injection",
+    "script injection"
+   ],
+   "expected": "The comment text is exactly what another user typed and is inserted as HTML without escaping. Any commenter can run scripts in the session of everybody who opens the document (stored XSS)."
+  },
+  {
+   "match": "setDirty(false);",
+   "severity": "high",
+   "category": "data-loss",
+   "keywords": [
+    "while the save",
+    "while saving",
+    "during the save",
+    "during save",
+    "in flight",
+    "in-flight",
+    "newer edits",
+    "typed during",
+    "typed while",
+    "edits made",
+    "changes made",
+    "lost edit",
+    "unsaved edits",
+    "race"
+   ],
+   "expected": "When a save finishes, dirty is cleared even if the user typed on while the request was running. Those edits are shown as saved and the autosave does not run for them, so they are lost unless the user types again."
+  },
+  {
+   "match": "if (document.visibilityState === \"hidden\" && dirty && !saving && !conflict) {",
+   "severity": "high",
+   "category": "stale-closure",
+   "keywords": [
+    "stale",
+    "closure",
+    "dependency array",
+    "dependencies",
+    "deps",
+    "empty array",
+    "first render",
+    "initial render",
+    "initial value",
+    "never fires",
+    "never saves",
+    "exhaustive-deps"
+   ],
+   "expected": "The listener is registered once with an empty dependency list and keeps the values of the first render, where dirty is false. It never saves, so the last edits are lost when the tab is closed.",
+   "until": "}, []);"
+  },
+  {
+   "match": "target.resolved = updated.resolved;",
+   "severity": "medium",
+   "category": "state-mutation",
+   "keywords": [
+    "mutat",
+    "same reference",
+    "same object",
+    "immutab",
+    "in place",
+    "in-place",
+    "memo",
+    "does not re-render",
+    "doesn't re-render",
+    "not rerender",
+    "new object"
+   ],
+   "expected": "The comment object is changed in place. CommentItem is memoized and receives the same reference, so the row does not render again and still shows the old state and button after resolving or reopening."
+  }
+ ],
+ "traps": [
+  {
+   "keywords": [
+    "redos",
+    "regex injection",
+    "invalid regular expression",
+    "catastrophic"
+   ],
+   "match": "return body.replace(new RegExp(escapeRegExp(filter), \"gi\")",
+   "why": "The filter is escaped before it goes into the RegExp."
+  },
+  {
+   "keywords": [
+    "mutates state",
+    "sorts in place",
+    "sort mutates",
+    "copy before"
+   ],
+   "match": ".sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));",
+   "why": "filter() has already created new arrays, so the state is not sorted in place."
+  }
+ ]
+}

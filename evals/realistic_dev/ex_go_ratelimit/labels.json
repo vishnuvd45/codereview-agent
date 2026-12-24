@@ -1,0 +1,125 @@
+{
+ "id": "ex_go_ratelimit",
+ "filename": "internal/gateway/gateway.go",
+ "context": [
+  "internal/gateway/store.go",
+  "internal/gateway/httputil.go"
+ ],
+ "tags": [
+  "go",
+  "net/http",
+  "middleware",
+  "rate-limit",
+  "concurrency"
+ ],
+ "bugs": [
+  {
+   "match": "if !now.Before(w.resetAt) {",
+   "severity": "high",
+   "category": "logic",
+   "keywords": [
+    "resetat",
+    "reset time",
+    "never advanced",
+    "not advanced",
+    "never updated",
+    "not updated",
+    "never moved",
+    "window never",
+    "new window",
+    "unlimited",
+    "quota is not enforced",
+    "limit is not enforced",
+    "after the first window",
+    "first minute"
+   ],
+   "expected": "When the window has ended only the count is reset, resetAt stays in the past. From then on every request resets the count to zero, so after the first minute the quota is never enforced again and X-RateLimit-Reset is wrong.",
+   "until": "w.count = 0"
+  },
+  {
+   "match": "return u.pending",
+   "severity": "high",
+   "category": "concurrency",
+   "keywords": [
+    "data race",
+    "race condition",
+    "concurrent map",
+    "live map",
+    "internal map",
+    "shared map",
+    "same map",
+    "copy of the map",
+    "return a copy",
+    "copy the map",
+    "maps.clone",
+    "after the lock",
+    "outside the lock",
+    "without the lock"
+   ],
+   "expected": "snapshot returns the live map, not a copy. usageReport iterates over it after the mutex was released while requests write to it, which ends in the fatal error 'concurrent map iteration and map write' and takes the gateway down."
+  },
+  {
+   "match": "writeError(w, http.StatusBadRequest, \"limit must be from 1 to 100000\")",
+   "severity": "high",
+   "category": "control-flow",
+   "keywords": [
+    "missing return",
+    "return after",
+    "no return",
+    "does not return",
+    "doesn't return",
+    "falls through",
+    "fall through",
+    "continues",
+    "still saved",
+    "still stored",
+    "invalid limit"
+   ],
+   "expected": "There is no return after the 400. The invalid limit is still written to the store and a second JSON body is sent. A limit of 0 or below locks the client out, a huge one lifts the quota."
+  },
+  {
+   "match": "delete(g.cache, id)",
+   "severity": "critical",
+   "category": "cache-invalidation",
+   "keywords": [
+    "wrong key",
+    "keyed by hash",
+    "key hash",
+    "by hash",
+    "not the hash",
+    "instead of the hash",
+    "cache is not invalidated",
+    "never invalidated",
+    "not evicted",
+    "never evicted",
+    "stays in the cache",
+    "still cached",
+    "no-op",
+    "revoked key"
+   ],
+   "expected": "The cache is keyed by the hash of the secret, but the entry is deleted by key id, so nothing is removed. A revoked, possibly leaked key keeps working until its cache entry expires, up to 15 minutes."
+  }
+ ],
+ "traps": [
+  {
+   "keywords": [
+    "bcrypt",
+    "weak hash",
+    "slow hash",
+    "timing attack"
+   ],
+   "match": "sum := sha256.Sum256([]byte(token))",
+   "why": "Hashing gives equal lengths for the constant-time comparison; it is not password storage."
+  },
+  {
+   "keywords": [
+    "ignores the context",
+    "propagate the context",
+    "should use ctx",
+    "context.background"
+   ],
+   "match": "ctx, cancel := context.WithTimeout(context.Background(), flushTimeout)",
+   "why": "The last flush runs after the caller's context was cancelled, so it must not derive from it."
+  }
+ ]
+}

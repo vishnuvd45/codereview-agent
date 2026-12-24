@@ -1,0 +1,103 @@
+{
+  "id": "ex_clean_py_exports",
+  "filename": "app/exports/views.py",
+  "split": "dev",
+  "suite": "realistic-dev",
+  "tags": [
+    "realistic-dev",
+    "python",
+    "flask",
+    "sqlalchemy",
+    "csv",
+    "clean"
+  ],
+  "code": "\"\"\"CSV exports of account data.\n\nShort ranges are streamed straight to the browser. Long ranges become a background job\nthat writes a file, which can be downloaded for a week. All days are UTC days.\n\"\"\"\nimport csv\nimport io\nimport logging\nimport os\nimport uuid\nfrom collections.abc import Iterator, Mapping\nfrom dataclasses import dataclass\nfrom datetime import date, datetime, time, timedelta, timezone\nfrom pathlib import Path\n\nfrom flask import Blueprint, Response, abort, g, jsonify, request, send_file\nfrom sqlalchemy import func, select, text, update\n\nfrom app.auth import require_permission\nfrom app.db import SessionLocal, engine\nfrom app.exports.models import ExportJob\nfrom app.queue import QueueUnavailable, enqueue\n\nlogger = logging.getLogger(__name__)\n\nbp = Blueprint(\"exports\", __name__, url_prefix=\"/exports\")\n\nEXPORT_DIR = Path(os.environ.get(\"EXPORT_DIR\", \"/var/lib/app/exports\"))\nROWS_PER_CHUNK = 500\nMAX_STREAM_DAYS = 31\nMAX_JOB_DAYS = 366\nMAX_ACTIVE_JOBS = 5\nJOB_TIMEOUT = timedelta(hours=1)\nSTALE_AFTER = timedelta(hours=6)\nRETENTION = timedelta(days=7)\n\n# Spreadsheets run a text cell as a formula when it starts with one of these.\nFORMULA_PREFIXES = (\"=\", \"+\", \"-\", \"@\", \"\\t\", \"\\r\")\n\n\n@dataclass(frozen=True)\nclass Dataset:\n    \"\"\"What can be exported from one table, and in which order.\"\"\"\n\n    table: str\n    columns: tuple[str, ...]\n    date_column: str\n    sorts: Mapping[str, str]\n\n\nDATASETS: Mapping[str, Dataset] = {\n    \"orders\": Dataset(\n        table=\"orders\",\n        columns=(\"id\", \"number\", \"customer_name\", \"status\", \"total_cents\", \"created_at\"),\n        date_column=\"created_at\",\n        sorts={\n            \"newest\": \"created_at DESC, id DESC\",\n            \"oldest\": \"created_at, id\",\n            \"largest\": \"total_cents DESC, id DESC\",\n        },\n    ),\n    \"customers\": Dataset(\n        table=\"customers\",\n        columns=(\"id\", \"full_name\", \"email\", \"city\", \"signed_up_at\"),\n        date_column=\"signed_up_at\",\n        sorts={\"newest\": \"signed_up_at DESC, id DESC\", \"name\": \"full_name, id\"},\n    ),\n}\n\n\n@dataclass(frozen=True)\nclass ExportSpec:\n    \"\"\"A validated request. The dataset and sort are keys of DATASETS and its sorts.\"\"\"\n\n    account_id: int\n    dataset: str\n    first_day: date\n    last_day: date\n    sort: str\n\n    @property\n    def filename(self) -> str:\n        return f\"{self.dataset}_{self.first_day}_{self.last_day}.csv\"\n\n\ndef _utcnow() -> datetime:\n    return datetime.now(timezone.utc)\n\n\ndef _parse_spec(account_id: int, dataset: str, values: Mapping, max_days: int) -> ExportSpec:\n    \"\"\"Validate user input, or answer 404 for an unknown dataset and 400 for the rest.\"\"\"\n    definition = DATASETS.get(dataset)\n    if definition is None:\n        abort(404, \"Unknown dataset\")\n    sort = str(values.get(\"sort\", \"newest\"))\n    if sort not in definition.sorts:\n        abort(400, \"Unknown sort order\")\n    try:\n        first_day = date.fromisoformat(str(values.get(\"from\", \"\")))\n        last_day = date.fromisoformat(str(values.get(\"to\", \"\")))\n    except ValueError:\n        abort(400, \"from and to must be dates such as 2025-03-31\")\n\n    # Both days count, so a range of a single day is one day long.\n    days = (last_day - first_day).days + 1\n    if days < 1 or days > max_days:\n        abort(400, f\"The range must cover 1 to {max_days} days\")\n    # In some time zones it is already tomorrow.\n    if last_day > _utcnow().date() + timedelta(days=1):\n        abort(400, \"The range ends in the future\")\n    return ExportSpec(account_id, dataset, first_day, last_day, sort)\n\n\ndef _cell(value: object) -> object:\n    \"\"\"Format one value. Only text can carry a formula, so numbers keep their sign.\"\"\"\n    if value is None:\n        return \"\"\n    if isinstance(value, datetime):\n        return value.isoformat()\n    if isinstance(value, str) and value.startswith(FORMULA_PREFIXES):\n        return \"'\" + value\n    return value\n\n\ndef _csv_chunks(spec: ExportSpec) -> Iterator[str]:\n    \"\"\"Yield the file piece by piece.\n\n    The generator runs after the view has returned, so it opens its own connection and\n    reads nothing from the request.\n    \"\"\"\n    definition = DATASETS[spec.dataset]\n    query = text(\n        f\"SELECT {', '.join(definition.columns)} FROM {definition.table}\"\n        f\" WHERE account_id = :account_id\"\n        f\" AND {definition.date_column} >= :start AND {definition.date_column} < :end\"\n        f\" ORDER BY {definition.sorts[spec.sort]}\"\n    )\n    params = {\n        \"account_id\": spec.account_id,\n        \"start\": datetime.combine(spec.first_day, time.min, timezone.utc),\n        \"end\": datetime.combine(spec.last_day + timedelta(days=1), time.min, timezone.utc),\n    }\n\n    buffer = io.StringIO()\n    writer = csv.writer(buffer)\n    buffer.write(\"\\ufeff\")  # lets Excel recognize UTF-8\n    writer.writerow(definition.columns)\n    yield buffer.getvalue()\n\n    with engine.connect().execution_options(yield_per=ROWS_PER_CHUNK) as connection:\n        for rows in connection.execute(query, params).partitions():\n            buffer.seek(0)\n            buffer.truncate()\n            writer.writerows([_cell(value) for value in row] for row in rows)\n            yield buffer.getvalue()\n\n\ndef _file_path(job_id: str) -> Path:\n    \"\"\"Job ids are made by the server and looked up in the table before they get here.\"\"\"\n    return EXPORT_DIR / f\"{job_id}.csv\"\n\n\ndef _load_job(db, job_id: str) -> ExportJob:\n    \"\"\"Load a job of the current account, or answer 404.\"\"\"\n    job = db.scalars(\n        select(ExportJob).where(ExportJob.id == job_id, ExportJob.account_id == g.account_id)\n    ).one_or_none()\n    if job is None:\n        abort(404, \"Export not found\")\n    return job\n\n\ndef _job_json(job: ExportJob) -> dict:\n    return {\n        \"id\": job.id,\n        \"dataset\": job.dataset,\n        \"from\": job.first_day.isoformat(),\n        \"to\": job.last_day.isoformat(),\n        \"status\": job.status,\n        \"expires_at\": job.expires_at.isoformat() if job.expires_at else None,\n    }\n\n\n@bp.get(\"/<dataset>.csv\")\n@require_permission(\"exports\")\ndef stream_export(dataset: str) -> Response:\n    \"\"\"Send a short range directly.\"\"\"\n    spec = _parse_spec(g.account_id, dataset, request.args, MAX_STREAM_DAYS)\n    response = Response(_csv_chunks(spec), mimetype=\"text/csv\")\n    response.headers[\"Content-Disposition\"] = f'attachment; filename=\"{spec.filename}\"'\n    response.headers[\"Cache-Control\"] = \"private, no-store\"\n    return response\n\n\n@bp.post(\"/jobs\")\n@require_permission(\"exports\")\ndef create_job():\n    \"\"\"Queue a long range. The answer has the id to poll.\"\"\"\n    payload = request.get_json()\n    if not isinstance(payload, dict):\n        abort(400, \"Send a JSON object\")\n    spec = _parse_spec(g.account_id, str(payload.get(\"dataset\", \"\")), payload, MAX_JOB_DAYS)\n\n    with SessionLocal() as db:\n        # A courtesy limit. Two requests at the same moment may both pass, which is fine.\n        active = db.scalar(\n            select(func.count())\n            .select_from(ExportJob)\n            .where(\n                ExportJob.account_id == spec.account_id,\n                ExportJob.status.in_((\"queued\", \"running\")),\n            )\n        )\n        if active >= MAX_ACTIVE_JOBS:\n            abort(429, \"Wait until your running exports are finished\")\n\n        job = ExportJob(\n            id=uuid.uuid4().hex,\n            account_id=spec.account_id,\n            dataset=spec.dataset,\n            first_day=spec.first_day,\n            last_day=spec.last_day,\n            sort=spec.sort,\n            status=\"queued\",\n            created_at=_utcnow(),\n        )\n        db.add(job)\n        # The worker must be able to see the row, so commit before the job is queued.\n        db.commit()\n        try:\n            enqueue(\n                \"app.exports.views.run_export\",\n                job.id,\n                timeout_seconds=int(JOB_TIMEOUT.total_seconds()),\n            )\n        except QueueUnavailable:\n            logger.exception(\"Export %s could not be queued\", job.id)\n            job.status = \"failed\"\n            db.commit()\n            abort(503, \"Exports are not available right now\")\n        return jsonify(_job_json(job)), 202\n\n\n@bp.get(\"/jobs/<job_id>\")\n@require_permission(\"exports\")\ndef get_job(job_id: str):\n    \"\"\"Report the state of a background export.\"\"\"\n    with SessionLocal() as db:\n        return jsonify(_job_json(_load_job(db, job_id)))\n\n\n@bp.get(\"/jobs/<job_id>/file\")\n@require_permission(\"exports\")\ndef download_job(job_id: str):\n    \"\"\"Send the finished file while it is kept.\"\"\"\n    with SessionLocal() as db:\n        job = _load_job(db, job_id)\n    if job.status != \"ready\" or job.expires_at <= _utcnow():\n        abort(404, \"This file is not available\")\n    name = f\"{job.dataset}_{job.first_day}_{job.last_day}.csv\"\n    return send_file(_file_path(job.id), mimetype=\"text/csv\", as_attachment=True, download_name=name)\n\n\ndef run_export(job_id: str) -> None:\n    \"\"\"Worker task: write the file of one job.\n\n    The queue can deliver a task twice. Only the delivery that moves the row from queued\n    to running does the work.\n    \"\"\"\n    with SessionLocal() as db:\n        claimed = db.execute(\n            update(ExportJob)\n            .where(ExportJob.id == job_id, ExportJob.status == \"queued\")\n            .values(status=\"running\")\n        )\n        db.commit()\n        if claimed.rowcount == 0:\n            return\n\n        job = db.get(ExportJob, job_id)\n        spec = ExportSpec(job.account_id, job.dataset, job.first_day, job.last_day, job.sort)\n        db.commit()  # no open transaction while the file is written\n\n        final_path = _file_path(job_id)\n        partial_path = final_path.with_suffix(\".part\")\n        try:\n            with partial_path.open(\"w\", encoding=\"utf-8\", newline=\"\") as handle:\n                for chunk in _csv_chunks(spec):\n                    handle.write(chunk)\n            os.replace(partial_path, final_path)\n            job.status = \"ready\"\n            job.expires_at = _utcnow() + RETENTION\n            db.commit()\n        except Exception:\n            db.rollback()\n            partial_path.unlink(missing_ok=True)\n            final_path.unlink(missing_ok=True)\n            job.status = \"failed\"\n            db.commit()\n            raise  # the worker logs it\n\n\ndef purge_exports() -> int:\n    \"\"\"Hourly task: delete expired files and give up on jobs whose worker died.\"\"\"\n    now = _utcnow()\n    with SessionLocal() as db:\n        db.execute(\n            update(ExportJob)\n            .where(\n                ExportJob.status.in_((\"queued\", \"running\")),\n                ExportJob.created_at < now - STALE_AFTER,\n            )\n            .values(status=\"failed\")\n        )\n        db.commit()\n\n        expired = db.scalars(\n            select(ExportJob).where(ExportJob.status == \"ready\", ExportJob.expires_at <= now)\n        ).all()\n        for job in expired:\n            # A file that is already gone must not keep the row from being updated.\n            _file_path(job.id).unlink(missing_ok=True)\n            job.status = \"expired\"\n        db.commit()\n    return len(expired)\n",
+  "context_files": {
+    "app/db.py": "\"\"\"Engine, session factory and shared column types.\"\"\"\nimport os\nfrom datetime import timezone\n\nfrom sqlalchemy import DateTime, create_engine\nfrom sqlalchemy.orm import DeclarativeBase, sessionmaker\nfrom sqlalchemy.types import TypeDecorator\n\nengine = create_engine(os.environ.get(\"DATABASE_URL\", \"sqlite://\"), pool_pre_ping=True)\nSessionLocal = sessionmaker(bind=engine, expire_on_commit=False)\n\n\nclass Base(DeclarativeBase):\n    pass\n\n\nclass UtcDateTime(TypeDecorator):\n    \"\"\"Stores UTC and always hands back timezone-aware values.\"\"\"\n\n    impl = DateTime(timezone=True)\n    cache_ok = True\n\n    def process_bind_param(self, value, dialect):\n        return None if value is None else value.astimezone(timezone.utc)\n\n    def process_result_value(self, value, dialect):\n        if value is None or value.tzinfo is not None:\n            return value\n        return value.replace(tzinfo=timezone.utc)\n",
+    "app/auth.py": "\"\"\"Session authentication. The cookie is signed and SameSite=Lax.\"\"\"\nfrom functools import wraps\n\nfrom flask import abort, g, session\n\n\ndef require_permission(name: str):\n    \"\"\"Allow the view only for signed-in users that hold the permission.\"\"\"\n\n    def decorate(view):\n        @wraps(view)\n        def wrapper(*args, **kwargs):\n            if \"account_id\" not in session:\n                abort(401)\n            if name not in session.get(\"permissions\", ()):\n                abort(403)\n            g.account_id = session[\"account_id\"]\n            return view(*args, **kwargs)\n\n        return wrapper\n\n    return decorate\n",
+    "app/queue.py": "\"\"\"Hand work to the background workers.\"\"\"\nimport os\n\nimport redis\n\n\nclass QueueUnavailable(Exception):\n    \"\"\"The broker did not accept the job.\"\"\"\n\n\ndef enqueue(task: str, *args: str, timeout_seconds: int) -> None:\n    \"\"\"Push a task by its dotted name. Workers stop it after the timeout.\"\"\"\n    client = redis.Redis.from_url(os.environ.get(\"REDIS_URL\", \"redis://localhost\"))\n    try:\n        client.xadd(\"tasks\", {\"task\": task, \"args\": \"\\n\".join(args), \"timeout\": timeout_seconds})\n    except redis.RedisError as exc:\n        raise QueueUnavailable(str(exc)) from exc\n",
+    "app/exports/models.py": "\"\"\"Table of background exports.\"\"\"\nfrom datetime import date, datetime\n\nfrom sqlalchemy import Date, Integer, String\nfrom sqlalchemy.orm import Mapped, mapped_column\n\nfrom app.db import Base, UtcDateTime\n\n\nclass ExportJob(Base):\n    __tablename__ = \"export_jobs\"\n\n    id: Mapped[str] = mapped_column(String(32), primary_key=True)\n    account_id: Mapped[int] = mapped_column(Integer, index=True)\n    dataset: Mapped[str] = mapped_column(String(32))\n    first_day: Mapped[date] = mapped_column(Date)\n    last_day: Mapped[date] = mapped_column(Date)\n    sort: Mapped[str] = mapped_column(String(32))\n    # queued -> running -> ready -> expired, or failed\n    status: Mapped[str] = mapped_column(String(16), index=True)\n    created_at: Mapped[datetime] = mapped_column(UtcDateTime)\n    expires_at: Mapped[datetime | None] = mapped_column(UtcDateTime)\n"
+  },
+  "bugs": [],
+  "traps": [
+    {
+      "keywords": [
+        "sql injection",
+        "injection",
+        "f-string",
+        "string interpolation",
+        "parameterize",
+        "parameterise"
+      ],
+      "match": "f\"SELECT {', '.join(definition.columns)} FROM {definition.table}\"",
+      "why": "Table, columns and order come from constants in DATASETS. The user only picks keys that are checked in _parse_spec, and all values are bound parameters.",
+      "line": 133,
+      "end_line": 133
+    },
+    {
+      "keywords": [
+        "off-by-one",
+        "off by one",
+        "extra day",
+        "one day too many",
+        "includes the next day"
+      ],
+      "match": "\"end\": datetime.combine(spec.last_day + timedelta(days=1), time.min, timezone.utc),",
+      "why": "The end is exclusive (<), so adding one day includes exactly the whole last day.",
+      "line": 141,
+      "end_line": 141
+    },
+    {
+      "keywords": [
+        "stream_with_context",
+        "request context",
+        "application context",
+        "working outside of",
+        "connection closed",
+        "session closed"
+      ],
+      "match": "response = Response(_csv_chunks(spec), mimetype=\"text/csv\")",
+      "why": "The generator uses no request data and opens its own connection.",
+      "line": 189,
+      "end_line": 189
+    },
+    {
+      "keywords": [
+        "broad except",
+        "too broad",
+        "bare except",
+        "swallow",
+        "catch-all",
+        "overly broad"
+      ],
+      "match": "except Exception:",
+      "why": "It cleans up, marks the job as failed and raises again, so nothing is hidden.",
+      "line": 294,
+      "end_line": 294
+    },
+    {
+      "keywords": [
+        "path traversal",
+        "directory traversal",
+        "arbitrary file",
+        "sanitize"
+      ],
+      "match": "return EXPORT_DIR / f\"{job_id}.csv\"",
+      "why": "The id is a server-made uuid and the row is looked up for the account before the path is built.",
+      "line": 160,
+      "end_line": 160
+    },
+    {
+      "keywords": [
+        "race condition",
+        "toctou",
+        "check-then-act",
+        "atomic"
+      ],
+      "match": "if active >= MAX_ACTIVE_JOBS:",
+      "why": "The limit is documented as a courtesy limit, exceeding it slightly does no harm.",
+      "line": 214,
+      "end_line": 214
+    }
+  ]
+}

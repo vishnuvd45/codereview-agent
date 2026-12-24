@@ -1354,7 +1354,7 @@ CASES_V2 += [
 def _practice() -> list[dict]:
     """Realistic files to work on: rules and prompts may be tuned here, never on the suite "realistic".
 
-    Written on 2026-12-23 by authors who had not seen the held-out files. Each folder in evals/realistic_dev/ holds its sources and a
+    Written on 2026-12-23 by authors who had not seen the held-out files (ex_*: a sealed exam first, practice since). Each folder in evals/realistic_dev/ holds its sources and a
     labels.json. How the bugs were proven is described in docs/BENCHMARK_BASELINE.md."""
     out = []
     for path in sorted((Path(__file__).parent / "realistic_dev").glob("*/labels.json")):

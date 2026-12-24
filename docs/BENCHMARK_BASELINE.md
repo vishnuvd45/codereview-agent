@@ -214,3 +214,36 @@ subscriptions) were run through their main flows; the other two were checked by 
   **Model results from before this change and after it are not comparable for files over 150 lines.**
 - Known and left as it is: TypeScript files whose npm packages are not installed still get "implicitly has an 'any' type" comments, and the two
   hallucinations are bandit B608 on queries that bind their values.
+
+## Why the first realistic run was so weak, and what changed (2026-12-23, evening)
+
+qwen2.5-coder:14b found 12% with 10% precision. No model can run in the build environment, so the causes were looked for with an audit of the code
+and with a stand-in: Claude Haiku answered the program's real prompts (specialists and critic), the program did the rest.
+**These numbers say something about the program, not about Qwen.** Haiku is a stronger model.
+
+| Set | Version | Recall | Precision | Comments | On clean files |
+| --- | --- | ---: | ---: | ---: | ---: |
+| practice, 16 files, 60 problems (tuned on it) | before | 83% | 37% | 134 | 11 |
+| | after | 92% | 73% | 77 | 4 |
+| **sealed, 6 files, 21 problems (written by an author who knew nothing of the rules; code frozen before the run)** | before | 86% | 35% | 52 | 5 |
+| | after | **90%** | **61%** | 31 | 4 |
+
+One run each, so a difference of one or two problems means nothing. The precision and the number of comments are clearly better; the recall on the
+sealed files is one problem better. Afterwards the sealed files joined the practice set, and three false alarms seen there were repaired.
+
+Causes found:
+
+| Cause | Effect | Now |
+| --- | --- | --- |
+| The verifier rejected a finding when it named something that is not in the file | "Compare with `hmac.compare_digest`" was dropped because the code does not contain it, which is the problem itself. 58 of 85 correct findings in the usual words of open models were lost | only a claim that the code *contains* a name is disproved by its absence. 84 of 85 stay, 17 of 18 in a second set written afterwards (6 before); wrong claims are stopped as before (27 of 28 and 11 of 12) |
+| The verifier took the kind of a finding from its explanation | "exposes invoices of other customers" was judged as a data leak and rejected | the title decides; 22 new kinds with CWE numbers (access control, race, SSRF ...) |
+| The critic could remove or forget a correct finding | of 59 correct findings 5 were left when it objected | it must quote the line that disproves a finding; what it forgets stays; it still decides about minor remarks |
+| The agents were told to look "ONLY" for a list without access control, races, XSS, SSRF, redirects, idempotency | not asked, not found | complete lists, and questions about single lines (`core/leads.py`) with a table of the entry points and their checks |
+| Two agents reported one problem twice | half of the comments of the stand-in | merged when kind and place agree |
+| Static tools did not know frameworks | each `Depends()` of FastAPI and each decorator of NestJS was a comment | 47 false alarms on the practice files became 1 |
+
+One correct hit was lost on purpose: the rule for nested loops had reported an N+1 query on the realistic suite by accident (static tools 7% to 5%).
+
+What is **not** known: how much of this helps Qwen. How often it names missing functions, and how many of the problems it sees at all, only a run shows;
+the result file now lists what the agents reported and what was removed, with the reason. The author of the new questions had written the realistic
+files before, so gains on that suite are a little flattering; the sealed set is the cleaner evidence.

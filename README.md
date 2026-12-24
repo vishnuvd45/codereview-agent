@@ -388,7 +388,9 @@ was applied.
   Express, WebSocket, React, Go, Java), 59 labelled problems of the kind found in pull requests (access control, races, leaks, a wrong
   migration, bugs visible only through an imported file) and 4 clean files. The sources are in `evals/realistic/`. Use
   `--mode hybrid+rag` with it, so that the model also gets the imported files (the default mode does not).
-- **Suites:** `v1` = the quick 12 files, `all` (default) = the 64 files, `realistic` = the 19 large files, `full` = all 83.
+- **Practice files** (`--suite realistic-dev`): 22 more large files with 81 problems, written by authors who had not seen the held-out ones. Rules and
+  prompts are tuned on these, never on `realistic`.
+- **Suites:** `v1` = the quick 12 files, `all` (default) = the 64 files, `realistic` = the 19 large held-out files, `full` = those 83.
 - **Configurations:** `static-only`, `single`, `multi-agent-noverify`, `hybrid`, `hybrid+rag`,
   `hybrid+verify+remediation`; per model: 1.5B, 3B, 7B, routed. Command: `python evals/run_evals.py --configs all`
   (Windows: `scripts\benchmark.ps1`).
@@ -437,8 +439,9 @@ The sort-direction rule added on 2026-12-09 raised dev recall from 51% to 52% an
 82% / 84% to 85% / 85%; held-out is unchanged (the rule was not tuned on it). Without semgrep installed (the default
 on Windows) recall is lower: 44% on all 64 cases, because semgrep adds the JS/TS/Go rules.
 
-On the realistic suite (2026-12-23) the same tools find **4 of 59 problems (7% recall, 10% precision)**, with 13 comments on the 4 clean
-files. These bugs need an understanding of what the code should do, which is the work of the models. No model has run on this suite yet.
+On the realistic suite (2026-12-23) the same tools find **3 of 59 problems (5% recall, 43% precision)**, with 3 comments on the 4 clean
+files. These bugs need an understanding of what the code should do, which is the work of the models. The first model run, before the repairs of
+that evening, found 12% (qwen2.5-coder:14b); see [the baseline](docs/BENCHMARK_BASELINE.md) for what was wrong and what a run afterwards has to show.
 
 #### Model configurations — not run yet
 

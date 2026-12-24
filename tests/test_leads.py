@@ -119,3 +119,17 @@ def test_nested_loops_are_reported_only_when_they_search():
     search = "def f(a, b):\n    for x in a:\n        for y in b:\n            if x.id == y.id:\n                print(x)\n"
     name = "rules:quadratic-time-nested-loops-over-collections"
     assert name not in rules(grid) and name in rules(search)
+
+
+def test_entries_of_a_fixed_table_and_imported_constants_are_fixed_text():
+    py = ('SETS = {"a": Dataset("t", {"new": "id DESC"})}\n\n\ndef get(db, spec, x):\n    d = SETS[spec.name]\n'
+          '    return db.execute(f"SELECT id FROM {d.table} WHERE id = ? ORDER BY {d.sorts[spec.sort]}", (x,))\n')
+    assert "bandit:B608" not in rules(py) and ("bandit:B608" in rules(py.replace("SETS[spec.name]", "spec")) or not shutil.which("bandit"))
+    ts = "import { COLS } from './db';\nexport const find = (db: any, q: string) => db.query(\n  `SELECT ${COLS} FROM t WHERE body ILIKE $1`,\n  [`%${q}%`],\n);\n"
+    assert not {r for r in rules(ts, "a.ts", "typescript") if "sql" in r}
+    assert {r for r in rules(ts.replace("$1", "'%${q}%'"), "a.ts", "typescript") if "sql" in r}
+
+
+@pytest.mark.skipif(not shutil.which("go"), reason="Go not installed")
+def test_a_go_file_that_needs_its_package_is_not_reported():
+    assert not {r for r in rules("package a\n\ntype B struct {\n\tk Key\n}\n", "a.go", "go") if "govet" in r}

@@ -1,0 +1,116 @@
+{
+ "id": "ex_py_booking",
+ "filename": "app/routers/appointments.py",
+ "context": [
+  "app/models.py",
+  "app/deps.py",
+  "app/payments.py"
+ ],
+ "tags": [
+  "python",
+  "fastapi",
+  "sqlalchemy",
+  "payments"
+ ],
+ "bugs": [
+  {
+   "match": "Appointment.starts_at >= start,",
+   "severity": "high",
+   "category": "logic",
+   "keywords": [
+    "overlap",
+    "double-book",
+    "double book",
+    "ends_at",
+    "started earlier",
+    "starts earlier",
+    "starts before",
+    "already running",
+    "already in progress",
+    "in progress",
+    "spans the"
+   ],
+   "expected": "The conflict check only finds appointments that START inside the new interval. One that started earlier and is still running is missed, so the practitioner gets double-booked. It must be starts_at < end AND ends_at > start.",
+   "until": "Appointment.starts_at < end,"
+  },
+  {
+   "match": "idempotency_key=f\"booking-{customer.id}-{service.id}\"",
+   "severity": "critical",
+   "category": "payments",
+   "keywords": [
+    "idempotency",
+    "idempotent",
+    "same key",
+    "key is reused",
+    "reuses the key",
+    "not unique per",
+    "never charged",
+    "not charged",
+    "without being charged",
+    "free booking",
+    "second booking"
+   ],
+   "expected": "The idempotency key is the same for every booking of one service by one customer. The processor replays the first payment for 90 days, so later bookings are confirmed without a charge and share one payment id. The key must contain the appointment id."
+  },
+  {
+   "match": "notice_hours = (appointment.starts_at - now).seconds / 3600",
+   "severity": "high",
+   "category": "datetime",
+   "keywords": [
+    ".seconds",
+    "total_seconds",
+    "ignores days",
+    "ignores the days",
+    "drops the days",
+    "days component",
+    "always less than 24",
+    "never reaches 24",
+    "never 24",
+    "full refund"
+   ],
+   "expected": "timedelta.seconds leaves out the days, so the notice is always under 24 hours and customers who cancel days ahead only get half of their money back. Use total_seconds()."
+  },
+  {
+   "match": "appointment = db.get(Appointment, appointment_id)",
+   "severity": "critical",
+   "category": "authorization",
+   "keywords": [
+    "idor",
+    "ownership",
+    "owner",
+    "authorization",
+    "authorisation",
+    "belongs to",
+    "another customer",
+    "other customer",
+    "any customer",
+    "customer_id",
+    "_load_owned",
+    "access control"
+   ],
+   "expected": "The receipt is loaded by id only, without checking that it belongs to the signed-in customer. Any customer can read names, e-mails and payment references of others by counting ids."
+  }
+ ],
+ "traps": [
+  {
+   "keywords": [
+    "overlap",
+    "wrong comparison",
+    "misses appointments",
+    "boundary"
+   ],
+   "match": "Appointment.starts_at < closing,",
+   "why": "Together with ends_at > opening this is the correct interval overlap test."
+  },
+  {
+   "keywords": [
+    "off-by-one",
+    "off by one",
+    "skips the first",
+    "negative offset"
+   ],
+   "match": ".offset((page - 1) * per_page)",
+   "why": "page is 1-based and validated with ge=1."
+  }
+ ]
+}

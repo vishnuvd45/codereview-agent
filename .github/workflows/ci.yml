@@ -89,6 +89,26 @@ jobs:
       - name: unit + integration tests (stub models; real Postgres and Redis services)
         run: pytest -q -rs
 
+  vscode:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: vscode-extension
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+      - run: npm run test:unit
+      - name: tests inside VS Code
+        run: xvfb-run -a npm run test:vscode
+      - run: npm run package
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vscode-extension
+          path: vscode-extension/*.vsix
+
   docker:
     runs-on: ubuntu-latest
     steps:

@@ -13,6 +13,7 @@ from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from app import store
+from app.api import editor as editor_api
 from app.api import github as github_api
 from app.api import reviews as reviews_api
 from app.api import system as system_api
@@ -87,6 +88,7 @@ app.mount("/static", StaticFiles(directory=WEB), name="static")
 app.include_router(system_api.router)
 app.include_router(reviews_api.router)
 app.include_router(github_api.router)
+app.include_router(editor_api.router)
 mount_dashboard(app)
 
 

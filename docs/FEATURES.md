@@ -169,3 +169,9 @@ text, for Python and JavaScript/TypeScript; a client that builds its addresses i
 
 `/dashboard` on the server, or alone with `docker compose --profile dashboard up -d` on port 8020: overview, trends, pull requests, rules, team; filters by time, repository, severity, category and developer; every view as CSV and JSON.
 It shows the pull requests the GitHub App reviewed. Without `DASHBOARD_PASSWORD` only the same machine may open it. It loads nothing from other servers.
+
+## VS Code
+
+`vscode-extension/` ([its README](../vscode-extension/README.md)): review the file you edit, staged changes or your branch; squiggles, a list in the side bar, verified fixes as quick fixes, questions at a finding, review on save.
+It talks to the server on your machine (`/api/editor/*`), which answers only programs on this machine: requests of web pages and of other computers are refused. Not in the marketplaces yet; install the `.vsix` with
+*Extensions: Install from VSIX* (build it with `npm install && npm run package`, or take it from the artifacts of a CI run).

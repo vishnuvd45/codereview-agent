@@ -1,0 +1,85 @@
+{
+  "name": "codereview-agent",
+  "displayName": "CodeReview Agent",
+  "description": "Code review on your own machine: findings as squiggles, verified fixes as quick fixes, questions about a finding.",
+  "version": "0.1.0",
+  "publisher": "vishnuvd45",
+  "license": "MIT",
+  "repository": { "type": "git", "url": "https://github.com/vishnuvd45/codereview-agent.git", "directory": "vscode-extension" },
+  "engines": { "vscode": "^1.90.0" },
+  "categories": ["Linters", "Machine Learning", "Other"],
+  "keywords": ["code review", "ollama", "security", "local"],
+  "icon": "media/icon.png",
+  "main": "./out/src/extension.js",
+  "activationEvents": ["onStartupFinished"],
+  "extensionKind": ["workspace"],
+  "capabilities": {
+    "untrustedWorkspaces": { "supported": false, "description": "A review reads the project's settings and runs analysis tools on it." },
+    "virtualWorkspaces": { "supported": false, "description": "The server reads files of this machine." }
+  },
+  "contributes": {
+    "commands": [
+      { "command": "codereview.reviewFile", "title": "Review with CodeReview Agent", "category": "CodeReview", "icon": "$(search-fuzzy)" },
+      { "command": "codereview.reviewStaged", "title": "Review Staged Changes", "category": "CodeReview", "icon": "$(git-commit)" },
+      { "command": "codereview.reviewWorking", "title": "Review Uncommitted Changes", "category": "CodeReview" },
+      { "command": "codereview.reviewBranch", "title": "Review Branch Changes", "category": "CodeReview", "icon": "$(git-branch)" },
+      { "command": "codereview.cancel", "title": "Stop the Review", "category": "CodeReview", "icon": "$(debug-stop)" },
+      { "command": "codereview.clear", "title": "Clear Findings", "category": "CodeReview", "icon": "$(clear-all)" },
+      { "command": "codereview.startServer", "title": "Start the Server", "category": "CodeReview" },
+      { "command": "codereview.stopServer", "title": "Stop the Server", "category": "CodeReview" },
+      { "command": "codereview.setApiKey", "title": "Set the API Key of the Server", "category": "CodeReview" },
+      { "command": "codereview.applyFix", "title": "Apply Verified Fix", "category": "CodeReview" },
+      { "command": "codereview.ask", "title": "Ask About a Finding", "category": "CodeReview" },
+      { "command": "codereview.dismiss", "title": "Dismiss a Finding", "category": "CodeReview" },
+      { "command": "codereview.sendQuestion", "title": "Ask", "category": "CodeReview" }
+    ],
+    "menus": {
+      "editor/context": [{ "command": "codereview.reviewFile", "when": "resourceScheme == file && !editorReadonly", "group": "navigation@9" }],
+      "explorer/context": [{ "command": "codereview.reviewFile", "when": "resourceScheme == file && !explorerResourceIsFolder", "group": "navigation@90" }],
+      "view/title": [
+        { "command": "codereview.cancel", "when": "view == codereview.findings && codereview.running", "group": "navigation@1" },
+        { "command": "codereview.reviewFile", "when": "view == codereview.findings && !codereview.running", "group": "navigation@1" },
+        { "command": "codereview.reviewStaged", "when": "view == codereview.findings && !codereview.running", "group": "navigation@2" },
+        { "command": "codereview.reviewBranch", "when": "view == codereview.findings && !codereview.running", "group": "navigation@3" },
+        { "command": "codereview.clear", "when": "view == codereview.findings", "group": "navigation@4" }
+      ],
+      "comments/commentThread/context": [{ "command": "codereview.sendQuestion", "when": "commentController == codereview && !commentIsEmpty", "group": "inline" }],
+      "commandPalette": [
+        { "command": "codereview.applyFix", "when": "false" },
+        { "command": "codereview.ask", "when": "false" },
+        { "command": "codereview.dismiss", "when": "false" },
+        { "command": "codereview.sendQuestion", "when": "false" }
+      ]
+    },
+    "viewsContainers": { "activitybar": [{ "id": "codereview", "title": "CodeReview Agent", "icon": "media/activity.svg" }] },
+    "views": { "codereview": [{ "id": "codereview.findings", "name": "Findings", "type": "webview", "icon": "media/activity.svg" }] },
+    "configuration": {
+      "title": "CodeReview Agent",
+      "properties": {
+        "codereview.serverUrl": { "type": "string", "default": "http://localhost:8000", "scope": "machine", "markdownDescription": "The CodeReview Agent server. It has to be on this machine: the extension sends your code there. A workspace cannot change this setting." },
+        "codereview.mode": { "type": "string", "enum": ["static", "fast", "standard", "deep"], "default": "standard", "enumDescriptions": ["Only the analysis tools, no model: seconds", "The planner picks the most useful agents", "All agents that fit the file", "All agents, more tests"], "description": "How thorough a review is." },
+        "codereview.autoReviewOnSave": { "type": "boolean", "default": false, "description": "Review a file after it was saved." },
+        "codereview.autoReviewDelay": { "type": "number", "default": 2000, "minimum": 0, "maximum": 600000, "description": "Milliseconds to wait after the last save before the automatic review starts." },
+        "codereview.autoReviewMode": { "type": "string", "enum": ["static", "fast", "standard", "deep"], "default": "static", "description": "How thorough the review on save is. With a local model, anything but static can take minutes for a file." },
+        "codereview.severityFilter": { "type": "array", "items": { "type": "string", "enum": ["critical", "high", "medium", "low", "info"] }, "uniqueItems": true, "default": ["critical", "high", "medium"], "description": "The severities that are shown." },
+        "codereview.baseBranch": { "type": "string", "default": "", "description": "Review Branch Changes compares with this branch. Empty: the main branch of the repository." },
+        "codereview.llmProvider": { "type": "string", "enum": ["auto", "ollama", "lmstudio", "vllm", "llamacpp", "openai", "anthropic", "gemini", "openrouter", "groq", "together", "deepseek", "mistral", "xai", "fireworks", "cerebras", "nvidia", "huggingface", "ollama-cloud"], "default": "auto", "scope": "machine", "markdownDescription": "Used by *Start the Server*. `auto` keeps the server's own setting (`LLM_PROVIDER` in its `.env`; Ollama by default). A hosted provider gets your code; `ollama`, `lmstudio`, `vllm` and `llamacpp` stay on your machine." },
+        "codereview.agentPath": { "type": "string", "default": "", "scope": "machine", "description": "The folder of codereview-agent on this machine, for Start the Server." },
+        "codereview.pythonPath": { "type": "string", "default": "", "scope": "machine", "description": "The Python that runs the server. Empty: the venv in the agent's folder, else python." }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p .",
+    "test:unit": "npm run compile && node --test \"out/test/unit/*.test.js\"",
+    "test:vscode": "npm run compile && node out/test/run.js",
+    "package": "npm run compile && vsce package --no-dependencies"
+  },
+  "devDependencies": {
+    "@types/node": "^20.0.0",
+    "@types/vscode": "~1.90.0",
+    "@vscode/test-electron": "^2.4.0",
+    "@vscode/vsce": "^3.0.0",
+    "typescript": "^5.5.0"
+  }
+}

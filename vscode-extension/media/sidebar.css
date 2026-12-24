@@ -1,0 +1,31 @@
+/* Only colours of the editor's theme: light, dark and high contrast come from there. */
+body { padding: 0 0 16px; color: var(--vscode-foreground); font: var(--vscode-font-weight) var(--vscode-font-size)/1.45 var(--vscode-font-family); }
+p { margin: 8px 12px; overflow-wrap: anywhere; }
+h2 { margin: 12px 12px 4px; font-size: inherit; font-weight: 600; overflow-wrap: anywhere; }
+ul { margin: 0; padding: 0; list-style: none; }
+button { font: inherit; cursor: pointer; }
+:focus-visible { outline: 1px solid var(--vscode-focusBorder); outline-offset: -1px; }
+.label { font-weight: 600; }
+.note, .facts { color: var(--vscode-descriptionForeground); }
+.error { color: var(--vscode-errorForeground); }
+.head { display: flex; gap: 8px; align-items: baseline; width: 100%; padding: 4px 12px; border: 0; background: none; color: inherit; text-align: left; }
+.head:hover { background: var(--vscode-list-hoverBackground); }
+.title { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.line { color: var(--vscode-descriptionForeground); font-variant-numeric: tabular-nums; }
+.icon { flex: none; width: 1.5em; border: 1px solid currentColor; border-radius: 3px; font-size: 0.85em; font-weight: 600; text-align: center; }
+.critical, .high { color: var(--vscode-editorError-foreground, var(--vscode-errorForeground)); }
+.critical { border-width: 2px; }
+.medium { color: var(--vscode-editorWarning-foreground); }
+.low, .info { color: var(--vscode-editorInfo-foreground); }
+.changed .title { color: var(--vscode-disabledForeground, var(--vscode-descriptionForeground)); }
+.body { padding: 0 0 8px 28px; }
+.body p { margin: 4px 12px; }
+.bar { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 12px; }
+.column { flex-direction: column; }
+.bar button { padding: 4px 10px; border: 1px solid var(--vscode-button-border, transparent); border-radius: 2px; background: var(--vscode-button-background); color: var(--vscode-button-foreground); }
+.bar button:hover { background: var(--vscode-button-hoverBackground); }
+.bar .plain { background: var(--vscode-button-secondaryBackground); color: var(--vscode-button-secondaryForeground); }
+.bar .plain:hover { background: var(--vscode-button-secondaryHoverBackground); }
+.progress { height: 2px; background: var(--vscode-progressBar-background); animation: run 1.4s ease-in-out infinite alternate; transform-origin: left; }
+@keyframes run { from { transform: scaleX(0.1); } to { transform: scaleX(1); } }
+@media (prefers-reduced-motion: reduce) { .progress { animation: none; } }

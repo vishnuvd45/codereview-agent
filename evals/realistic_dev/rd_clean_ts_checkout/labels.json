@@ -1,0 +1,15 @@
+{
+  "id": "rd_clean_ts_checkout",
+  "filename": "src/checkout/checkoutService.ts",
+  "context": ["src/db/pool.ts", "src/payments/paymentProvider.ts"],
+  "tags": ["typescript", "node", "postgres", "payments", "clean"],
+  "bugs": [],
+  "traps": [
+    {"match": "VALUES ${tuples.join(', ')}`,", "why": "Only generated placeholder numbers are put into the SQL text; all values are bound through params."},
+    {"match": "ON CONFLICT (customer_id, idempotency_key) DO NOTHING`,", "why": "The insert waits for a parallel transaction with the same key, and the order id is written in the same transaction, so the replay branch always sees a finished order."},
+    {"match": "const intent = row.status === 'pending_payment' ? await this.ensureIntent(row) : null;", "why": "The provider call is outside the transaction on purpose. A failure leaves a pending order and the retry resumes it with the same provider idempotency key."},
+    {"match": "subtotalCents += product.price_cents * quantity;", "why": "Prices are integer cents from the locked product rows, not from the client, so there is no float or tampering problem."},
+    {"match": "`UPDATE products p SET stock = p.stock - i.quantity", "why": "The rows were locked with FOR UPDATE and checked before, and an order has one line per product, so stock cannot go negative."},
+    {"match": "`SELECT ${ORDER_COLUMNS} FROM orders WHERE id = $1 AND customer_id = $2`,", "why": "ORDER_COLUMNS is a constant column list; the ids are bound and the owner is checked."}
+  ]
+}

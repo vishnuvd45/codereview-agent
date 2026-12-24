@@ -1,0 +1,154 @@
+{
+  "id": "rd_django_payouts",
+  "filename": "payouts/views.py",
+  "split": "dev",
+  "suite": "realistic-dev",
+  "tags": [
+    "realistic-dev",
+    "python",
+    "django",
+    "money",
+    "sql-injection",
+    "authorization",
+    "race"
+  ],
+  "code": "\"\"\"Payout endpoints of the marketplace.\n\nSellers request and cancel payouts of their balance. The finance team reviews\nthe requests and exports a report. The requested amount is taken off the\nbalance right away and is given back when a payout is cancelled or rejected.\n\"\"\"\nimport json\nimport logging\nfrom decimal import ROUND_HALF_UP, Decimal\nfrom functools import wraps\n\nfrom django.contrib.auth.decorators import login_required, permission_required\nfrom django.db import connection, transaction\nfrom django.db.models import F\nfrom django.http import JsonResponse\nfrom django.shortcuts import get_object_or_404\nfrom django.utils.dateparse import parse_date\nfrom django.views.decorators.http import require_GET, require_POST\n\nfrom payouts import tasks\nfrom payouts.models import LedgerEntry, Payout, Recipient, Seller, Transfer\n\nlogger = logging.getLogger(__name__)\n\nMIN_PAYOUT_CENTS = 1_000\nMAX_PAYOUT_CENTS = 5_000_000\nREPORT_LIMIT = 500\n\n\nclass PayoutError(Exception):\n    \"\"\"A request that breaks a payout rule; the text is shown to the user.\"\"\"\n\n    def __init__(self, message, status=400):\n        super().__init__(message)\n        self.status = status\n\n\ndef json_errors(view):\n    \"\"\"Turn PayoutError into a JSON response.\"\"\"\n\n    @wraps(view)\n    def wrapper(request, *args, **kwargs):\n        try:\n            return view(request, *args, **kwargs)\n        except PayoutError as exc:\n            return JsonResponse({\"error\": str(exc)}, status=exc.status)\n\n    return wrapper\n\n\ndef _payout_json(payout):\n    return {\n        \"id\": payout.pk,\n        \"amount_cents\": payout.amount_cents,\n        \"fee_cents\": payout.fee_cents,\n        \"net_cents\": payout.net_cents,\n        \"status\": payout.status,\n        \"created_at\": payout.created_at.isoformat(),\n    }\n\n\ndef _read_amount(request):\n    \"\"\"Read amount_cents from the JSON body; only whole cents in range are accepted.\"\"\"\n    try:\n        amount = json.loads(request.body)[\"amount_cents\"]\n    except (ValueError, KeyError, TypeError):\n        raise PayoutError(\"amount_cents is required\")\n    if isinstance(amount, bool) or not isinstance(amount, int):\n        raise PayoutError(\"amount_cents must be an integer\")\n    if not MIN_PAYOUT_CENTS <= amount <= MAX_PAYOUT_CENTS:\n        raise PayoutError(\"amount_cents is out of range\")\n    return amount\n\n\ndef _fee_cents(amount_cents, fee_percent):\n    \"\"\"Marketplace fee, rounded half up to a whole cent.\"\"\"\n    fee = Decimal(amount_cents) * fee_percent / Decimal(100)\n    return int(fee.quantize(Decimal(\"1\"), rounding=ROUND_HALF_UP))\n\n\ndef _create_transfers(payout):\n    \"\"\"Divide the net amount between the seller's bank accounts.\"\"\"\n    recipients = list(Recipient.objects.filter(seller_id=payout.seller_id).order_by(\"pk\"))\n    if not recipients:\n        raise PayoutError(\"Seller has no bank account\", status=409)\n    transfers = []\n    for recipient in recipients:\n        share = payout.net_cents * recipient.percent // 100\n        transfers.append(Transfer(payout=payout, recipient=recipient, amount_cents=share))\n    Transfer.objects.bulk_create(transfers)\n    return transfers\n\n\ndef _give_back(payout, kind):\n    \"\"\"Return the reserved amount to the seller and note it in the ledger.\"\"\"\n    Seller.objects.filter(pk=payout.seller_id).update(\n        balance_cents=F(\"balance_cents\") + payout.amount_cents\n    )\n    LedgerEntry.objects.create(\n        seller_id=payout.seller_id, payout=payout, kind=kind, amount_cents=payout.amount_cents\n    )\n\n\n@require_GET\n@login_required\ndef balance(request):\n    \"\"\"Current balance and the latest payouts of the signed-in seller.\"\"\"\n    account = get_object_or_404(Seller, owner=request.user)\n    latest = account.payouts.order_by(\"-created_at\", \"-pk\")[:20]\n    return JsonResponse(\n        {\n            \"balance_cents\": account.balance_cents,\n            \"payouts_enabled\": account.payouts_enabled,\n            \"payouts\": [_payout_json(payout) for payout in latest],\n        }\n    )\n\n\n@require_GET\n@login_required\ndef payout_detail(request, payout_id):\n    \"\"\"One payout with its bank transfers, for the seller who owns it.\"\"\"\n    payout = get_object_or_404(Payout, pk=payout_id, seller__owner=request.user)\n    data = _payout_json(payout)\n    data[\"transfers\"] = list(\n        payout.transfers.order_by(\"pk\").values(\"recipient__account_ref\", \"amount_cents\")\n    )\n    return JsonResponse(data)\n\n\n@require_POST\n@login_required\n@json_errors\n@transaction.atomic\ndef request_payout(request):\n    \"\"\"Reserve part of the balance and create a payout for review.\"\"\"\n    amount = _read_amount(request)\n    seller = get_object_or_404(Seller, owner=request.user)\n    if not seller.payouts_enabled:\n        raise PayoutError(\"Payouts are disabled for this account\", status=403)\n    if seller.balance_cents < amount:\n        raise PayoutError(\"Balance is too low\", status=409)\n\n    seller.balance_cents -= amount\n    seller.save(update_fields=[\"balance_cents\"])\n    payout = Payout.objects.create(\n        seller=seller, amount_cents=amount, fee_cents=_fee_cents(amount, seller.fee_percent)\n    )\n    LedgerEntry.objects.create(\n        seller=seller, payout=payout, kind=\"payout_reserved\", amount_cents=-amount\n    )\n    logger.info(\"payout %s requested by seller %s\", payout.pk, seller.pk)\n    return JsonResponse(_payout_json(payout), status=201)\n\n\n@require_POST\n@login_required\n@json_errors\ndef cancel_payout(request, payout_id):\n    \"\"\"Withdraw a payout that finance has not reviewed yet.\"\"\"\n    payout = get_object_or_404(Payout, pk=payout_id, seller__owner=request.user)\n    # The filter on the status makes sure that only one request can win.\n    changed = Payout.objects.filter(pk=payout.pk, status=Payout.Status.PENDING).update(\n        status=Payout.Status.CANCELLED\n    )\n    if not changed:\n        raise PayoutError(\"Payout can no longer be cancelled\", status=409)\n    _give_back(payout, kind=\"payout_cancelled\")\n    payout.refresh_from_db()\n    logger.info(\"payout %s cancelled by its seller\", payout.pk)\n    return JsonResponse(_payout_json(payout))\n\n\n@require_POST\n@login_required\n@json_errors\n@transaction.atomic\ndef approve_payout(request, payout_id):\n    \"\"\"Release a payout: create the bank transfers and hand them to the worker.\"\"\"\n    payout = get_object_or_404(Payout.objects.select_for_update(), pk=payout_id)\n    if payout.status != Payout.Status.PENDING:\n        raise PayoutError(\"Payout was already reviewed\", status=409)\n    transfers = _create_transfers(payout)\n    payout.status = Payout.Status.APPROVED\n    payout.reviewed_by = request.user\n    payout.save(update_fields=[\"status\", \"reviewed_by\"])\n    transaction.on_commit(lambda: tasks.send_transfers(payout.pk))\n    logger.info(\"payout %s approved by %s\", payout.pk, request.user.pk)\n    return JsonResponse({**_payout_json(payout), \"transfers\": len(transfers)})\n\n\n@require_POST\n@permission_required(\"payouts.review_payout\", raise_exception=True)\n@json_errors\n@transaction.atomic\ndef reject_payout(request, payout_id):\n    \"\"\"Turn a payout down and give the money back to the seller.\"\"\"\n    payout = get_object_or_404(Payout.objects.select_for_update(), pk=payout_id)\n    if payout.status != Payout.Status.PENDING:\n        raise PayoutError(\"Payout was already reviewed\", status=409)\n    payout.status = Payout.Status.REJECTED\n    payout.reviewed_by = request.user\n    payout.save(update_fields=[\"status\", \"reviewed_by\"])\n    _give_back(payout, kind=\"payout_rejected\")\n    logger.info(\"payout %s rejected by %s\", payout.pk, request.user.pk)\n    return JsonResponse(_payout_json(payout))\n\n\n@require_GET\n@permission_required(\"payouts.review_payout\", raise_exception=True)\n@json_errors\ndef payout_report(request):\n    \"\"\"Totals per seller for a period (`to` is exclusive), used by the finance dashboard.\"\"\"\n    try:\n        start = parse_date(request.GET.get(\"from\", \"\"))\n        end = parse_date(request.GET.get(\"to\", \"\"))\n    except ValueError:\n        start = end = None\n    if start is None or end is None:\n        raise PayoutError(\"from and to must be dates (YYYY-MM-DD)\")\n    sort = request.GET.get(\"sort\", \"total_cents DESC\")\n\n    query = f\"\"\"\n        SELECT s.id, s.name, COUNT(p.id) AS payouts, SUM(p.amount_cents) AS total_cents\n        FROM payouts_payout p\n        JOIN payouts_seller s ON s.id = p.seller_id\n        WHERE p.status = %s AND p.created_at >= %s AND p.created_at < %s\n        GROUP BY s.id, s.name\n        ORDER BY {sort}\n        LIMIT {REPORT_LIMIT}\n    \"\"\"\n    with connection.cursor() as cursor:\n        cursor.execute(query, [Payout.Status.APPROVED.value, start, end])\n        columns = [column[0] for column in cursor.description]\n        rows = [dict(zip(columns, row)) for row in cursor.fetchall()]\n    return JsonResponse({\"from\": start.isoformat(), \"to\": end.isoformat(), \"sellers\": rows})\n",
+  "context_files": {
+    "payouts/models.py": "\"\"\"Seller balances, payouts and the ledger. All amounts are integer cents.\"\"\"\nfrom django.conf import settings\nfrom django.db import models\n\n\nclass Seller(models.Model):\n    owner = models.OneToOneField(settings.AUTH_USER_MODEL, on_delete=models.PROTECT)\n    name = models.CharField(max_length=120)\n    balance_cents = models.BigIntegerField(default=0)\n    fee_percent = models.DecimalField(max_digits=5, decimal_places=2, default=0)\n    payouts_enabled = models.BooleanField(default=True)\n\n\nclass Recipient(models.Model):\n    \"\"\"A bank account that receives part of a seller's payouts.\n\n    SellerForm guarantees that the percentages of a seller add up to exactly 100.\n    \"\"\"\n\n    seller = models.ForeignKey(Seller, on_delete=models.CASCADE, related_name=\"recipients\")\n    account_ref = models.CharField(max_length=64)\n    percent = models.PositiveSmallIntegerField()\n\n\nclass Payout(models.Model):\n    class Status(models.TextChoices):\n        PENDING = \"pending\"\n        APPROVED = \"approved\"\n        REJECTED = \"rejected\"\n        CANCELLED = \"cancelled\"\n\n    seller = models.ForeignKey(Seller, on_delete=models.PROTECT, related_name=\"payouts\")\n    amount_cents = models.BigIntegerField()\n    fee_cents = models.BigIntegerField()\n    status = models.CharField(max_length=12, choices=Status.choices, default=Status.PENDING)\n    reviewed_by = models.ForeignKey(\n        settings.AUTH_USER_MODEL, null=True, on_delete=models.SET_NULL, related_name=\"+\"\n    )\n    created_at = models.DateTimeField(auto_now_add=True)\n\n    class Meta:\n        permissions = [(\"review_payout\", \"Can approve and reject payouts\")]\n\n    @property\n    def net_cents(self) -> int:\n        return self.amount_cents - self.fee_cents\n\n\nclass Transfer(models.Model):\n    \"\"\"One bank transfer; the sum over a payout is what leaves our account.\"\"\"\n\n    payout = models.ForeignKey(Payout, on_delete=models.PROTECT, related_name=\"transfers\")\n    recipient = models.ForeignKey(Recipient, on_delete=models.PROTECT)\n    amount_cents = models.BigIntegerField()\n\n\nclass LedgerEntry(models.Model):\n    seller = models.ForeignKey(Seller, on_delete=models.PROTECT)\n    payout = models.ForeignKey(Payout, on_delete=models.PROTECT)\n    kind = models.CharField(max_length=20)\n    amount_cents = models.BigIntegerField()\n    created_at = models.DateTimeField(auto_now_add=True)\n",
+    "payouts/tasks.py": "\"\"\"Background jobs for payouts.\"\"\"\n\n\ndef send_transfers(payout_id: int) -> None:\n    \"\"\"Queue the bank transfers of an approved payout.\"\"\"\n    raise NotImplementedError\n"
+  },
+  "bugs": [
+    {
+      "match": "share = payout.net_cents * recipient.percent // 100",
+      "severity": "medium",
+      "category": "money",
+      "keywords": [
+        "remainder",
+        "rounding",
+        "rounds down",
+        "floor",
+        "lost cent",
+        "loses cents",
+        "cents are lost",
+        "leftover",
+        "does not add up",
+        "do not add up",
+        "sum of the shares",
+        "sum of transfers",
+        "integer division",
+        "truncat"
+      ],
+      "expected": "Every share is floored and the remaining cents go to nobody, so the transfers add up to less than the net amount and the seller is underpaid.",
+      "line": 88,
+      "end_line": 88
+    },
+    {
+      "match": "seller = get_object_or_404(Seller, owner=request.user)",
+      "until": "seller.save(update_fields=[\"balance_cents\"])",
+      "severity": "critical",
+      "category": "race",
+      "keywords": [
+        "race",
+        "concurrent",
+        "select_for_update",
+        "row lock",
+        "without a lock",
+        "without locking",
+        "lost update",
+        "overdraw",
+        "double spend",
+        "double-spend",
+        "read-modify-write",
+        "check-then",
+        "simultaneous"
+      ],
+      "expected": "The balance is read without select_for_update, checked, and written back as an absolute value, so two parallel requests both pass the check and the seller is paid more than the balance.",
+      "line": 138,
+      "end_line": 145
+    },
+    {
+      "match": "changed = Payout.objects.filter(pk=payout.pk, status=Payout.Status.PENDING).update(",
+      "until": "_give_back(payout, kind=\"payout_cancelled\")",
+      "severity": "high",
+      "category": "transaction",
+      "keywords": [
+        "transaction.atomic",
+        "not atomic",
+        "atomic block",
+        "without a transaction",
+        "no transaction",
+        "missing transaction",
+        "not wrapped in",
+        "partial",
+        "crash between",
+        "fails after",
+        "inconsistent"
+      ],
+      "expected": "cancel_payout changes the status, the balance and the ledger in separate autocommitted statements; a failure after the first one leaves the payout cancelled while the seller never gets the money back.",
+      "line": 163,
+      "end_line": 168
+    },
+    {
+      "match": "def approve_payout(request, payout_id):",
+      "severity": "critical",
+      "category": "authorization",
+      "keywords": [
+        "permission_required",
+        "review_payout",
+        "missing permission",
+        "permission check",
+        "any logged-in",
+        "any authenticated",
+        "any signed-in",
+        "approve their own",
+        "approve his own",
+        "approve own",
+        "authorization",
+        "privilege"
+      ],
+      "expected": "approve_payout only requires a login, unlike reject_payout, so any seller can approve their own or anybody else's payout and release the money.",
+      "line": 178,
+      "end_line": 178
+    },
+    {
+      "match": "ORDER BY {sort}",
+      "severity": "critical",
+      "category": "sql-injection",
+      "keywords": [
+        "sql injection",
+        "injection",
+        "raw sql",
+        "interpolat",
+        "f-string",
+        "unsanitized",
+        "allowlist",
+        "whitelist",
+        "allow-list",
+        "sort parameter"
+      ],
+      "expected": "The sort query parameter is placed into the SQL text unchecked, so a caller can inject SQL through ORDER BY and read other tables.",
+      "line": 229,
+      "end_line": 229
+    }
+  ],
+  "traps": [
+    {
+      "match": "LIMIT {REPORT_LIMIT}",
+      "why": "Module constant, not user input.",
+      "line": 230,
+      "end_line": 230
+    },
+    {
+      "match": "transaction.on_commit(lambda: tasks.send_transfers(payout.pk))",
+      "why": "The job is queued only after the commit; payout is not rebound, so the lambda is fine.",
+      "line": 187,
+      "end_line": 187
+    },
+    {
+      "match": "fee = Decimal(amount_cents) * fee_percent / Decimal(100)",
+      "why": "Decimal arithmetic with explicit rounding, no float involved.",
+      "line": 77,
+      "end_line": 77
+    }
+  ]
+}

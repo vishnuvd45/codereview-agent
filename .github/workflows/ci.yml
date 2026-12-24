@@ -148,6 +148,6 @@ jobs:
       - name: review changed files (deterministic tools only; blocks on verified findings)
         run: |
           git diff --name-only --diff-filter=AM "origin/${{ github.base_ref }}...HEAD" \
-            | grep -E '\.(py|js|ts|go|java)$' | grep -v -E '^(tests|evals/dataset|evals/realistic|sandbox)/' > changed.txt || true
+            | grep -E '\.(py|js|ts|go|java)$' | grep -v -E '^(tests|evals/dataset|evals/realistic|evals/realistic_dev|sandbox)/' > changed.txt || true
           if [ ! -s changed.txt ]; then echo "no reviewable files changed"; exit 0; fi
           python cli.py $(cat changed.txt) --static-only --fail-on "$GATE_SEVERITY"

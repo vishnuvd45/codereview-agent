@@ -1,0 +1,51 @@
+{
+  "id": "rd_react_dashboard",
+  "filename": "src/components/OpsDashboard.tsx",
+  "context": ["src/api/ops.ts"],
+  "tags": ["typescript", "react", "frontend", "hooks"],
+  "bugs": [
+    {
+      "match": "<p dangerouslySetInnerHTML={{ __html: highlightTerm(note.body, term) }} />",
+      "severity": "high",
+      "category": "xss",
+      "keywords": ["xss", "cross-site scripting", "dangerouslysetinnerhtml", "html injection", "unescaped", "not escaped", "unsanitized", "sanitize", "script injection", "inject html"],
+      "expected": "The note body is user text and is inserted as raw HTML without escaping. A note containing an image with an onerror handler runs script in the session of everyone who opens the service (stored XSS)."
+    },
+    {
+      "match": ".then((points) => setMetrics(points))",
+      "until": "}, [serviceId, range]);",
+      "severity": "medium",
+      "category": "race-condition",
+      "keywords": ["race condition", "stale response", "out of order", "out-of-order", "older response", "slower response", "overwrite", "previous range", "earlier request", "abortcontroller", "not cancelled", "stale data"],
+      "expected": "The metrics effect has no cancellation or staleness check. When the range is switched quickly, a slower earlier response overwrites the newer one and the chart shows data for a range that is not selected."
+    },
+    {
+      "match": "const next = await fetchSummary(serviceId, range);",
+      "until": "window.clearInterval(timer);",
+      "severity": "medium",
+      "category": "stale-closure",
+      "keywords": ["stale closure", "missing dependency", "dependency array", "missing range", "range is missing", "range missing", "omits range", "exhaustive-deps", "stale range", "old range", "initial range", "captures range"],
+      "expected": "The summary effect uses range but only lists serviceId as a dependency. After a range change the tiles keep showing, and polling, the summary for the initial 24h range."
+    },
+    {
+      "match": "subscribeToAlerts(serviceId, (alert) => {",
+      "severity": "high",
+      "category": "resource-leak",
+      "keywords": ["unsubscribe", "cleanup", "clean up", "subscription leak", "leak", "never closed", "not closed", "eventsource", "connection stays open", "stays subscribed"],
+      "expected": "The unsubscribe function returned by subscribeToAlerts is dropped, so the effect has no cleanup. Every service switch or unmount leaves an EventSource open until the browser runs out of connections to the host."
+    },
+    {
+      "match": "target.acknowledged = true;",
+      "until": "setAlerts(alerts);",
+      "severity": "medium",
+      "category": "state-mutation",
+      "keywords": ["mutates", "mutated", "mutation", "mutating", "in place", "in-place", "same reference", "same array", "does not re-render", "no re-render", "not re-render", "stale alerts", "functional update"],
+      "expected": "The alert is mutated in place and the same array is passed to setAlerts, so React skips the render and the button stays. If alerts arrived during the request, the captured old array replaces the newer list and drops them."
+    }
+  ],
+  "traps": [
+    {"match": "[...alerts].sort(", "why": "The array is copied before sorting, so state is not mutated."},
+    {"match": "return text.replace(new RegExp(escapeRegExp(term), 'gi'), '<mark>$&</mark>');", "why": "The search term is regex-escaped, so building the RegExp from user input is fine; the problem is the unescaped text rendered as HTML."},
+    {"match": "return () => controller.abort();", "why": "The notes request is aborted on cleanup and the abort error is ignored."}
+  ]
+}

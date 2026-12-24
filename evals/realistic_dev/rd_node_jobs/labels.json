@@ -1,0 +1,120 @@
+{
+ "id": "rd_node_jobs",
+ "filename": "src/worker/jobWorker.js",
+ "context": [],
+ "tags": [
+  "javascript",
+  "node",
+  "postgres",
+  "worker",
+  "concurrency"
+ ],
+ "bugs": [
+  {
+   "match": "for (const key of Object.keys(source)) {",
+   "severity": "high",
+   "category": "prototype-pollution",
+   "keywords": [
+    "prototype pollution",
+    "__proto__",
+    "object.prototype",
+    "prototype chain",
+    "prototype-pollution",
+    "constructor.prototype",
+    "pollutes"
+   ],
+   "expected": "Job options are caller-supplied JSON and are merged recursively without skipping __proto__. A key \"__proto__\" makes the merge write into Object.prototype, which changes every object in the worker process.",
+   "until": "mergeOptions(target[key], value);"
+  },
+  {
+   "match": "`SELECT id FROM jobs",
+   "until": "WHERE id = ANY($1)",
+   "severity": "high",
+   "category": "race-condition",
+   "keywords": [
+    "skip locked",
+    "for update",
+    "processed twice",
+    "claimed twice",
+    "same job",
+    "same jobs",
+    "two workers",
+    "multiple workers",
+    "double processing",
+    "race condition",
+    "not atomic",
+    "duplicate processing"
+   ],
+   "expected": "Selecting due jobs and marking them running are two separate statements without FOR UPDATE SKIP LOCKED or a status check in the UPDATE. Two workers can select the same ids and both run the job."
+  },
+  {
+   "match": "this.on('stopping', () => controller.abort(",
+   "severity": "medium",
+   "category": "listener-leak",
+   "keywords": [
+    "listener leak",
+    "leaks a listener",
+    "memory leak",
+    "never removed",
+    "removelistener",
+    "maxlisteners",
+    "listener is added",
+    "listeners accumulate",
+    "not removed",
+    ".off("
+   ],
+   "expected": "Every job adds a 'stopping' listener that is never removed. In a long-running worker the listeners and the controllers they hold pile up, causing MaxListenersExceededWarning and steady memory growth."
+  },
+  {
+   "match": "this.notify(job, { jobId: job.id, type: job.type, status, result, error });",
+   "severity": "high",
+   "category": "unhandled-rejection",
+   "keywords": [
+    "unhandled rejection",
+    "unhandled promise",
+    "not awaited",
+    "missing await",
+    "floating promise",
+    "fire-and-forget",
+    "without await",
+    "no catch",
+    "without a catch",
+    "crash the worker",
+    "crashes the process"
+   ],
+   "expected": "notify is neither awaited nor given a catch. A callback that times out or answers non-2xx rejects, and the unhandled rejection terminates the worker with all jobs in flight."
+  },
+  {
+   "match": "const response = await fetch(job.callback_url, {",
+   "severity": "high",
+   "category": "ssrf",
+   "keywords": [
+    "ssrf",
+    "server-side request forgery",
+    "internal network",
+    "internal address",
+    "internal service",
+    "metadata endpoint",
+    "169.254",
+    "private ip",
+    "localhost",
+    "loopback"
+   ],
+   "expected": "The callback URL comes from the public jobs API and only its scheme is checked. A caller can make the worker post to internal hosts or the cloud metadata address (SSRF)."
+  }
+ ],
+ "traps": [
+  {
+   "match": "const running = this.runJob(job)",
+   "why": "The promise is not awaited on purpose: it has a catch, is tracked in this.active, and stop() waits for it."
+  },
+  {
+   "match": "await sleep(this.pollIntervalMs);",
+   "why": "Polling in a loop with a pause is intended; the loop never overlaps with itself and ends when stopping is set."
+  },
+  {
+   "match": "SET status = 'queued', last_error = 'worker lost', locked_by = NULL, locked_at = NULL",
+   "why": "Attempts are not checked here because runJob fails a job whose attempts exceed max_attempts."
+  }
+ ]
+}

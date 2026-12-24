@@ -1,0 +1,152 @@
+{
+  "id": "rd_django_migration_orders",
+  "filename": "orders/migrations/0007_integer_amounts_and_status.py",
+  "split": "dev",
+  "suite": "realistic-dev",
+  "tags": [
+    "realistic-dev",
+    "python",
+    "django",
+    "migration",
+    "postgres"
+  ],
+  "code": "\"\"\"Move orders to integer amounts and the four-state status model.\n\nWhat changes\n------------\n* Money is stored in cents and weight in grams. The decimal columns stay until\n  0008 because the billing service still reads them.\n* ``status`` is reduced to open / paid / shipped / closed. The previous value is\n  kept in ``legacy_status``.\n* Refunds get their own amount. Up to now an order was either refunded in full\n  (status ``refunded``) or not at all.\n* ``shipping_country`` and ``phone_e164`` are derived from free text.\n* ``channel`` tells where an order was placed.\n\nDeployment\n----------\nRuns in the maintenance window with the shop and the workers stopped, so nothing\nwrites to these tables meanwhile. Production holds about 30 million orders and\n110 million order lines; the window is two hours. The release is rolled back with\n``migrate orders 0006`` if the smoke tests fail, before the shop is opened again.\n\"\"\"\nimport re\n\nfrom django.db import migrations, models\nfrom django.db.models import F, Max, Min\nfrom django.db.models.functions import Cast, Round\n\n# Rows per UPDATE statement and per bulk_update call.\nRANGE_SIZE = 50_000\nBATCH_SIZE = 2_000\n\n# Every value of the old status field.\nSTATUS_MAP = {\n    \"new\": \"open\",\n    \"on_hold\": \"open\",\n    \"paid\": \"paid\",\n    \"packed\": \"paid\",\n    \"shipped\": \"shipped\",\n    \"delivered\": \"closed\",\n    \"cancelled\": \"closed\",\n    \"refunded\": \"closed\",\n}\n\nCOUNTRY_CODES = {\n    \"austria\": \"AT\",\n    \"belgium\": \"BE\",\n    \"france\": \"FR\",\n    \"germany\": \"DE\",\n    \"deutschland\": \"DE\",\n    \"italy\": \"IT\",\n    \"netherlands\": \"NL\",\n    \"the netherlands\": \"NL\",\n    \"poland\": \"PL\",\n    \"spain\": \"ES\",\n    \"switzerland\": \"CH\",\n}\n\nDIAL_CODES = {\n    \"AT\": \"43\",\n    \"BE\": \"32\",\n    \"CH\": \"41\",\n    \"DE\": \"49\",\n    \"ES\": \"34\",\n    \"FR\": \"33\",\n    \"IT\": \"39\",\n    \"NL\": \"31\",\n    \"PL\": \"48\",\n}\n\n# These countries dial the subscriber number without a leading trunk zero, or\n# keep the zero in the international format.\nKEEP_LEADING_ZERO = {\"ES\", \"IT\", \"PL\"}\n\n\ndef id_ranges(queryset, size=RANGE_SIZE):\n    \"\"\"Yield (first, last) primary key bounds that cover the queryset.\"\"\"\n    bounds = queryset.aggregate(low=Min(\"pk\"), high=Max(\"pk\"))\n    if bounds[\"low\"] is None:\n        return\n    start = bounds[\"low\"]\n    while start <= bounds[\"high\"]:\n        yield start, start + size - 1\n        start += size\n\n\ndef to_cents(column):\n    \"\"\"SQL expression for a decimal amount in integer cents.\"\"\"\n    return Cast(Round(F(column) * 100), models.BigIntegerField())\n\n\ndef parse_country(address):\n    \"\"\"Country code from the last line of an address, '' when unknown.\"\"\"\n    lines = [line.strip() for line in address.splitlines() if line.strip()]\n    if not lines:\n        return \"\"\n    last = lines[-1]\n    if last.upper() in DIAL_CODES:\n        return last.upper()\n    return COUNTRY_CODES.get(last.lower(), \"\")\n\n\ndef parse_phone(raw, country):\n    \"\"\"E.164 form of a phone number, '' when it cannot be determined.\"\"\"\n    # \"+49 (0)30 ...\" is a common way to write German and Swiss numbers.\n    digits = re.sub(r\"\\D\", \"\", raw.replace(\"(0)\", \"\"))\n    if raw.strip().startswith(\"+\"):\n        number = digits\n    elif digits.startswith(\"00\"):\n        number = digits[2:]\n    elif country in DIAL_CODES and digits:\n        if country not in KEEP_LEADING_ZERO:\n            digits = digits.removeprefix(\"0\")\n        number = DIAL_CODES[country] + digits\n    else:\n        return \"\"\n    if not 8 <= len(number) <= 15:\n        return \"\"\n    return \"+\" + number\n\n\ndef fill_order_amounts(apps, schema_editor):\n    Order = apps.get_model(\"orders\", \"Order\")\n    for first, last in id_ranges(Order.objects):\n        Order.objects.filter(pk__range=(first, last)).update(\n            total_cents=to_cents(\"total\"),\n            weight_grams=Cast(Round(F(\"weight_kg\") * 100), models.PositiveIntegerField()),\n        )\n        # The fee is NULL for orders that were picked up in a store; those keep\n        # the column default.\n        Order.objects.filter(pk__range=(first, last), shipping_fee__isnull=False).update(\n            shipping_fee_cents=to_cents(\"shipping_fee\"),\n        )\n\n\ndef fill_line_amounts(apps, schema_editor):\n    OrderLine = apps.get_model(\"orders\", \"OrderLine\")\n    for first, last in id_ranges(OrderLine.objects):\n        OrderLine.objects.filter(pk__range=(first, last)).update(\n            unit_price_cents=to_cents(\"unit_price\"),\n        )\n\n\ndef simplify_status(apps, schema_editor):\n    \"\"\"Keep the old value in legacy_status, then map it to the new states.\"\"\"\n    Order = apps.get_model(\"orders\", \"Order\")\n    for first, last in id_ranges(Order.objects):\n        chunk = Order.objects.filter(pk__range=(first, last))\n        chunk.update(legacy_status=F(\"status\"))\n        for old, new in STATUS_MAP.items():\n            if old != new:\n                chunk.filter(legacy_status=old).update(status=new)\n\n\ndef restore_status(apps, schema_editor):\n    Order = apps.get_model(\"orders\", \"Order\")\n    for first, last in id_ranges(Order.objects):\n        Order.objects.filter(pk__range=(first, last)).exclude(legacy_status=\"\").update(\n            status=F(\"legacy_status\"),\n        )\n\n\ndef fill_refunds(apps, schema_editor):\n    \"\"\"A refunded order was always refunded in full.\"\"\"\n    Order = apps.get_model(\"orders\", \"Order\")\n    for first, last in id_ranges(Order.objects):\n        Order.objects.filter(pk__range=(first, last), status=\"refunded\").update(\n            refunded_cents=F(\"total_cents\"),\n        )\n\n\ndef fill_countries(apps, schema_editor):\n    \"\"\"Derive the country from the address; needs Python, SQL cannot parse it.\"\"\"\n    Order = apps.get_model(\"orders\", \"Order\")\n    for order in Order.objects.exclude(shipping_address=\"\"):\n        order.shipping_country = parse_country(order.shipping_address)\n        order.save()\n\n\ndef fill_phones(apps, schema_editor):\n    \"\"\"Normalise phone numbers with the country found in the previous step.\"\"\"\n    Order = apps.get_model(\"orders\", \"Order\")\n    pending = []\n    orders = Order.objects.exclude(phone=\"\").only(\"pk\", \"phone\", \"shipping_country\")\n    for order in orders.iterator(chunk_size=BATCH_SIZE):\n        order.phone_e164 = parse_phone(order.phone, order.shipping_country)\n        if not order.phone_e164:\n            continue\n        pending.append(order)\n        if len(pending) >= BATCH_SIZE:\n            Order.objects.bulk_update(pending, [\"phone_e164\"])\n            pending.clear()\n    if pending:\n        Order.objects.bulk_update(pending, [\"phone_e164\"])\n\n\nclass Migration(migrations.Migration):\n\n    dependencies = [\n        (\"orders\", \"0006_order_phone\"),\n    ]\n\n    operations = [\n        # New columns\n        migrations.AddField(\n            model_name=\"order\",\n            name=\"total_cents\",\n            field=models.BigIntegerField(default=0),\n        ),\n        migrations.AddField(\n            model_name=\"order\",\n            name=\"shipping_fee_cents\",\n            field=models.BigIntegerField(default=0),\n        ),\n        migrations.AddField(\n            model_name=\"order\",\n            name=\"refunded_cents\",\n            field=models.BigIntegerField(default=0),\n        ),\n        migrations.AddField(\n            model_name=\"order\",\n            name=\"weight_grams\",\n            field=models.PositiveIntegerField(default=0),\n        ),\n        migrations.AddField(\n            model_name=\"order\",\n            name=\"legacy_status\",\n            field=models.CharField(blank=True, default=\"\", max_length=16),\n        ),\n        migrations.AddField(\n            model_name=\"order\",\n            name=\"channel\",\n            field=models.CharField(\n                choices=[(\"web\", \"Web shop\"), (\"phone\", \"Phone\"), (\"marketplace\", \"Marketplace\")],\n                max_length=16,\n            ),\n        ),\n        migrations.AddField(\n            model_name=\"order\",\n            name=\"shipping_country\",\n            field=models.CharField(blank=True, default=\"\", max_length=2),\n        ),\n        migrations.AddField(\n            model_name=\"order\",\n            name=\"phone_e164\",\n            field=models.CharField(blank=True, default=\"\", max_length=16),\n        ),\n        migrations.AddField(\n            model_name=\"orderline\",\n            name=\"unit_price_cents\",\n            field=models.BigIntegerField(default=0),\n        ),\n        # Data. The new columns disappear on rollback, so most steps have\n        # nothing to undo.\n        migrations.RunPython(fill_order_amounts, migrations.RunPython.noop),\n        migrations.RunPython(fill_line_amounts, migrations.RunPython.noop),\n        migrations.RunPython(simplify_status, restore_status),\n        migrations.RunPython(fill_refunds, migrations.RunPython.noop),\n        migrations.RunPython(fill_countries),\n        migrations.RunPython(fill_phones, migrations.RunPython.noop),\n        migrations.AlterField(\n            model_name=\"order\",\n            name=\"status\",\n            field=models.CharField(\n                choices=[\n                    (\"open\", \"Open\"),\n                    (\"paid\", \"Paid\"),\n                    (\"shipped\", \"Shipped\"),\n                    (\"closed\", \"Closed\"),\n                ],\n                default=\"open\",\n                max_length=16,\n            ),\n        ),\n        # Index and constraint come last so that the updates above do not have\n        # to maintain them.\n        migrations.AddIndex(\n            model_name=\"order\",\n            index=models.Index(\n                fields=[\"shipping_country\", \"status\"], name=\"order_country_status_idx\"\n            ),\n        ),\n        migrations.AddConstraint(\n            model_name=\"order\",\n            constraint=models.CheckConstraint(\n                condition=models.Q(refunded_cents__lte=models.F(\"total_cents\")),\n                name=\"order_refund_within_total\",\n            ),\n        ),\n    ]\n",
+  "context_files": {
+    "orders/models.py": "\"\"\"Order models as they look after migration 0007.\"\"\"\nfrom django.db import models\n\n\nclass Order(models.Model):\n    class Status(models.TextChoices):\n        OPEN = \"open\", \"Open\"\n        PAID = \"paid\", \"Paid\"\n        SHIPPED = \"shipped\", \"Shipped\"\n        CLOSED = \"closed\", \"Closed\"\n\n    class Channel(models.TextChoices):\n        WEB = \"web\", \"Web shop\"\n        PHONE = \"phone\", \"Phone\"\n        MARKETPLACE = \"marketplace\", \"Marketplace\"\n\n    reference = models.CharField(max_length=32, unique=True)\n    customer_email = models.EmailField()\n    status = models.CharField(max_length=16, choices=Status.choices, default=Status.OPEN)\n    legacy_status = models.CharField(max_length=16, blank=True, default=\"\")\n    channel = models.CharField(max_length=16, choices=Channel.choices)\n\n    # Decimal columns of the old schema. Dropped in 0008 once the billing\n    # service reads the integer columns.\n    total = models.DecimalField(max_digits=12, decimal_places=2, default=0)\n    shipping_fee = models.DecimalField(max_digits=8, decimal_places=2, null=True, blank=True)\n    weight_kg = models.DecimalField(max_digits=8, decimal_places=3, default=0)\n\n    total_cents = models.BigIntegerField(default=0)\n    shipping_fee_cents = models.BigIntegerField(default=0)\n    refunded_cents = models.BigIntegerField(default=0)\n    weight_grams = models.PositiveIntegerField(default=0)\n\n    # Free text typed by the customer, last line is the country.\n    shipping_address = models.TextField(blank=True, default=\"\")\n    shipping_country = models.CharField(max_length=2, blank=True, default=\"\")\n    phone = models.CharField(max_length=32, blank=True, default=\"\")\n    phone_e164 = models.CharField(max_length=16, blank=True, default=\"\")\n\n    created_at = models.DateTimeField(auto_now_add=True)\n    updated_at = models.DateTimeField(auto_now=True)\n\n    class Meta:\n        ordering = [\"-created_at\"]\n        indexes = [\n            models.Index(fields=[\"shipping_country\", \"status\"], name=\"order_country_status_idx\"),\n        ]\n        constraints = [\n            models.CheckConstraint(\n                condition=models.Q(refunded_cents__lte=models.F(\"total_cents\")),\n                name=\"order_refund_within_total\",\n            ),\n        ]\n\n\nclass OrderLine(models.Model):\n    order = models.ForeignKey(Order, on_delete=models.CASCADE, related_name=\"lines\")\n    sku = models.CharField(max_length=40)\n    quantity = models.PositiveIntegerField()\n    unit_price = models.DecimalField(max_digits=10, decimal_places=2)\n    unit_price_cents = models.BigIntegerField(default=0)\n"
+  },
+  "bugs": [
+    {
+      "match": "Order.objects.filter(pk__range=(first, last), status=\"refunded\").update(",
+      "until": "refunded_cents=F(\"total_cents\"),",
+      "severity": "high",
+      "category": "ordering",
+      "keywords": [
+        "fill_refunds",
+        "refunded_cents",
+        "order of operations",
+        "wrong order",
+        "after simplify_status",
+        "before simplify_status",
+        "already mapped",
+        "already closed",
+        "no longer refunded",
+        "legacy_status",
+        "never match",
+        "matches no",
+        "zero rows"
+      ],
+      "expected": "fill_refunds runs after simplify_status, which has already turned \"refunded\" into \"closed\". The filter matches nothing, so refunded_cents stays 0 for every refunded order. It must run first or filter on legacy_status.",
+      "line": 165,
+      "end_line": 166
+    },
+    {
+      "match": "name=\"channel\",",
+      "until": "(\"marketplace\", \"Marketplace\")],",
+      "severity": "critical",
+      "category": "schema",
+      "keywords": [
+        "not null",
+        "not-null",
+        "without a default",
+        "without default",
+        "no default",
+        "missing default",
+        "existing rows",
+        "null values",
+        "integrityerror",
+        "null=true"
+      ],
+      "expected": "channel is added as NOT NULL without a default. On a table that already has orders the ALTER TABLE fails with an IntegrityError and the migration cannot be applied.",
+      "line": 230,
+      "end_line": 232
+    },
+    {
+      "match": "weight_grams=Cast(Round(F(\"weight_kg\") * 100), models.PositiveIntegerField()),",
+      "severity": "high",
+      "category": "conversion",
+      "keywords": [
+        "weight_grams",
+        "weight_kg",
+        "1000",
+        "1,000",
+        "kilogram",
+        "kg to g",
+        "unit conversion"
+      ],
+      "expected": "Kilograms are multiplied by 100 instead of 1000, so every stored weight is ten times too small (1.250 kg becomes 125 g).",
+      "line": 125,
+      "end_line": 125
+    },
+    {
+      "match": "for order in Order.objects.exclude(shipping_address=\"\"):",
+      "until": "order.save()",
+      "severity": "medium",
+      "category": "performance",
+      "keywords": [
+        "row by row",
+        "row-by-row",
+        "one by one",
+        "one update per",
+        "update per row",
+        "per-row",
+        "save() in a loop",
+        "save in a loop",
+        "iterator",
+        "bulk_update",
+        "into memory",
+        "30 million",
+        "updated_at",
+        "auto_now"
+      ],
+      "expected": "fill_countries loads all of about 30 million orders into memory and issues one full-row UPDATE per order, which exhausts memory or the maintenance window. save() also overwrites updated_at (auto_now) of every order. Use iterator() with bulk_update of the one column as fill_phones does.",
+      "line": 173,
+      "end_line": 175
+    },
+    {
+      "match": "migrations.RunPython(fill_countries),",
+      "severity": "medium",
+      "category": "reversibility",
+      "keywords": [
+        "irreversible",
+        "not reversible",
+        "cannot be reversed",
+        "cannot be rolled back",
+        "reverse_code",
+        "reverse code",
+        "noop",
+        "roll back",
+        "rollback",
+        "reversible"
+      ],
+      "expected": "RunPython without reverse_code makes the whole migration irreversible: \"migrate orders 0006\" raises IrreversibleError although the release plan depends on that rollback.",
+      "line": 257,
+      "end_line": 257
+    }
+  ],
+  "traps": [
+    {
+      "match": "migrations.RunPython(fill_order_amounts, migrations.RunPython.noop),",
+      "why": "A no-op reverse is right: the decimal source columns are kept and the new columns are dropped on rollback.",
+      "line": 253,
+      "end_line": 253
+    },
+    {
+      "match": "return Cast(Round(F(column) * 100), models.BigIntegerField())",
+      "why": "Decimal amounts with two places times 100 are exact cents; no float is involved.",
+      "line": 87,
+      "end_line": 87
+    },
+    {
+      "match": "chunk.filter(legacy_status=old).update(status=new)",
+      "why": "Filters on the saved old value, so a row that was mapped once cannot be mapped again by a later entry.",
+      "line": 150,
+      "end_line": 150
+    },
+    {
+      "match": "Order.objects.filter(pk__range=(first, last), shipping_fee__isnull=False).update(",
+      "why": "Rows with a NULL fee are left at the column default 0 on purpose; without the filter the NOT NULL column would receive NULL.",
+      "line": 129,
+      "end_line": 129
+    }
+  ]
+}

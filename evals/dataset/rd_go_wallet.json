@@ -1,0 +1,154 @@
+{
+  "id": "rd_go_wallet",
+  "filename": "internal/wallet/handlers.go",
+  "split": "dev",
+  "suite": "realistic-dev",
+  "tags": [
+    "realistic-dev",
+    "go",
+    "net/http",
+    "database/sql",
+    "postgres"
+  ],
+  "code": "// Package wallet serves the customer wallet API: balances, statements,\n// transfers between wallets and indicative currency quotes.\n//\n// Amounts are always integer cents. The ledger_entries table is append-only and\n// wallets.balance_cents is the running total of its entries.\npackage wallet\n\nimport (\n\t\"context\"\n\t\"database/sql\"\n\t\"encoding/json\"\n\t\"errors\"\n\t\"fmt\"\n\t\"log/slog\"\n\t\"math\"\n\t\"net/http\"\n\t\"strconv\"\n\t\"sync\"\n\t\"time\"\n\n\t\"github.com/acme/payments/internal/auth\"\n)\n\nconst (\n\tmaxBodyBytes = 16 << 10\n\tpageSize     = 50\n\tmaxReference = 64\n\trateInterval = 30 * time.Second\n)\n\nvar (\n\terrNotFound          = errors.New(\"wallet not found\")\n\terrFrozen            = errors.New(\"wallet is frozen\")\n\terrInsufficientFunds = errors.New(\"insufficient funds\")\n\terrCurrencyMismatch  = errors.New(\"wallets hold different currencies\")\n\terrDuplicate         = errors.New(\"reference was already used\")\n)\n\n// Wallet is the public representation of a row in wallets.\ntype Wallet struct {\n\tID           int64  `json:\"id\"`\n\tOwnerID      string `json:\"-\"`\n\tCurrency     string `json:\"currency\"`\n\tBalanceCents int64  `json:\"balance_cents\"`\n\tFrozen       bool   `json:\"frozen\"`\n}\n\n// Entry is one line of a wallet statement.\ntype Entry struct {\n\tID          int64     `json:\"id\"`\n\tAmountCents int64     `json:\"amount_cents\"`\n\tReference   string    `json:\"reference\"`\n\tCreatedAt   time.Time `json:\"created_at\"`\n}\n\n// Server holds the dependencies of the wallet handlers.\ntype Server struct {\n\tdb  *sql.DB\n\tlog *slog.Logger\n\n\tmu    sync.RWMutex\n\trates map[string]float64 // currency code -> USD per unit\n}\n\n// NewServer wires the handlers. Call RunRateRefresher in its own goroutine to\n// keep the quotes current.\nfunc NewServer(db *sql.DB, log *slog.Logger) *Server {\n\treturn &Server{\n\t\tdb:    db,\n\t\tlog:   log,\n\t\trates: map[string]float64{\"USD\": 1},\n\t}\n}\n\n// Routes returns the wallet endpoints. The caller mounts them behind\n// auth.Require.\nfunc (s *Server) Routes() http.Handler {\n\tmux := http.NewServeMux()\n\tmux.HandleFunc(\"GET /wallets/{id}\", s.handleBalance)\n\tmux.HandleFunc(\"GET /wallets/{id}/entries\", s.handleEntries)\n\tmux.HandleFunc(\"GET /wallets/{id}/quote\", s.handleQuote)\n\tmux.HandleFunc(\"POST /wallets/{id}/freeze\", s.handleFreeze)\n\tmux.HandleFunc(\"POST /wallets/{id}/transfers\", s.handleTransfer)\n\treturn mux\n}\n\n// RunRateRefresher polls currency_rates until ctx is cancelled. A failed poll\n// keeps the previous rates.\nfunc (s *Server) RunRateRefresher(ctx context.Context) {\n\tticker := time.NewTicker(rateInterval)\n\tdefer ticker.Stop()\n\tfor {\n\t\tif err := s.refreshRates(ctx); err != nil {\n\t\t\ts.log.Warn(\"rate refresh failed\", \"error\", err)\n\t\t}\n\t\tselect {\n\t\tcase <-ctx.Done():\n\t\t\treturn\n\t\tcase <-ticker.C:\n\t\t}\n\t}\n}\n\n// refreshRates takes over the table only when every row is plausible. The\n// treasury import writes a zero for currencies it could not price.\nfunc (s *Server) refreshRates(ctx context.Context) error {\n\trows, err := s.db.QueryContext(ctx, `SELECT code, usd_per_unit FROM currency_rates`)\n\tif err != nil {\n\t\treturn err\n\t}\n\tfresh := make(map[string]float64)\n\tfor rows.Next() {\n\t\tvar code string\n\t\tvar usd float64\n\t\tif err := rows.Scan(&code, &usd); err != nil {\n\t\t\treturn err\n\t\t}\n\t\tif usd <= 0 {\n\t\t\treturn fmt.Errorf(\"implausible rate %v for %s\", usd, code)\n\t\t}\n\t\tfresh[code] = usd\n\t}\n\tif err := rows.Err(); err != nil {\n\t\treturn err\n\t}\n\ts.mu.Lock()\n\tdefer s.mu.Unlock()\n\tfor code, usd := range fresh {\n\t\ts.rates[code] = usd\n\t}\n\treturn nil\n}\n\n// ownWallet loads the wallet named in the path and checks that it belongs to\n// the caller; otherwise it writes the error response. A wallet of somebody else\n// is reported as missing so that ids cannot be probed.\nfunc (s *Server) ownWallet(w http.ResponseWriter, r *http.Request) (*Wallet, bool) {\n\tid, ok := walletID(w, r)\n\tif !ok {\n\t\treturn nil, false\n\t}\n\tvar found Wallet\n\terr := s.db.QueryRowContext(r.Context(),\n\t\t`SELECT id, owner_id, currency, balance_cents, frozen FROM wallets WHERE id = $1`, id,\n\t).Scan(&found.ID, &found.OwnerID, &found.Currency, &found.BalanceCents, &found.Frozen)\n\tif err == nil && found.OwnerID != auth.UserID(r.Context()) {\n\t\terr = errNotFound\n\t}\n\tif err != nil {\n\t\ts.fail(w, r, err)\n\t\treturn nil, false\n\t}\n\treturn &found, true\n}\n\nfunc (s *Server) handleBalance(w http.ResponseWriter, r *http.Request) {\n\twallet, ok := s.ownWallet(w, r)\n\tif !ok {\n\t\treturn\n\t}\n\twriteJSON(w, http.StatusOK, wallet)\n}\n\n// handleEntries returns the statement, newest first. \"before\" is the id of the\n// last entry of the previous page; a page shorter than pageSize is the last one.\nfunc (s *Server) handleEntries(w http.ResponseWriter, r *http.Request) {\n\twallet, ok := s.ownWallet(w, r)\n\tif !ok {\n\t\treturn\n\t}\n\tbefore := int64(math.MaxInt64)\n\tif raw := r.URL.Query().Get(\"before\"); raw != \"\" {\n\t\tvar err error\n\t\tif before, err = strconv.ParseInt(raw, 10, 64); err != nil {\n\t\t\twriteError(w, http.StatusBadRequest, \"before must be an entry id\")\n\t\t\treturn\n\t\t}\n\t}\n\trows, err := s.db.QueryContext(r.Context(),\n\t\t`SELECT id, amount_cents, reference, created_at\n\t\t   FROM ledger_entries\n\t\t  WHERE wallet_id = $1 AND id < $2\n\t\t  ORDER BY id DESC LIMIT $3`, wallet.ID, before, pageSize)\n\tif err != nil {\n\t\ts.fail(w, r, err)\n\t\treturn\n\t}\n\tdefer rows.Close()\n\tentries := make([]Entry, 0, pageSize)\n\tfor rows.Next() {\n\t\tvar e Entry\n\t\tif err := rows.Scan(&e.ID, &e.AmountCents, &e.Reference, &e.CreatedAt); err != nil {\n\t\t\ts.fail(w, r, err)\n\t\t\treturn\n\t\t}\n\t\tentries = append(entries, e)\n\t}\n\tif err := rows.Err(); err != nil {\n\t\ts.fail(w, r, err)\n\t\treturn\n\t}\n\twriteJSON(w, http.StatusOK, map[string]any{\"entries\": entries})\n}\n\n// handleQuote converts the balance to another currency. The figure is only\n// indicative; settlement uses the rate of the payment provider.\nfunc (s *Server) handleQuote(w http.ResponseWriter, r *http.Request) {\n\twallet, ok := s.ownWallet(w, r)\n\tif !ok {\n\t\treturn\n\t}\n\ttarget := r.URL.Query().Get(\"to\")\n\tfrom, okFrom := s.rates[wallet.Currency]\n\tto, okTo := s.rates[target]\n\tif !okFrom || !okTo {\n\t\twriteError(w, http.StatusUnprocessableEntity, \"no rate for this currency pair\")\n\t\treturn\n\t}\n\twriteJSON(w, http.StatusOK, map[string]any{\n\t\t\"currency\":     target,\n\t\t\"amount_cents\": int64(math.Round(float64(wallet.BalanceCents) * from / to)),\n\t})\n}\n\n// handleFreeze blocks outgoing transfers. Unfreezing goes through support.\nfunc (s *Server) handleFreeze(w http.ResponseWriter, r *http.Request) {\n\tid, ok := walletID(w, r)\n\tif !ok {\n\t\treturn\n\t}\n\tres, err := s.db.ExecContext(r.Context(),\n\t\t`UPDATE wallets SET frozen = TRUE WHERE id = $1`, id)\n\tif err != nil {\n\t\ts.fail(w, r, err)\n\t\treturn\n\t}\n\tn, err := res.RowsAffected()\n\tif err == nil && n == 0 {\n\t\terr = errNotFound\n\t}\n\tif err != nil {\n\t\ts.fail(w, r, err)\n\t\treturn\n\t}\n\ts.log.Info(\"wallet frozen\", \"wallet_id\", id, \"user_id\", auth.UserID(r.Context()))\n\tw.WriteHeader(http.StatusNoContent)\n}\n\ntype transferRequest struct {\n\tToWalletID  int64  `json:\"to_wallet_id\"`\n\tAmountCents int64  `json:\"amount_cents\"`\n\tReference   string `json:\"reference\"` // chosen by the client, unique per source wallet\n}\n\nfunc (s *Server) handleTransfer(w http.ResponseWriter, r *http.Request) {\n\tfromID, ok := walletID(w, r)\n\tif !ok {\n\t\treturn\n\t}\n\tvar req transferRequest\n\tif err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBodyBytes)).Decode(&req); err != nil {\n\t\twriteError(w, http.StatusBadRequest, \"malformed body\")\n\t\treturn\n\t}\n\tif req.AmountCents <= 0 || req.ToWalletID <= 0 || req.ToWalletID == fromID ||\n\t\treq.Reference == \"\" || len(req.Reference) > maxReference {\n\t\twriteError(w, http.StatusBadRequest, \"invalid amount, destination or reference\")\n\t\treturn\n\t}\n\ttransferID, err := s.transfer(r.Context(), auth.UserID(r.Context()), fromID, req)\n\tif err != nil {\n\t\ts.fail(w, r, err)\n\t\treturn\n\t}\n\twriteJSON(w, http.StatusCreated, map[string]any{\"transfer_id\": transferID})\n}\n\n// transfer moves money between two wallets in one database transaction and\n// returns the id of the transfer. Replays of a reference are rejected by the\n// unique index on (from_wallet_id, reference).\nfunc (s *Server) transfer(ctx context.Context, userID string, fromID int64, req transferRequest) (int64, error) {\n\ttx, err := s.db.BeginTx(ctx, nil)\n\tif err != nil {\n\t\treturn 0, err\n\t}\n\tdefer tx.Rollback()\n\n\tvar from Wallet\n\tvar toCurrency string\n\terr = tx.QueryRowContext(ctx,\n\t\t`SELECT f.owner_id, f.currency, f.balance_cents, f.frozen, t.currency\n\t\t   FROM wallets f JOIN wallets t ON t.id = $2\n\t\t  WHERE f.id = $1`, fromID, req.ToWalletID,\n\t).Scan(&from.OwnerID, &from.Currency, &from.BalanceCents, &from.Frozen, &toCurrency)\n\tif err != nil {\n\t\treturn 0, err\n\t}\n\tswitch {\n\tcase from.OwnerID != userID:\n\t\treturn 0, errNotFound\n\tcase from.Frozen:\n\t\treturn 0, errFrozen\n\tcase from.Currency != toCurrency:\n\t\treturn 0, errCurrencyMismatch\n\tcase from.BalanceCents < req.AmountCents:\n\t\treturn 0, errInsufficientFunds\n\t}\n\n\tvar transferID int64\n\terr = tx.QueryRowContext(ctx,\n\t\t`INSERT INTO transfers (from_wallet_id, to_wallet_id, amount_cents, reference)\n\t\t VALUES ($1, $2, $3, $4)\n\t\t ON CONFLICT (from_wallet_id, reference) DO NOTHING\n\t\t RETURNING id`, fromID, req.ToWalletID, req.AmountCents, req.Reference,\n\t).Scan(&transferID)\n\tif errors.Is(err, sql.ErrNoRows) {\n\t\treturn 0, errDuplicate\n\t}\n\tif err != nil {\n\t\treturn 0, err\n\t}\n\n\t// Update in id order so that two opposite transfers cannot deadlock.\n\tlegs := []struct{ walletID, delta int64 }{\n\t\t{fromID, -req.AmountCents},\n\t\t{req.ToWalletID, req.AmountCents},\n\t}\n\tif legs[1].walletID < legs[0].walletID {\n\t\tlegs[0], legs[1] = legs[1], legs[0]\n\t}\n\tfor _, leg := range legs {\n\t\tif _, err := tx.ExecContext(ctx,\n\t\t\t`UPDATE wallets SET balance_cents = balance_cents + $1 WHERE id = $2`,\n\t\t\tleg.delta, leg.walletID); err != nil {\n\t\t\treturn 0, err\n\t\t}\n\t\tif _, err := tx.ExecContext(ctx,\n\t\t\t`INSERT INTO ledger_entries (wallet_id, amount_cents, reference) VALUES ($1, $2, $3)`,\n\t\t\tleg.walletID, leg.delta, req.Reference); err != nil {\n\t\t\treturn 0, err\n\t\t}\n\t}\n\ttx.Commit()\n\treturn transferID, nil\n}\n\n// walletID parses the path parameter and answers 400 itself when it is invalid.\nfunc walletID(w http.ResponseWriter, r *http.Request) (int64, bool) {\n\tid, err := strconv.ParseInt(r.PathValue(\"id\"), 10, 64)\n\tif err != nil || id <= 0 {\n\t\twriteError(w, http.StatusBadRequest, \"invalid wallet id\")\n\t\treturn 0, false\n\t}\n\treturn id, true\n}\n\n// fail maps domain errors to a status code; anything else is logged as a 500.\nfunc (s *Server) fail(w http.ResponseWriter, r *http.Request, err error) {\n\tswitch {\n\tcase errors.Is(err, errNotFound), errors.Is(err, sql.ErrNoRows):\n\t\twriteError(w, http.StatusNotFound, errNotFound.Error())\n\tcase errors.Is(err, errFrozen), errors.Is(err, errDuplicate):\n\t\twriteError(w, http.StatusConflict, err.Error())\n\tcase errors.Is(err, errInsufficientFunds), errors.Is(err, errCurrencyMismatch):\n\t\twriteError(w, http.StatusUnprocessableEntity, err.Error())\n\tdefault:\n\t\ts.log.Error(\"wallet request failed\", \"path\", r.URL.Path, \"error\", err)\n\t\twriteError(w, http.StatusInternalServerError, \"internal error\")\n\t}\n}\n\nfunc writeError(w http.ResponseWriter, status int, message string) {\n\twriteJSON(w, status, map[string]string{\"error\": message})\n}\n\nfunc writeJSON(w http.ResponseWriter, status int, body any) {\n\tw.Header().Set(\"Content-Type\", \"application/json\")\n\tw.WriteHeader(status)\n\t_ = json.NewEncoder(w).Encode(body)\n}\n",
+  "context_files": {
+    "internal/auth/auth.go": "// Package auth exposes the identity that the gateway middleware attaches to\n// every authenticated request.\npackage auth\n\nimport (\n\t\"context\"\n\t\"net/http\"\n)\n\ntype ctxKey struct{}\n\n// WithUserID stores the authenticated user in the context.\nfunc WithUserID(ctx context.Context, userID string) context.Context {\n\treturn context.WithValue(ctx, ctxKey{}, userID)\n}\n\n// UserID returns the authenticated user. Routes are always mounted behind\n// Require, so an empty value never reaches a handler.\nfunc UserID(ctx context.Context) string {\n\tid, _ := ctx.Value(ctxKey{}).(string)\n\treturn id\n}\n\n// Verifier turns the bearer token of a request into a user id.\ntype Verifier interface {\n\tVerify(r *http.Request) (string, error)\n}\n\n// Require rejects requests without a valid token. It authenticates only;\n// deciding whether the user may touch a given resource is up to the handler.\nfunc Require(v Verifier, next http.Handler) http.Handler {\n\treturn http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n\t\tuserID, err := v.Verify(r)\n\t\tif err != nil || userID == \"\" {\n\t\t\thttp.Error(w, \"unauthorized\", http.StatusUnauthorized)\n\t\t\treturn\n\t\t}\n\t\tnext.ServeHTTP(w, r.WithContext(WithUserID(r.Context(), userID)))\n\t})\n}\n"
+  },
+  "bugs": [
+    {
+      "match": "SELECT f.owner_id, f.currency, f.balance_cents, f.frozen, t.currency",
+      "until": "case from.BalanceCents < req.AmountCents:",
+      "severity": "critical",
+      "category": "race",
+      "keywords": [
+        "for update",
+        "row lock",
+        "lock the row",
+        "without locking",
+        "without a lock",
+        "double spend",
+        "double-spend",
+        "overdraw",
+        "negative balance",
+        "concurrent transfer",
+        "lost update",
+        "toctou",
+        "stale balance"
+      ],
+      "expected": "The balance is read without FOR UPDATE (default READ COMMITTED), then checked and debited later. Two concurrent transfers with different references both pass the check and drive the wallet negative.",
+      "line": 291,
+      "end_line": 305
+    },
+    {
+      "match": "\ttx.Commit()",
+      "severity": "high",
+      "category": "error-handling",
+      "keywords": [
+        "commit error",
+        "tx.commit",
+        "commit()",
+        "commit fail",
+        "commit result",
+        "ignored commit",
+        "unchecked commit",
+        "error from commit",
+        "error of commit",
+        "commit is ignored",
+        "commit is not checked"
+      ],
+      "expected": "The error of tx.Commit is ignored. If the commit fails (connection lost, context cancelled) the money was not moved but the client receives 201 with a transfer id.",
+      "line": 343,
+      "end_line": 343
+    },
+    {
+      "match": "UPDATE wallets SET frozen = TRUE WHERE id = $1",
+      "severity": "high",
+      "category": "authorization",
+      "keywords": [
+        "ownership",
+        "owner check",
+        "owner_id",
+        "not the owner",
+        "authorization",
+        "authorisation",
+        "idor",
+        "any user",
+        "any authenticated user",
+        "another user",
+        "other users",
+        "someone else",
+        "belongs to"
+      ],
+      "expected": "handleFreeze never checks that the wallet belongs to the caller; any authenticated user can freeze any wallet by id, and only support can undo it.",
+      "line": 232,
+      "end_line": 232
+    },
+    {
+      "match": "from, okFrom := s.rates[wallet.Currency]",
+      "until": "to, okTo := s.rates[target]",
+      "severity": "high",
+      "category": "concurrency",
+      "keywords": [
+        "data race",
+        "race condition on rates",
+        "concurrent map",
+        "map read",
+        "without the lock",
+        "without lock",
+        "without holding",
+        "rlock",
+        "s.mu",
+        "mutex",
+        "unsynchronized",
+        "unsynchronised"
+      ],
+      "expected": "s.rates is read without s.mu while refreshRates writes the same map in another goroutine. Go aborts the whole process with \"concurrent map read and map write\".",
+      "line": 213,
+      "end_line": 214
+    },
+    {
+      "match": "`SELECT code, usd_per_unit FROM currency_rates`",
+      "until": "return fmt.Errorf(\"implausible rate",
+      "severity": "medium",
+      "category": "resource-leak",
+      "keywords": [
+        "rows.close",
+        "rows are not closed",
+        "rows not closed",
+        "never closed",
+        "not closed",
+        "close the rows",
+        "connection leak",
+        "leaks a connection",
+        "leaks the connection",
+        "leaked connection",
+        "pool exhaustion",
+        "exhaust the pool",
+        "resource leak"
+      ],
+      "expected": "rows is never closed. When a row is implausible or Scan fails the function returns early and keeps the connection; with a zero rate in the table one connection leaks every 30 seconds until the pool is exhausted.",
+      "line": 107,
+      "end_line": 119
+    }
+  ],
+  "traps": [
+    {
+      "match": "defer tx.Rollback()",
+      "why": "After a successful commit Rollback is a no-op that returns sql.ErrTxDone; this is the usual idiom.",
+      "line": 286,
+      "end_line": 286
+    },
+    {
+      "match": "if legs[1].walletID < legs[0].walletID {",
+      "why": "Swapping the two updates into id order is deliberate and prevents deadlocks; the deltas move along with the ids.",
+      "line": 328,
+      "end_line": 328
+    },
+    {
+      "match": "ORDER BY id DESC LIMIT $3`, wallet.ID, before, pageSize)",
+      "why": "Keyset pagination with bound parameters; ownership was checked by ownWallet and rows is closed by defer.",
+      "line": 183,
+      "end_line": 183
+    }
+  ]
+}

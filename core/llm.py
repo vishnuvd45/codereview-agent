@@ -54,7 +54,7 @@ ROLES = ("planner", "specialist", "tests", "critic")
 
 
 # Specialists also write a per-function checklist before their findings (core/models.SpecialistResult).
-MAX_OUTPUT = {"planner": 500, "single": 2000, "bug": 1600, "security": 1600, "performance": 1200, "specialist": 1600,
+MAX_OUTPUT = {"planner": 500, "single": 2000, "bug": 2200, "security": 2200, "performance": 1400, "specialist": 1600,
               "tests": 2500, "critic": 1800, "judge": 600, "fix": 1500}
 HOSTED_PROMPT = 32000   # tokens of one prompt for a hosted model (all of them take more; REVIEW_PART_LINES is reached first)
 CACHE_VERSION = "v3"   # v3: keys hold model digest, schema, options and pipeline fingerprint (core/cache.py)

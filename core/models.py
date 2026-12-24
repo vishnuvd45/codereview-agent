@@ -3,9 +3,10 @@
 Each agent must answer with JSON that matches one of these schemas.
 Ollama enforces the schema while generating; Pydantic validates it afterwards.
 """
+import re
 from typing import Literal
 
-from pydantic import BaseModel, Field, computed_field
+from pydantic import BaseModel, Field, ValidationError, computed_field, field_validator, model_validator
 
 Severity = Literal["critical", "high", "medium", "low", "info"]
 Confidence = Literal["high", "medium", "low"]
@@ -29,7 +30,46 @@ class Plan(BaseModel):
     focus: Focus = Field(default_factory=Focus)
 
 
+SEVERITY_WORDS = {"severe": "critical", "major": "high", "moderate": "medium", "warning": "medium", "minor": "low", "informational": "info", "information": "info", "none": "info"}
+
+
+def _tidy(row: object) -> object:
+    """A model's finding with small slips repaired ("High", line "14-16", null for no fix), so that one slip does not cost the
+    whole answer. Models without an enforced schema make them."""
+    if not isinstance(row, dict):
+        return row
+    out = {k: "" if v is None and k in ("quote", "title", "message", "fix", "agent", "evidence", "id") else v for k, v in row.items()}
+    sev = str(out.get("severity") or "medium").strip().lower()
+    out["severity"] = SEVERITY_WORDS.get(sev, sev)
+    numbers = [int(n) for n in re.findall(r"\d+", str(out.get("line", "")))]
+    if numbers:
+        out["line"] = numbers[0]
+        end = [int(n) for n in re.findall(r"\d+", str(out.get("end_line", "")))]
+        out["end_line"] = end[-1] if end else numbers[-1]
+    return out
+
+
+def _usable(model: type[BaseModel], rows: object) -> object:
+    """The rows of a list that fit, each repaired first; a row that does not is dropped, not the whole answer."""
+    if not isinstance(rows, list):
+        return [] if rows is None else rows
+    out = []
+    for row in rows:
+        try:
+            out.append(row if isinstance(row, BaseModel) else model.model_validate(row))
+        except ValidationError:
+            continue
+    if rows and not out:
+        raise ValueError("no row of the list fits the schema")
+    return out
+
+
 class RawFinding(BaseModel):
+    @model_validator(mode="before")
+    @classmethod
+    def _repair(cls, row: object) -> object:
+        return _tidy(row)
+
     quote: str = Field(default="", description="The exact code of the problem line, copied from the listing WITHOUT the line number")
     line: int = Field(description="First line of the problem, from the numbered listing")
     end_line: int = Field(description="Last line of the problem (same as line for one line)")
@@ -47,6 +87,11 @@ class FunctionCheck(BaseModel):
                                                           "breaks on a realistic input in your area")
     why: str = Field(default="", description="For a problem: the exact input or line that breaks it")
 
+    @field_validator("verdict", mode="before")
+    @classmethod
+    def _word(cls, v: object) -> object:
+        return "ok" if str(v).strip().lower() in ("ok", "okay", "fine", "no problem", "safe") else "problem" if isinstance(v, str) else v
+
 
 def _require_checklist(schema: dict) -> None:
     # Ollama writes the JSON in schema order, so the checklist comes first and acts as the model's reasoning space.
@@ -61,6 +106,19 @@ class SpecialistResult(BaseModel):
                                         description="One row per function in your area, in file order, BEFORE findings")
     findings: list[RawFinding] = Field(default_factory=list)
 
+    @field_validator("findings", mode="before")
+    @classmethod
+    def _findings(cls, rows: object) -> object:
+        return _usable(RawFinding, rows)
+
+    @field_validator("checks", mode="before")
+    @classmethod
+    def _checks(cls, rows: object) -> object:
+        try:
+            return _usable(FunctionCheck, rows)
+        except ValueError:
+            return []                                  # the check list is only scratch paper
+
 
 class TestSuite(BaseModel):
     __test__ = False  # not a pytest test class
@@ -68,14 +126,17 @@ class TestSuite(BaseModel):
 
 
 class CriticFinding(RawFinding):
+    id: str = Field(default="", description="The id of the raw finding, for example F1")
     agent: str = Field(description="Bug hunter, Security, Performance or Test runner")
     evidence: str = Field(default="", description="Concrete proof: code fragment, failing test, data flow")
 
 
 class RemovedFinding(BaseModel):
+    id: str = Field(default="", description="The id of the raw finding, for example F3")
     agent: str = ""
     title: str
     reason: str
+    proof: str = Field(default="", description="The exact line of code that shows the finding is wrong, copied from the listing")
 
 
 class CriticResult(BaseModel):

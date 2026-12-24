@@ -1,0 +1,130 @@
+{
+  "id": "rd_django_migration_orders",
+  "filename": "orders/migrations/0007_integer_amounts_and_status.py",
+  "context": [
+    "orders/models.py"
+  ],
+  "tags": [
+    "python",
+    "django",
+    "migration",
+    "postgres"
+  ],
+  "bugs": [
+    {
+      "match": "Order.objects.filter(pk__range=(first, last), status=\"refunded\").update(",
+      "until": "refunded_cents=F(\"total_cents\"),",
+      "severity": "high",
+      "category": "ordering",
+      "keywords": [
+        "fill_refunds",
+        "refunded_cents",
+        "order of operations",
+        "wrong order",
+        "after simplify_status",
+        "before simplify_status",
+        "already mapped",
+        "already closed",
+        "no longer refunded",
+        "legacy_status",
+        "never match",
+        "matches no",
+        "zero rows"
+      ],
+      "expected": "fill_refunds runs after simplify_status, which has already turned \"refunded\" into \"closed\". The filter matches nothing, so refunded_cents stays 0 for every refunded order. It must run first or filter on legacy_status."
+    },
+    {
+      "match": "name=\"channel\",",
+      "until": "(\"marketplace\", \"Marketplace\")],",
+      "severity": "critical",
+      "category": "schema",
+      "keywords": [
+        "not null",
+        "not-null",
+        "without a default",
+        "without default",
+        "no default",
+        "missing default",
+        "existing rows",
+        "null values",
+        "integrityerror",
+        "null=true"
+      ],
+      "expected": "channel is added as NOT NULL without a default. On a table that already has orders the ALTER TABLE fails with an IntegrityError and the migration cannot be applied."
+    },
+    {
+      "match": "weight_grams=Cast(Round(F(\"weight_kg\") * 100), models.PositiveIntegerField()),",
+      "severity": "high",
+      "category": "conversion",
+      "keywords": [
+        "weight_grams",
+        "weight_kg",
+        "1000",
+        "1,000",
+        "kilogram",
+        "kg to g",
+        "unit conversion"
+      ],
+      "expected": "Kilograms are multiplied by 100 instead of 1000, so every stored weight is ten times too small (1.250 kg becomes 125 g)."
+    },
+    {
+      "match": "for order in Order.objects.exclude(shipping_address=\"\"):",
+      "until": "order.save()",
+      "severity": "medium",
+      "category": "performance",
+      "keywords": [
+        "row by row",
+        "row-by-row",
+        "one by one",
+        "one update per",
+        "update per row",
+        "per-row",
+        "save() in a loop",
+        "save in a loop",
+        "iterator",
+        "bulk_update",
+        "into memory",
+        "30 million",
+        "updated_at",
+        "auto_now"
+      ],
+      "expected": "fill_countries loads all of about 30 million orders into memory and issues one full-row UPDATE per order, which exhausts memory or the maintenance window. save() also overwrites updated_at (auto_now) of every order. Use iterator() with bulk_update of the one column as fill_phones does."
+    },
+    {
+      "match": "migrations.RunPython(fill_countries),",
+      "severity": "medium",
+      "category": "reversibility",
+      "keywords": [
+        "irreversible",
+        "not reversible",
+        "cannot be reversed",
+        "cannot be rolled back",
+        "reverse_code",
+        "reverse code",
+        "noop",
+        "roll back",
+        "rollback",
+        "reversible"
+      ],
+      "expected": "RunPython without reverse_code makes the whole migration irreversible: \"migrate orders 0006\" raises IrreversibleError although the release plan depends on that rollback."
+    }
+  ],
+  "traps": [
+    {
+      "match": "migrations.RunPython(fill_order_amounts, migrations.RunPython.noop),",
+      "why": "A no-op reverse is right: the decimal source columns are kept and the new columns are dropped on rollback."
+    },
+    {
+      "match": "return Cast(Round(F(column) * 100), models.BigIntegerField())",
+      "why": "Decimal amounts with two places times 100 are exact cents; no float is involved."
+    },
+    {
+      "match": "chunk.filter(legacy_status=old).update(status=new)",
+      "why": "Filters on the saved old value, so a row that was mapped once cannot be mapped again by a later entry."
+    },
+    {
+      "match": "Order.objects.filter(pk__range=(first, last), shipping_fee__isnull=False).update(",
+      "why": "Rows with a NULL fee are left at the column default 0 on purpose; without the filter the NOT NULL column would receive NULL."
+    }
+  ]
+}

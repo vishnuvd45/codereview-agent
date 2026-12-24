@@ -85,6 +85,10 @@ def _run(cmd: list[str], cwd: str, timeout: int = 60) -> str:
         return ""
 
 
+FRAMEWORK_DEFAULT = re.compile(r"`(?:\w+\.)*(?:Depends|Security|Query|Path|Body|Header|Cookie|File|Form|UploadFile|Option|Argument|Provide|Inject)`")
+NIT_LINES = 150              # one remark about the style of a longer file helps nobody and hides the real problems
+
+
 def run_ruff(path: Path) -> list[Finding]:
     out = _run(["ruff", "check", "--select", "F,E9,E722,B,ANN,PERF", "--ignore", "ANN401,B905",
                 "--output-format", "json", "--no-cache", "--exit-zero", path.name], str(path.parent))
@@ -93,11 +97,16 @@ def run_ruff(path: Path) -> list[Finding]:
     except json.JSONDecodeError:
         return []
     findings, ann = [], []
+    lines = path.read_text(encoding="utf-8").count("\n")
     for d in items:
         code, row = d.get("code") or "", d["location"]["row"]
         if code.startswith("ANN"):
             ann.append(row)
             continue
+        if code == "B008" and FRAMEWORK_DEFAULT.search(d["message"]):
+            continue                               # how FastAPI, Typer and Celery declare parameters, not a mistake
+        if code in ("PERF203", "B904") and (code == "PERF203" or lines > NIT_LINES) or code.startswith("PERF") and lines > NIT_LINES:
+            continue                               # try in a loop costs nothing since Python 3.11
         sev = RUFF_SEVERITY.get(code, "medium" if code.startswith("B") else "low")
         title = RUFF_TITLES.get(code, re.split(r"\.(\s|$)", d["message"])[0][:70])
         name = re.search(r"`([^`]+)`", d["message"])
@@ -105,7 +114,7 @@ def run_ruff(path: Path) -> list[Finding]:
             title = f"{title} '{name.group(1).split('.')[-1]}'"
         findings.append(_f("ruff", row, d.get("end_location", {}).get("row", row), sev, title, d["message"],
                            f"ruff {code}: {d['message']}", rule_id=f"ruff:{code}"))
-    if ann:  # one finding, not one per argument
+    if ann and lines <= NIT_LINES:  # one finding, not one per argument
         findings.append(_f("ruff", min(ann), min(ann), "low", "Missing type hints",
                            f"{len(ann)} function arguments or return values have no type hints, which makes "
                            "the code harder to check and maintain.", f"ruff ANN rules: {len(ann)} missing annotations"))
@@ -126,13 +135,70 @@ def looks_like_placeholder_secret(value: str) -> bool:
             or bool(re.fullmatch(r"[A-Z_][A-Z0-9_]*", v)) or len(v) < 4)
 
 
-def _bandit_false_positive(r: dict) -> bool:
+def _bandit_false_positive(r: dict, tree: ast.Module | None = None) -> bool:
     if r.get("test_id") in ("B105", "B106", "B107"):
         m = re.search(r"Possible hardcoded password: '(.*)'", r.get("issue_text", ""))
         line = r.get("code", "")
         if (m and looks_like_placeholder_secret(m.group(1))) or SQL_TEXT.search(line) and re.search(r"[\"'].*\b(where|set|values)\b", line, re.I):
             return True
+    return r.get("test_id") == "B608" and _only_fixed_parts(tree, r["line_number"], (r.get("line_range") or [r["line_number"]])[-1])
+
+
+def _is_fixed(node: ast.AST, names: dict[str, list[ast.AST]], depth: int = 0) -> bool:
+    """Whether a value inserted into SQL text can only be text from this file: a literal, a constant, a list of placeholders, an
+    entry of a fixed table looked up with [] (an unknown key raises), or a number."""
+    if isinstance(node, ast.Constant):
+        return True
+    if isinstance(node, ast.FormattedValue):
+        return _is_fixed(node.value, names, depth)
+    if isinstance(node, ast.JoinedStr):
+        return all(_is_fixed(v, names, depth) for v in node.values)
+    if isinstance(node, ast.BinOp):
+        return isinstance(node.op, ast.Mult) and _is_fixed(node.left, names, depth) or _is_fixed(node.left, names, depth) and _is_fixed(node.right, names, depth)
+    if isinstance(node, ast.IfExp):
+        return _is_fixed(node.body, names, depth) and _is_fixed(node.orelse, names, depth)
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        return all(_is_fixed(e, names, depth) for e in node.elts)
+    if isinstance(node, ast.Dict):
+        return all(_is_fixed(v, names, depth) for v in node.values)
+    if isinstance(node, (ast.ListComp, ast.GeneratorExp)):
+        return _is_fixed(node.elt, names, depth)
+    if isinstance(node, ast.Subscript):
+        return isinstance(node.value, ast.Name) and node.value.id.isupper() and _is_fixed(node.value, names, depth)
+    if isinstance(node, ast.Call):
+        if isinstance(node.func, ast.Attribute) and node.func.attr == "join" and len(node.args) == 1:
+            return _is_fixed(node.func.value, names, depth) and _is_fixed(node.args[0], names, depth)
+        return isinstance(node.func, ast.Name) and node.func.id in ("int", "len")
+    if isinstance(node, ast.Name) and depth < 5:
+        return bool(names.get(node.id)) and all(_is_fixed(v, names, depth + 1) for v in names[node.id])
     return False
+
+
+def _only_fixed_parts(tree: ast.Module | None, first: int, last: int) -> bool:
+    """bandit B608 reports every SQL text that is put together. It is no injection when each inserted part is fixed text."""
+    if tree is None:
+        return False
+    scope = next((n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.lineno <= first <= (n.end_lineno or n.lineno)), None)
+    names: dict[str, list[ast.AST]] = {}
+    unknown: set[str] = {a.arg for a in ast.walk(scope) if isinstance(a, ast.arg)} if scope else set()
+    for n in [*tree.body, *(ast.walk(scope) if scope else ())]:
+        if isinstance(n, ast.Assign) and all(isinstance(t, ast.Name) for t in n.targets):
+            for t in n.targets:
+                names.setdefault(t.id, []).append(n.value)
+        elif isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name) and n.value is not None:
+            names.setdefault(n.target.id, []).append(n.value)
+        elif isinstance(n, ast.AugAssign) and isinstance(n.target, ast.Name):
+            names.setdefault(n.target.id, []).append(n.value)
+        elif isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr in ("append", "extend", "insert") and isinstance(n.func.value, ast.Name):
+            names.setdefault(n.func.value.id, []).append(n.args[-1])
+        elif isinstance(n, (ast.For, ast.comprehension)):
+            unknown |= {t.id for t in ast.walk(n.target) if isinstance(t, ast.Name)}
+        elif isinstance(n, ast.withitem) and n.optional_vars is not None:
+            unknown |= {t.id for t in ast.walk(n.optional_vars) if isinstance(t, ast.Name)}
+    for name in unknown:
+        names.pop(name, None)
+    texts = [n for n in ast.walk(tree) if isinstance(n, (ast.JoinedStr, ast.BinOp)) and first <= n.lineno <= last]
+    return bool(texts) and all(_is_fixed(n, names) for n in texts)
 
 
 # bandit's own sentences are written for security specialists; these say what is wrong. Rules that are not listed keep bandit's text
@@ -153,11 +219,15 @@ def run_bandit(path: Path) -> list[Finding]:
     except json.JSONDecodeError:
         return []
     sev = {"HIGH": "high", "MEDIUM": "medium", "LOW": "low"}
+    try:
+        tree: ast.Module | None = ast.parse(path.read_text(encoding="utf-8"))
+    except (SyntaxError, ValueError):
+        tree = None
     return [_f("bandit", r["line_number"], (r.get("line_range") or [r["line_number"]])[-1],
                sev.get(r["issue_severity"], "medium"), BANDIT_TITLES.get(r["test_id"]) or r["issue_text"].split(".")[0][:80], r["issue_text"],
                f"bandit {r['test_id']} ({r['test_name']}), confidence {r['issue_confidence'].lower()}",
                rule_id=f"bandit:{r['test_id']}", cwe=f"CWE-{r['issue_cwe']['id']}" if r.get("issue_cwe") else "")
-            for r in items if not _bandit_false_positive(r)]
+            for r in items if not _bandit_false_positive(r, tree)]
 
 
 def run_semgrep(path: Path) -> list[Finding]:
@@ -170,6 +240,9 @@ def run_semgrep(path: Path) -> list[Finding]:
     except json.JSONDecodeError:
         return []
     sev = {"ERROR": "high", "WARNING": "medium", "INFO": "low"}
+    code = path.read_text(encoding="utf-8")
+    lines = code.split("\n")
+    items = [r for r in items if not ("sql" in r["check_id"] and _only_constants("\n".join(lines[r["start"]["line"] - 1:r["end"]["line"]]), code))]
     return [_f("semgrep", r["start"]["line"], r["end"]["line"], sev.get(r["extra"].get("severity"), "medium"),
                r["extra"].get("metadata", {}).get("title", r["check_id"].split(".")[-1].replace("-", " ")),
                r["extra"]["message"], f"semgrep rule {r['check_id'].split('.')[-1]}",
@@ -241,19 +314,25 @@ def run_go_vet(path: Path) -> tuple[list[Finding], str]:
 
 TSC_LINE = re.compile(r"^target\.tsx?\((\d+),\d+\):\s*error\s+TS(\d+):\s*(.+)$")
 TSC_IGNORE = {"2307", "2580", "2591", "2792", "7016", "2875", "7026"}  # missing modules / Node types: environment, not code
+# what follows from a package without its types: everything it returns or calls back with has no type either
+UNTYPED = {"7005", "7006", "7031", "7034", "7053", "2347", "18046", "2571"}
 NODE_NAMES = re.compile(r"Cannot find name '(require|process|module|exports|__dirname|__filename|Buffer|global)'")
 
 
 def run_tsc(path: Path) -> tuple[list[Finding], str]:
-    out = _run(["tsc", "--noEmit", "--pretty", "false", "--skipLibCheck", "--target", "es2022",
+    out = _run(["tsc", "--noEmit", "--pretty", "false", "--skipLibCheck", "--experimentalDecorators", "--emitDecoratorMetadata", "--target", "es2022",
                 "--lib", "es2022,dom,dom.iterable", *(["--jsx", "react-jsx"] if path.suffix == ".tsx" else []), path.name], str(path.parent), timeout=120)
     findings = []
+    loose = bool(re.search(r"error TS(?:2307|7016|2792|2875|7026):", out))   # the types of a package are not installed
     global_errors = [l for l in out.splitlines() if re.match(r"^error TS\d+", l.strip())]
     if global_errors:  # a compiler/config problem, not a finding: never claim the tool ran cleanly
         return [], f"failed: {global_errors[0][:120]}"
     for line in out.splitlines():
         m = TSC_LINE.match(line.strip())
         if not m or m.group(2) in TSC_IGNORE or NODE_NAMES.search(m.group(3)):
+            continue
+        if loose and (m.group(2) in UNTYPED or m.group(2) == "2322" and "'key'" in m.group(3) or m.group(2) == "2322" and " key: " in m.group(3)
+                      or m.group(2) in ("2339", "2345", "2322", "2769") and re.search(r"type '(?:\{\}|unknown)'", m.group(3))):
             continue
         row, code, msg = int(m.group(1)), m.group(2), m.group(3).strip()
         findings.append(_f("tsc", row, row, "medium", f"Type error: {msg[:70]}", msg, f"tsc TS{code}: {msg}",
@@ -339,8 +418,28 @@ def _sql_text_is_fixed(line: str) -> bool:
     return not SQL_KW.search(line[:m.start(1)] + line[m.end(1):])
 
 
+FORMATS = re.compile(r"(?i)s?printf|format")
+SQL_MARK = re.compile(r"%s|%\(\w+\)s|%%")
+INSERTED = re.compile(r"\$\{([^{}]*)\}|(?<![$\w])\{([^{}]*)\}")
+
+
+def _only_constants(text: str, code: str) -> bool:
+    """SQL text whose inserted parts are constants of this file (`${ORDER_COLUMNS}`) or lists of placeholders ("$1, $2")."""
+    parts = [(a or b).strip() for a, b in INSERTED.findall(text)]
+    if not parts or re.search(r"[\"'`]\s*\+|\+\s*[\"'`]", text):
+        return False
+
+    def fixed(part: str) -> bool:
+        if re.fullmatch(r"[A-Z][A-Z0-9_]*", part):
+            return bool(re.search(rf"\b{part}\b\s*(?::[^=\n]+)?=\s*[(\[]?\s*(?:[rbuf]?[\"'`]|Object\.freeze)", code))
+        listed = re.match(r"(\w+)\.join\(", part)
+        return bool(listed and re.search(rf"\b{listed.group(1)}\b(?:\.push\(|\s*=)[^;]{{0,200}}\$\$\{{", code))
+    return all(fixed(p) for p in parts)
+
+
 def _rules_any_language(lines: list[str], language: str) -> list[Finding]:
     out = []
+    whole = "\n".join(lines)
     for i, line in enumerate(lines, start=1):
         s = line.strip()
         if s.startswith(("#", "//", "*", "/*")):
@@ -356,7 +455,8 @@ def _rules_any_language(lines: list[str], language: str) -> list[Finding]:
             out.append(_f("rules", i, i, "high", "Weak hash (MD5/SHA-1)",
                           "MD5 and SHA-1 are broken for security use. For passwords use bcrypt, scrypt or argon2.",
                           f"line {i}: {s[:90]}"))
-        if SQL_KW.search(line) and SQL_INTERP.search(line) and not _sql_text_is_fixed(line):
+        if SQL_KW.search(line) and SQL_INTERP.search(line if FORMATS.search(line) else SQL_MARK.sub("?", line)) and not _sql_text_is_fixed(line) \
+                and not _only_constants(line, whole):
             out.append(_f("rules", i, i, "high", "SQL built from string values",
                           "The SQL text is built by inserting values into the string, which allows SQL injection. "
                           "Use parameterized queries.", f"line {i}: {s[:90]}"))
@@ -455,7 +555,7 @@ def _rules_python(code: str, lines: list[str]) -> list[Finding]:
         sub = STOCK_SUB.search(b)
         if sub:
             name = sub.group(1).lower()
-            if not re.search(rf"(?i)\b{name}\b[^\n]*(<|>|<=|>=)|(<|>|<=|>=)[^\n]*\b{name}\b|insufficient|not enough", b):
+            if not re.search(rf"(?i)\b{name}\b[^\n]*(<|>|<=|>=)|(<|>|<=|>=)[^\n]*\b{name}\b|insufficient|not enough|\b(?:min|max)\([^\n]*\b{name}\b", b):
                 ln = fn.lineno + b[:sub.start()].count("\n")
                 out.append(_f("rules", ln, ln, "medium", f"No check that the {name} is sufficient",
                               f"'{fn.name}' subtracts from the {name} without checking it covers the amount, "
@@ -500,8 +600,13 @@ def _rules_python(code: str, lines: list[str]) -> list[Finding]:
         for loop in [n for n in ast.walk(fn) if isinstance(n, (ast.For, ast.While))]:
             inner = [n for n in ast.walk(loop) if n is not loop and isinstance(n, (ast.For, ast.comprehension))]
             outer_iter = getattr(loop, "iter", None)
+            mine = {t.id for t in ast.walk(loop.target) if isinstance(t, ast.Name)} if isinstance(loop, ast.For) else set()
             for n in inner:
                 it = n.iter
+                if mine & {x.id for x in ast.walk(it) if isinstance(x, ast.Name)}:
+                    continue                       # the parts of one item (the cells of a row): each is visited once
+                if not _compares(n, loop, mine):
+                    continue                       # two loops alone are often what the task needs (each status for each batch)
                 if (isinstance(outer_iter, (ast.Name, ast.Attribute, ast.Call)) and isinstance(it, (ast.Name, ast.Attribute, ast.Call))
                         and not (isinstance(it, ast.Call) and getattr(it.func, "id", "") == "range" and it.args
                                  and isinstance(it.args[-1], ast.Constant))):
@@ -545,6 +650,19 @@ def _rules_python(code: str, lines: list[str]) -> list[Finding]:
     out += _short_slice(funcs, lines)
     out += _documented_limits(funcs)
     return out
+
+
+def _compares(inner: ast.AST, outer: ast.AST, mine: set[str]) -> bool:
+    """Whether nested loops search: the same collection twice, or an item of one compared with an item of the other."""
+    if isinstance(outer, ast.For) and ast.dump(outer.iter) == ast.dump(inner.iter):
+        return True
+    theirs = {t.id for t in ast.walk(inner.target) if isinstance(t, ast.Name)}
+    for c in ast.walk(outer):
+        if isinstance(c, ast.Compare):
+            used = {x.id for x in ast.walk(c) if isinstance(x, ast.Name)}
+            if used & mine and used & theirs:
+                return True
+    return False
 
 
 COUNT_PARAM = re.compile(r"(?i)^(?:n|k|size|count|limit|length|num|page_?size|per_page|chunk_?size|batch_?size|window|width)$")

@@ -1,0 +1,133 @@
+{
+  "id": "rd_flask_sso",
+  "filename": "app/auth/sso.py",
+  "split": "dev",
+  "suite": "realistic-dev",
+  "tags": [
+    "realistic-dev",
+    "python",
+    "flask",
+    "oauth",
+    "session",
+    "open-redirect",
+    "logging"
+  ],
+  "code": "\"\"\"Sign-in: single sign-on through the company identity provider, and login links.\n\nThe session cookie is signed by Flask and carries the user id together with the\nsession version of the user. Raising the version in the database ends all\nsessions, which is what the logout call of the identity provider does.\n\"\"\"\nimport hashlib\nimport hmac\nimport secrets\nfrom datetime import datetime, timedelta, timezone\nfrom functools import wraps\nfrom urllib.parse import urlencode\n\nimport requests\nfrom flask import (\n    Blueprint,\n    abort,\n    current_app,\n    g,\n    jsonify,\n    redirect,\n    render_template,\n    request,\n    session,\n    url_for,\n)\n\nfrom app.auth import mail, store\nfrom app.extensions import csrf\n\nbp = Blueprint(\"sso\", __name__, url_prefix=\"/auth\")\n\nPROVIDER = \"company\"\nHTTP_TIMEOUT = (3, 10)\nLINK_LIFETIME = timedelta(minutes=15)\nLINKS_PER_HOUR = 5\n\n\nclass ProviderError(Exception):\n    \"\"\"The identity provider refused the request or could not be reached.\"\"\"\n\n\ndef _safe_next(target):\n    \"\"\"Keep the user on our site: only local paths are accepted after a login.\"\"\"\n    if target and target.startswith(\"/\"):\n        return target\n    return url_for(\"dashboard.index\")\n\n\ndef _hash_token(token):\n    return hashlib.sha256(token.encode(\"utf-8\")).hexdigest()\n\n\ndef _start_session(user):\n    \"\"\"Begin a fresh session for the user; nothing of the old one is kept.\"\"\"\n    session.clear()\n    session.permanent = True\n    session[\"user_id\"] = user.id\n    session[\"session_version\"] = user.session_version\n\n\ndef _public_url(endpoint, **values):\n    \"\"\"Absolute URL on the configured domain, independent of the Host header.\"\"\"\n    return current_app.config[\"PUBLIC_URL\"].rstrip(\"/\") + url_for(endpoint, **values)\n\n\ndef _exchange_code(code):\n    \"\"\"Trade the authorization code for an access token.\"\"\"\n    config = current_app.config\n    try:\n        response = requests.post(\n            config[\"SSO_TOKEN_URL\"],\n            data={\n                \"grant_type\": \"authorization_code\",\n                \"code\": code,\n                \"redirect_uri\": _public_url(\"sso.callback\"),\n                \"client_id\": config[\"SSO_CLIENT_ID\"],\n                \"client_secret\": config[\"SSO_CLIENT_SECRET\"],\n            },\n            timeout=HTTP_TIMEOUT,\n        )\n        response.raise_for_status()\n        payload = response.json()\n        current_app.logger.info(\"sso token response: %s\", payload)\n        return payload[\"access_token\"]\n    except (requests.RequestException, ValueError, KeyError, TypeError, AttributeError) as exc:\n        raise ProviderError(\"token request failed\") from exc\n\n\ndef _fetch_profile(access_token):\n    \"\"\"Read subject and email of the user from the identity provider.\"\"\"\n    try:\n        response = requests.get(\n            current_app.config[\"SSO_USERINFO_URL\"],\n            headers={\"Authorization\": f\"Bearer {access_token}\"},\n            timeout=HTTP_TIMEOUT,\n        )\n        response.raise_for_status()\n        profile = response.json()\n        return {\n            \"subject\": str(profile[\"sub\"]),\n            \"email\": str(profile.get(\"email\") or \"\").strip().lower(),\n            \"email_verified\": profile.get(\"email_verified\") is True,\n        }\n    except (requests.RequestException, ValueError, KeyError, TypeError, AttributeError) as exc:\n        raise ProviderError(\"profile request failed\") from exc\n\n\ndef _resolve_user(profile):\n    \"\"\"Find the account of a profile and link it at the first sign-in.\n\n    Accounts are created by an administrator. The email is trusted for linking\n    only when the identity provider has verified it.\n    \"\"\"\n    user = store.find_user_by_subject(PROVIDER, profile[\"subject\"])\n    if user is None and profile[\"email\"] and profile[\"email_verified\"]:\n        user = store.find_user_by_email(profile[\"email\"])\n        if user is not None:\n            store.link_subject(user.id, PROVIDER, profile[\"subject\"])\n    return user\n\n\ndef login_required(view):\n    \"\"\"Require a signed-in, active user whose session has not been ended.\"\"\"\n\n    @wraps(view)\n    def wrapper(*args, **kwargs):\n        user = store.get_user(session[\"user_id\"]) if \"user_id\" in session else None\n        if (\n            user is None\n            or not user.active\n            or user.session_version != session.get(\"session_version\")\n        ):\n            session.clear()\n            return redirect(url_for(\"sso.login\"))\n        g.user = user\n        return view(*args, **kwargs)\n\n    return wrapper\n\n\n@bp.get(\"/login\")\ndef login():\n    \"\"\"Send the browser to the identity provider.\"\"\"\n    state = secrets.token_urlsafe(32)\n    session[\"oauth_state\"] = state\n    session[\"after_login\"] = _safe_next(request.args.get(\"next\"))\n    query = urlencode(\n        {\n            \"response_type\": \"code\",\n            \"client_id\": current_app.config[\"SSO_CLIENT_ID\"],\n            \"redirect_uri\": _public_url(\"sso.callback\"),\n            \"scope\": \"openid email profile\",\n            \"state\": state,\n        }\n    )\n    return redirect(f\"{current_app.config['SSO_AUTHORIZE_URL']}?{query}\")\n\n\n@bp.get(\"/callback\")\ndef callback():\n    \"\"\"Finish the sign-in after the identity provider sent the browser back.\"\"\"\n    if \"error\" in request.args:\n        current_app.logger.warning(\"sso refused: %r\", request.args[\"error\"][:100])\n        return render_template(\"auth/failed.html\"), 403\n    code = request.args.get(\"code\")\n    state = request.args.get(\"state\")\n    if not code or not state:\n        abort(400)\n    session.pop(\"oauth_state\", None)\n\n    try:\n        profile = _fetch_profile(_exchange_code(code))\n    except ProviderError:\n        current_app.logger.exception(\"sso sign-in failed\")\n        return render_template(\"auth/failed.html\"), 502\n\n    user = _resolve_user(profile)\n    if user is None or not user.active:\n        return render_template(\"auth/no_account.html\"), 403\n\n    target = session.get(\"after_login\") or url_for(\"dashboard.index\")\n    _start_session(user)\n    current_app.logger.info(\"user %s signed in through sso\", user.id)\n    return redirect(target)\n\n\n@bp.post(\"/link\")\ndef request_link():\n    \"\"\"Mail a login link. The answer is the same whether or not the account exists.\"\"\"\n    email = request.form.get(\"email\", \"\").strip().lower()\n    user = store.find_user_by_email(email) if email else None\n    now = datetime.now(timezone.utc)\n    if (\n        user is not None\n        and user.active\n        and store.count_recent_links(user.id, now - timedelta(hours=1)) < LINKS_PER_HOUR\n    ):\n        token = secrets.token_urlsafe(32)\n        store.add_login_link(user.id, _hash_token(token), expires_at=now + LINK_LIFETIME)\n        mail.queue_login_link(user.email, _public_url(\"sso.confirm_link\", token=token))\n    return render_template(\"auth/link_sent.html\")\n\n\n@bp.get(\"/link/<token>\")\ndef confirm_link(token):\n    \"\"\"Show a button that posts the token, so mail scanners do not use up the link.\"\"\"\n    response = current_app.make_response(render_template(\"auth/confirm.html\", token=token))\n    response.headers[\"Referrer-Policy\"] = \"no-referrer\"\n    response.headers[\"Cache-Control\"] = \"no-store\"\n    return response\n\n\n@bp.post(\"/link/<token>\")\ndef use_link(token):\n    \"\"\"Sign in with a login link. Each link works once.\"\"\"\n    link = store.find_login_link(_hash_token(token))\n    if link is None or link.used_at is not None:\n        return render_template(\"auth/link_invalid.html\"), 400\n    if not store.mark_link_used(link.id):\n        return render_template(\"auth/link_invalid.html\"), 400\n    user = store.get_user(link.user_id)\n    if user is None or not user.active:\n        return render_template(\"auth/no_account.html\"), 403\n    _start_session(user)\n    current_app.logger.info(\"user %s signed in with a login link\", user.id)\n    return redirect(url_for(\"dashboard.index\"))\n\n\n@bp.post(\"/logout\")\n@login_required\ndef logout():\n    \"\"\"End the session in this browser.\"\"\"\n    session.clear()\n    return redirect(url_for(\"sso.login\"))\n\n\n@bp.post(\"/provider-logout\")\n@csrf.exempt\ndef provider_logout():\n    \"\"\"Called by the identity provider's server when a user is signed out everywhere.\"\"\"\n    expected = f\"Bearer {current_app.config['SSO_LOGOUT_TOKEN']}\"\n    received = request.headers.get(\"Authorization\", \"\")\n    if not hmac.compare_digest(received.encode(\"utf-8\"), expected.encode(\"utf-8\")):\n        abort(401)\n    payload = request.get_json(silent=True)\n    if not isinstance(payload, dict) or not payload.get(\"sub\"):\n        abort(400)\n    user = store.find_user_by_subject(PROVIDER, str(payload[\"sub\"]))\n    if user is not None:\n        store.bump_session_version(user.id)\n        current_app.logger.info(\"sessions of user %s ended by the provider\", user.id)\n    return jsonify({\"ok\": True})\n",
+  "context_files": {
+    "app/auth/store.py": "\"\"\"Database access of the auth module. Each function runs in its own transaction.\"\"\"\nfrom dataclasses import dataclass\nfrom datetime import datetime\n\n\n@dataclass(frozen=True)\nclass User:\n    id: int\n    email: str\n    active: bool\n    session_version: int\n\n\n@dataclass(frozen=True)\nclass LoginLink:\n    id: int\n    user_id: int\n    created_at: datetime\n    expires_at: datetime\n    used_at: datetime | None\n\n\ndef get_user(user_id: int) -> User | None:\n    raise NotImplementedError\n\n\ndef find_user_by_email(email: str) -> User | None:\n    raise NotImplementedError\n\n\ndef find_user_by_subject(provider: str, subject: str) -> User | None:\n    raise NotImplementedError\n\n\ndef link_subject(user_id: int, provider: str, subject: str) -> None:\n    raise NotImplementedError\n\n\ndef bump_session_version(user_id: int) -> None:\n    \"\"\"End all sessions of the user.\"\"\"\n    raise NotImplementedError\n\n\ndef count_recent_links(user_id: int, since: datetime) -> int:\n    raise NotImplementedError\n\n\ndef add_login_link(user_id: int, token_hash: str, expires_at: datetime) -> None:\n    raise NotImplementedError\n\n\ndef find_login_link(token_hash: str) -> LoginLink | None:\n    \"\"\"Return the link with this hash, also when it is used or old.\"\"\"\n    raise NotImplementedError\n\n\ndef mark_link_used(link_id: int) -> bool:\n    \"\"\"UPDATE ... SET used_at = now() WHERE id = ? AND used_at IS NULL; True if a row changed.\"\"\"\n    raise NotImplementedError\n",
+    "app/auth/mail.py": "\"\"\"Mails of the auth module.\"\"\"\n\n\ndef queue_login_link(email: str, url: str) -> None:\n    \"\"\"Queue the mail; the request does not wait for the delivery.\"\"\"\n    raise NotImplementedError\n",
+    "app/extensions.py": "\"\"\"Flask extensions; create_app() initialises them.\"\"\"\nfrom flask_wtf.csrf import CSRFProtect\n\n# Checks a CSRF token on every POST unless the view is exempt.\ncsrf = CSRFProtect()\n"
+  },
+  "bugs": [
+    {
+      "match": "session.pop(\"oauth_state\", None)",
+      "severity": "critical",
+      "category": "csrf",
+      "keywords": [
+        "login csrf",
+        "csrf",
+        "oauth state",
+        "state parameter",
+        "state is never",
+        "state is not",
+        "state value",
+        "never compared",
+        "not compared",
+        "not verified against",
+        "oauth_state",
+        "forged callback"
+      ],
+      "expected": "The state from the callback is only required to be present and never compared with the one in the session, so an attacker can make a victim finish a sign-in with the attacker's code (login CSRF).",
+      "line": 170,
+      "end_line": 170
+    },
+    {
+      "match": "if target and target.startswith(\"/\"):",
+      "until": "return target",
+      "severity": "medium",
+      "category": "open-redirect",
+      "keywords": [
+        "open redirect",
+        "//evil",
+        "protocol-relative",
+        "scheme-relative",
+        "double slash",
+        "starts with //",
+        "external site",
+        "external domain",
+        "netloc",
+        "phishing"
+      ],
+      "expected": "A target such as //evil.example or /\\evil.example starts with a slash but leads to another host, so the login page can be used as an open redirect.",
+      "line": 45,
+      "end_line": 46
+    },
+    {
+      "match": "current_app.logger.info(\"sso token response: %s\", payload)",
+      "severity": "high",
+      "category": "secret-logging",
+      "keywords": [
+        "access token",
+        "tokens in log",
+        "logs the token",
+        "logging the token",
+        "token response",
+        "secret",
+        "credential",
+        "sensitive",
+        "plaintext log",
+        "written to the log",
+        "leaks"
+      ],
+      "expected": "The whole token response, with access, refresh and id token, is written to the log, so everybody with log access can act as the user.",
+      "line": 84,
+      "end_line": 84
+    },
+    {
+      "match": "if link is None or link.used_at is not None:",
+      "severity": "high",
+      "category": "token-expiry",
+      "keywords": [
+        "expires_at",
+        "expire",
+        "expiry",
+        "expiration",
+        "never expires",
+        "15 minutes",
+        "link_lifetime",
+        "lifetime",
+        "old link",
+        "stale link"
+      ],
+      "expected": "use_link never checks link.expires_at, so an unused login link from an old mail signs in for ever although it is meant to live 15 minutes.",
+      "line": 218,
+      "end_line": 218
+    }
+  ],
+  "traps": [
+    {
+      "match": "@csrf.exempt",
+      "why": "Server-to-server call that is authenticated by a bearer secret; there is no browser session to protect.",
+      "line": 239,
+      "end_line": 239
+    },
+    {
+      "match": "return hashlib.sha256(token.encode(\"utf-8\")).hexdigest()",
+      "why": "A 256-bit random token needs no salted or slow hash.",
+      "line": 51,
+      "end_line": 51
+    },
+    {
+      "match": "if not store.mark_link_used(link.id):",
+      "why": "Conditional update, so two parallel requests cannot both use the link.",
+      "line": 220,
+      "end_line": 220
+    },
+    {
+      "match": "if not hmac.compare_digest(received.encode(\"utf-8\"), expected.encode(\"utf-8\")):",
+      "why": "Constant-time comparison on bytes.",
+      "line": 244,
+      "end_line": 244
+    }
+  ]
+}

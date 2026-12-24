@@ -1,0 +1,144 @@
+{
+  "id": "rd_nest_team_admin",
+  "filename": "src/teams/teams.controller.ts",
+  "split": "dev",
+  "suite": "realistic-dev",
+  "tags": [
+    "realistic-dev",
+    "typescript",
+    "nestjs",
+    "typeorm",
+    "multi-tenant",
+    "cross-file"
+  ],
+  "code": "import { createHash, randomBytes } from 'node:crypto';\n\nimport {\n  Body,\n  ConflictException,\n  Controller,\n  Delete,\n  ForbiddenException,\n  Get,\n  HttpCode,\n  NotFoundException,\n  Param,\n  ParseUUIDPipe,\n  Patch,\n  Post,\n  Query,\n  UseGuards,\n} from '@nestjs/common';\nimport { InjectRepository } from '@nestjs/typeorm';\nimport { IsEmail, IsIn, IsString, Length } from 'class-validator';\nimport { DataSource, IsNull, Repository } from 'typeorm';\n\nimport { CurrentUser, SessionUser } from '../auth/current-user.decorator';\nimport { RequireRole, TeamRoleGuard } from '../auth/team-role.guard';\nimport { InviteMailer } from '../mail/invite-mailer';\nimport { Team, TeamInvite, TeamMember, TeamRole } from './team.entities';\n\nconst INVITE_TTL_MS = 7 * 24 * 60 * 60 * 1000;\nconst MEMBER_PAGE_SIZE = 100;\nconst SEARCH_LIMIT = 20;\n\nexport class CreateTeamDto {\n  @IsString()\n  @Length(2, 80)\n  name!: string;\n}\n\nexport class InviteMemberDto {\n  @IsEmail()\n  email!: string;\n\n  @IsIn(['member', 'admin'])\n  role!: 'member' | 'admin';\n}\n\nexport class AcceptInviteDto {\n  @IsString()\n  @Length(20, 100)\n  token!: string;\n}\n\nexport class ChangeRoleDto {\n  @IsIn(['member', 'admin', 'owner'])\n  role!: TeamRole;\n}\n\nfunction hashToken(token: string): string {\n  return createHash('sha256').update(token).digest('hex');\n}\n\nfunction toMemberView(member: TeamMember) {\n  return {\n    id: member.id,\n    userId: member.userId,\n    displayName: member.displayName,\n    title: member.title,\n    role: member.role,\n    joinedAt: member.joinedAt,\n  };\n}\n\n/**\n * Team administration: teams, members and invitations.\n *\n * The session middleware sets the user, TeamRoleGuard enforces the team role\n * and the global ValidationPipe checks the DTO classes.\n */\n@Controller('teams')\n@UseGuards(TeamRoleGuard)\nexport class TeamsController {\n  constructor(\n    private readonly dataSource: DataSource,\n    @InjectRepository(Team) private readonly teams: Repository<Team>,\n    @InjectRepository(TeamMember) private readonly members: Repository<TeamMember>,\n    @InjectRepository(TeamInvite) private readonly invites: Repository<TeamInvite>,\n    private readonly mailer: InviteMailer,\n  ) {}\n\n  /** Teams the caller belongs to. */\n  @Get()\n  async listTeams(@CurrentUser() user: SessionUser) {\n    const memberships = await this.members.find({\n      where: { userId: user.id },\n      relations: { team: true },\n      order: { joinedAt: 'ASC' },\n    });\n    return memberships.map(({ team, role }) => ({ id: team.id, name: team.name, role }));\n  }\n\n  /** The creator becomes the first owner. */\n  @Post()\n  async createTeam(@CurrentUser() user: SessionUser, @Body() dto: CreateTeamDto) {\n    return this.dataSource.transaction(async (manager) => {\n      const team = await manager.save(Team, { name: dto.name });\n      await manager.save(TeamMember, {\n        teamId: team.id,\n        userId: user.id,\n        displayName: user.name,\n        role: 'owner' as const,\n      });\n      return { id: team.id, name: team.name };\n    });\n  }\n\n  @Patch(':teamId')\n  @RequireRole('admin')\n  async renameTeam(@Param('teamId', ParseUUIDPipe) teamId: string, @Body() dto: CreateTeamDto) {\n    await this.teams.update({ id: teamId }, { name: dto.name });\n    return { id: teamId, name: dto.name };\n  }\n\n  /** Members and invites are removed by the foreign keys. */\n  @Delete(':id')\n  @HttpCode(204)\n  @RequireRole('owner')\n  async deleteTeam(@Param('id', ParseUUIDPipe) id: string): Promise<void> {\n    const result = await this.teams.delete({ id });\n    if (!result.affected) {\n      throw new NotFoundException('Team not found');\n    }\n  }\n\n  @Get(':teamId/members')\n  async listMembers(\n    @Param('teamId', ParseUUIDPipe) teamId: string,\n    @Query('page') page?: string,\n  ) {\n    const pageNumber = Math.min(Math.max(Number.parseInt(page ?? '1', 10) || 1, 1), 10_000);\n    const [rows, total] = await this.members.findAndCount({\n      where: { teamId },\n      order: { joinedAt: 'ASC', id: 'ASC' },\n      take: MEMBER_PAGE_SIZE,\n      skip: (pageNumber - 1) * MEMBER_PAGE_SIZE,\n    });\n    return { total, members: rows.map(toMemberView) };\n  }\n\n  /** Type-ahead for the mention picker; matches any part of the name. */\n  @Get(':teamId/members/search')\n  async searchMembers(@Param('teamId', ParseUUIDPipe) teamId: string, @Query('q') q = '') {\n    if (q.length < 2) {\n      return [];\n    }\n    return this.members.query(\n      `SELECT id, user_id AS \"userId\", display_name AS \"displayName\"\n         FROM team_members\n        WHERE team_id = $1 AND display_name ILIKE '%${q}%'\n        ORDER BY display_name\n        LIMIT ${SEARCH_LIMIT}`,\n      [teamId],\n    );\n  }\n\n  /** Lets members maintain their own display name and job title. */\n  @Patch(':teamId/members/me')\n  async updateOwnProfile(\n    @Param('teamId', ParseUUIDPipe) teamId: string,\n    @CurrentUser() user: SessionUser,\n    @Body() changes: Partial<TeamMember>,\n  ) {\n    const member = await this.members.findOneByOrFail({ teamId, userId: user.id });\n    Object.assign(member, changes);\n    return toMemberView(await this.members.save(member));\n  }\n\n  /** Full member record for the admin drawer, including the contact email. */\n  @Get(':teamId/members/:memberId')\n  @RequireRole('admin')\n  async getMember(@Param('memberId', ParseUUIDPipe) memberId: string) {\n    const member = await this.members.findOne({\n      where: { id: memberId },\n      relations: { user: true },\n    });\n    if (!member) {\n      throw new NotFoundException('Member not found');\n    }\n    return { ...toMemberView(member), email: member.user.email };\n  }\n\n  /** Owners can change any role as long as one owner remains. */\n  @Patch(':teamId/members/:memberId/role')\n  @RequireRole('owner')\n  async changeRole(\n    @Param('teamId', ParseUUIDPipe) teamId: string,\n    @Param('memberId', ParseUUIDPipe) memberId: string,\n    @Body() dto: ChangeRoleDto,\n  ) {\n    return this.dataSource.transaction(async (manager) => {\n      const owners = await manager.find(TeamMember, {\n        where: { teamId, role: 'owner' },\n        order: { id: 'ASC' },\n        lock: { mode: 'pessimistic_write' },\n      });\n      const member = await manager.findOne(TeamMember, {\n        where: { id: memberId, teamId },\n        lock: { mode: 'pessimistic_write' },\n      });\n      if (!member) {\n        throw new NotFoundException('Member not found');\n      }\n      const isLastOwner = owners.length === 1 && owners[0].id === member.id;\n      if (isLastOwner && dto.role !== 'owner') {\n        throw new ConflictException('A team needs at least one owner');\n      }\n      member.role = dto.role;\n      return toMemberView(await manager.save(member));\n    });\n  }\n\n  /** Owners have to be demoted before they can be removed. */\n  @Delete(':teamId/members/:memberId')\n  @HttpCode(204)\n  @RequireRole('admin')\n  async removeMember(\n    @Param('teamId', ParseUUIDPipe) teamId: string,\n    @Param('memberId', ParseUUIDPipe) memberId: string,\n  ): Promise<void> {\n    await this.dataSource.transaction(async (manager) => {\n      const member = await manager.findOne(TeamMember, {\n        where: { id: memberId, teamId },\n        lock: { mode: 'pessimistic_write' },\n      });\n      if (!member) {\n        throw new NotFoundException('Member not found');\n      }\n      if (member.role === 'owner') {\n        throw new ForbiddenException('Owners cannot be removed');\n      }\n      await manager.delete(TeamMember, { id: member.id });\n    });\n  }\n\n  /** Emails a single-use link that is valid for seven days. */\n  @Post(':teamId/invites')\n  @RequireRole('admin')\n  async inviteMember(\n    @Param('teamId', ParseUUIDPipe) teamId: string,\n    @CurrentUser() user: SessionUser,\n    @Body() dto: InviteMemberDto,\n  ) {\n    const token = randomBytes(32).toString('base64url');\n    const invite = await this.invites.save({\n      teamId,\n      email: dto.email.toLowerCase(),\n      role: dto.role,\n      tokenHash: hashToken(token),\n      invitedBy: user.id,\n      expiresAt: new Date(Date.now() + INVITE_TTL_MS),\n    });\n    await this.mailer.sendInvite(invite.email, token);\n    return { id: invite.id, email: invite.email, expiresAt: invite.expiresAt };\n  }\n\n  @Delete(':teamId/invites/:inviteId')\n  @HttpCode(204)\n  @RequireRole('admin')\n  async revokeInvite(\n    @Param('teamId', ParseUUIDPipe) teamId: string,\n    @Param('inviteId', ParseUUIDPipe) inviteId: string,\n  ): Promise<void> {\n    const result = await this.invites.update(\n      { id: inviteId, teamId, acceptedAt: IsNull(), revokedAt: IsNull() },\n      { revokedAt: new Date() },\n    );\n    if (!result.affected) {\n      throw new NotFoundException('Invite not found');\n    }\n  }\n\n  /** Joins the caller to the team; the invite must be addressed to them. */\n  @Post('invites/accept')\n  async acceptInvite(@CurrentUser() user: SessionUser, @Body() dto: AcceptInviteDto) {\n    return this.dataSource.transaction(async (manager) => {\n      const invite = await manager.findOne(TeamInvite, {\n        where: { tokenHash: hashToken(dto.token) },\n        lock: { mode: 'pessimistic_write' },\n      });\n      if (!invite || invite.revokedAt || invite.acceptedAt) {\n        throw new NotFoundException('This invitation is no longer valid');\n      }\n      if (invite.email !== user.email.toLowerCase()) {\n        throw new ForbiddenException('This invitation was sent to another address');\n      }\n      const { teamId } = invite;\n      if (await manager.existsBy(TeamMember, { teamId, userId: user.id })) {\n        throw new ConflictException('You are already a member of this team');\n      }\n      await manager.save(TeamMember, {\n        teamId,\n        userId: user.id,\n        displayName: user.name,\n        role: invite.role,\n      });\n      invite.acceptedAt = new Date();\n      await manager.save(invite);\n      return { teamId, role: invite.role };\n    });\n  }\n}\n",
+  "context_files": {
+    "src/auth/team-role.guard.ts": "import {\n  CanActivate,\n  ExecutionContext,\n  ForbiddenException,\n  Injectable,\n  NotFoundException,\n  SetMetadata,\n  UnauthorizedException,\n} from '@nestjs/common';\nimport { Reflector } from '@nestjs/core';\nimport { InjectRepository } from '@nestjs/typeorm';\nimport { isUUID } from 'class-validator';\nimport { Repository } from 'typeorm';\n\nimport { TeamMember, TeamRole } from '../teams/team.entities';\n\nconst TEAM_ROLE_KEY = 'teamRole';\nconst RANK: Record<TeamRole, number> = { member: 0, admin: 1, owner: 2 };\n\n/** Minimum role the caller needs in the team addressed by the route. */\nexport const RequireRole = (role: TeamRole) => SetMetadata(TEAM_ROLE_KEY, role);\n\n/**\n * Checks the caller's membership in the team named by the `teamId` route\n * parameter. Account-level routes, which have no `teamId`, only need a\n * signed-in user.\n */\n@Injectable()\nexport class TeamRoleGuard implements CanActivate {\n  constructor(\n    private readonly reflector: Reflector,\n    @InjectRepository(TeamMember) private readonly members: Repository<TeamMember>,\n  ) {}\n\n  async canActivate(context: ExecutionContext): Promise<boolean> {\n    const request = context.switchToHttp().getRequest();\n    if (!request.user) {\n      throw new UnauthorizedException();\n    }\n    const { teamId } = request.params;\n    if (!teamId) {\n      return true;\n    }\n    if (!isUUID(teamId)) {\n      throw new NotFoundException('Team not found');\n    }\n    const membership = await this.members.findOne({\n      where: { teamId, userId: request.user.id },\n    });\n    if (!membership) {\n      throw new NotFoundException('Team not found');\n    }\n    const required =\n      this.reflector.get<TeamRole | undefined>(TEAM_ROLE_KEY, context.getHandler()) ?? 'member';\n    if (RANK[membership.role] < RANK[required]) {\n      throw new ForbiddenException(`This action needs the ${required} role`);\n    }\n    request.membership = membership;\n    return true;\n  }\n}\n"
+  },
+  "bugs": [
+    {
+      "match": "async deleteTeam(@Param('id', ParseUUIDPipe) id: string): Promise<void> {",
+      "until": "const result = await this.teams.delete({ id });",
+      "severity": "critical",
+      "category": "authorization",
+      "keywords": [
+        "teamroleguard",
+        "guard only",
+        "guard returns true",
+        "guard skips",
+        "teamid param",
+        "route parameter",
+        "bypass",
+        "any team",
+        "any authenticated user",
+        "any signed-in user",
+        "membership is not checked",
+        "role check is skipped",
+        "requirerole"
+      ],
+      "expected": "TeamRoleGuard only checks membership when the route has a teamId parameter and returns true otherwise. This route names it id, so RequireRole('owner') is never enforced and any signed-in user can delete any team.",
+      "line": 126,
+      "end_line": 127
+    },
+    {
+      "match": "WHERE team_id = $1 AND display_name ILIKE '%${q}%'",
+      "severity": "critical",
+      "category": "sql-injection",
+      "keywords": [
+        "sql injection",
+        "injection",
+        "interpolated",
+        "interpolation",
+        "concatenat",
+        "parameterized",
+        "bound parameter",
+        "bind parameter",
+        "unescaped"
+      ],
+      "expected": "The q query parameter is interpolated into the SQL text. A quote ends the literal, so any team member can add conditions or subqueries and read data of other teams and tables.",
+      "line": 157,
+      "end_line": 157
+    },
+    {
+      "match": "@Body() changes: Partial<TeamMember>,",
+      "until": "Object.assign(member, changes);",
+      "severity": "critical",
+      "category": "mass-assignment",
+      "keywords": [
+        "mass assignment",
+        "mass-assignment",
+        "privilege escalation",
+        "role escalation",
+        "escalat",
+        "whitelist",
+        "allowlist",
+        "own role",
+        "role: 'owner'",
+        "role field",
+        "arbitrary fields",
+        "object.assign"
+      ],
+      "expected": "The body is copied onto the member entity without a DTO or field list (Partial<TeamMember> is not validated by ValidationPipe). A member can send role: 'owner', or another teamId, and escalate privileges.",
+      "line": 169,
+      "end_line": 172
+    },
+    {
+      "match": "where: { id: memberId },",
+      "severity": "high",
+      "category": "tenant-isolation",
+      "keywords": [
+        "cross-tenant",
+        "cross tenant",
+        "tenant",
+        "another team",
+        "other teams",
+        "different team",
+        "teamid",
+        "idor",
+        "not scoped",
+        "any member"
+      ],
+      "expected": "getMember looks up the member by id only and never uses the teamId from the route. An admin of any team can read the record and email of members of other teams.",
+      "line": 181,
+      "end_line": 181
+    },
+    {
+      "match": "if (!invite || invite.revokedAt || invite.acceptedAt) {",
+      "severity": "high",
+      "category": "expiry-check",
+      "keywords": [
+        "expiresat",
+        "expires",
+        "expired",
+        "expiry",
+        "expiration",
+        "never expire",
+        "seven days",
+        "7 days"
+      ],
+      "expected": "acceptInvite never compares invite.expiresAt with the current time. The seven-day limit has no effect and an old leaked or forgotten invitation still grants access, including the admin role.",
+      "line": 288,
+      "end_line": 288
+    }
+  ],
+  "traps": [
+    {
+      "match": "const isLastOwner = owners.length === 1 && owners[0].id === member.id;",
+      "why": "The owner rows are locked in the same transaction, so two parallel demotions cannot leave the team without an owner.",
+      "line": 211,
+      "end_line": 211
+    },
+    {
+      "match": "@Post('invites/accept')",
+      "why": "This route has no teamId on purpose: the caller is not a member yet, and the token plus the email check authorize the action.",
+      "line": 281,
+      "end_line": 281
+    },
+    {
+      "match": "LIMIT ${SEARCH_LIMIT}`,",
+      "why": "SEARCH_LIMIT is a numeric constant, not user input.",
+      "line": 159,
+      "end_line": 159
+    }
+  ]
+}

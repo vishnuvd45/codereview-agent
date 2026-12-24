@@ -1,0 +1,140 @@
+{
+  "id": "rd_node_jobs",
+  "filename": "src/worker/jobWorker.js",
+  "split": "dev",
+  "suite": "realistic-dev",
+  "tags": [
+    "realistic-dev",
+    "javascript",
+    "node",
+    "postgres",
+    "worker",
+    "concurrency"
+  ],
+  "code": "'use strict';\n\n/**\n * Postgres-backed job worker.\n *\n * Producers call `enqueue`; any number of worker processes run `start` against\n * the same `jobs` table. A job is retried with exponential backoff until\n * `max_attempts` is used up. If a callback URL was given, the outcome is\n * posted there once the job has reached its final state.\n */\n\nconst { randomUUID } = require('node:crypto');\nconst { EventEmitter } = require('node:events');\nconst os = require('node:os');\nconst { setTimeout: sleep } = require('node:timers/promises');\n\nconst MAX_TIMEOUT_MS = 10 * 60 * 1000;\n// Longer than any allowed handler timeout, so a live job is never requeued.\nconst LEASE_SECONDS = 15 * 60;\nconst MAX_RETRY_DELAY_MS = 24 * 60 * 60 * 1000;\nconst STALE_CHECK_MS = 60 * 1000;\nconst CALLBACK_TIMEOUT_MS = 10 * 1000;\nconst MAX_ERROR_LENGTH = 2000;\n\nconst DEFAULT_JOB_OPTIONS = Object.freeze({\n  timeoutMs: 60 * 1000,\n  retry: Object.freeze({ baseDelayMs: 2000, maxDelayMs: 5 * 60 * 1000 }),\n  labels: Object.freeze({}),\n});\n\nfunction isPlainObject(value) {\n  return value !== null && typeof value === 'object' && !Array.isArray(value);\n}\n\n/** Recursively copies `source` over `target` and returns `target`. */\nfunction mergeOptions(target, source) {\n  for (const key of Object.keys(source)) {\n    const value = source[key];\n    if (isPlainObject(value)) {\n      if (!isPlainObject(target[key])) {\n        target[key] = {};\n      }\n      mergeOptions(target[key], value);\n    } else if (value !== undefined && value !== null) {\n      target[key] = value;\n    }\n  }\n  return target;\n}\n\n/** Effective options of a job: the defaults overlaid with the stored ones. */\nfunction resolveOptions(stored) {\n  const options = mergeOptions(structuredClone(DEFAULT_JOB_OPTIONS), stored || {});\n  const timeoutMs = Number(options.timeoutMs);\n  options.timeoutMs = timeoutMs > 0\n    ? Math.min(timeoutMs, MAX_TIMEOUT_MS)\n    : DEFAULT_JOB_OPTIONS.timeoutMs;\n  return options;\n}\n\n/** Delay before the next try: base * 2^(attempt - 1), capped, with jitter. */\nfunction retryDelayMs(attempt, retry) {\n  const base = Number(retry.baseDelayMs) || DEFAULT_JOB_OPTIONS.retry.baseDelayMs;\n  const cap = Number(retry.maxDelayMs) || DEFAULT_JOB_OPTIONS.retry.maxDelayMs;\n  const delay = Math.min(Math.abs(base) * 2 ** (attempt - 1), Math.abs(cap), MAX_RETRY_DELAY_MS);\n  return Math.round(delay * (0.75 + Math.random() * 0.5));\n}\n\nfunction parseCallbackUrl(value) {\n  if (value === undefined || value === null) {\n    return null;\n  }\n  const url = URL.canParse(value) ? new URL(value) : null;\n  if (!url || (url.protocol !== 'https:' && url.protocol !== 'http:')) {\n    throw new TypeError('callbackUrl must be an absolute http(s) URL');\n  }\n  return url.href;\n}\n\n/**\n * Adds a job and returns its id. `job` comes from the public jobs API.\n *\n * @param {import('pg').Pool} pool\n * @param {{type: string, payload?: object, options?: object,\n *          callbackUrl?: string, maxAttempts?: number}} job\n */\nasync function enqueue(pool, job) {\n  if (typeof job.type !== 'string' || job.type === '') {\n    throw new TypeError('job type is required');\n  }\n  if (job.options !== undefined && !isPlainObject(job.options)) {\n    throw new TypeError('job options must be an object');\n  }\n  const maxAttempts = job.maxAttempts === undefined ? 5 : job.maxAttempts;\n  if (!Number.isInteger(maxAttempts) || maxAttempts < 1 || maxAttempts > 20) {\n    throw new RangeError('maxAttempts must be between 1 and 20');\n  }\n  const { rows } = await pool.query(\n    `INSERT INTO jobs (type, payload, options, callback_url, max_attempts, status, run_at)\n     VALUES ($1, $2, $3, $4, $5, 'queued', now())\n     RETURNING id`,\n    [\n      job.type,\n      JSON.stringify(job.payload === undefined ? {} : job.payload),\n      JSON.stringify(job.options === undefined ? {} : job.options),\n      parseCallbackUrl(job.callbackUrl),\n      maxAttempts,\n    ]\n  );\n  return rows[0].id;\n}\n\nclass JobWorker extends EventEmitter {\n  /**\n   * Handlers receive `(payload, { signal, jobId, labels })` and must stop when\n   * the signal aborts. Their return value is stored as the job result. A job\n   * runs again if its worker process dies halfway.\n   *\n   * @param {{pool: import('pg').Pool, handlers: Record<string, Function>,\n   *          logger: {info: Function, warn: Function, error: Function},\n   *          concurrency?: number, pollIntervalMs?: number}} deps\n   */\n  constructor({ pool, handlers, logger, concurrency = 8, pollIntervalMs = 1000 }) {\n    super();\n    this.pool = pool;\n    this.handlers = new Map(Object.entries(handlers));\n    this.logger = logger;\n    this.concurrency = concurrency;\n    this.pollIntervalMs = pollIntervalMs;\n    this.workerId = `${os.hostname()}:${process.pid}:${randomUUID().slice(0, 8)}`;\n    this.active = new Set();\n    this.stopping = false;\n    this.loop = null;\n    this.lastStaleCheck = 0;\n  }\n\n  start() {\n    if (!this.loop) {\n      this.loop = this.runLoop();\n    }\n  }\n\n  /** Stops polling, aborts running handlers and waits until they are done. */\n  async stop() {\n    this.stopping = true;\n    this.emit('stopping');\n    await this.loop;\n    await Promise.allSettled(this.active);\n  }\n\n  async runLoop() {\n    while (!this.stopping) {\n      try {\n        await this.requeueStale();\n        const free = this.concurrency - this.active.size;\n        const jobs = free > 0 ? await this.claim(free) : [];\n        for (const job of jobs) {\n          this.track(job);\n        }\n      } catch (err) {\n        this.logger.error({ err }, 'job poll failed');\n      }\n      await sleep(this.pollIntervalMs);\n    }\n  }\n\n  /** Runs a claimed job in the background and frees its slot afterwards. */\n  track(job) {\n    const running = this.runJob(job)\n      .catch((err) => this.logger.error({ err, jobId: job.id }, 'job bookkeeping failed'))\n      .finally(() => this.active.delete(running));\n    this.active.add(running);\n  }\n\n  /** Reserves up to `limit` due jobs for this worker. */\n  async claim(limit) {\n    const due = await this.pool.query(\n      `SELECT id FROM jobs\n        WHERE status = 'queued' AND run_at <= now()\n        ORDER BY run_at, id\n        LIMIT $1`,\n      [limit]\n    );\n    if (due.rows.length === 0) {\n      return [];\n    }\n    const { rows } = await this.pool.query(\n      `UPDATE jobs\n          SET status = 'running', locked_by = $2, locked_at = now(), attempts = attempts + 1\n        WHERE id = ANY($1)\n        RETURNING id, type, payload, options, callback_url, attempts, max_attempts`,\n      [due.rows.map((row) => row.id), this.workerId]\n    );\n    return rows;\n  }\n\n  /** Returns jobs of crashed workers to the queue. */\n  async requeueStale() {\n    if (Date.now() - this.lastStaleCheck < STALE_CHECK_MS) {\n      return;\n    }\n    this.lastStaleCheck = Date.now();\n    const { rowCount } = await this.pool.query(\n      `UPDATE jobs\n          SET status = 'queued', last_error = 'worker lost', locked_by = NULL, locked_at = NULL\n        WHERE status = 'running' AND locked_at < now() - make_interval(secs => $1)`,\n      [LEASE_SECONDS]\n    );\n    if (rowCount > 0) {\n      this.logger.warn({ rowCount }, 'recovered jobs of lost workers');\n    }\n  }\n\n  async runJob(job) {\n    if (this.stopping) {\n      await this.requeue(job, 0, 'worker is stopping', job.attempts - 1);\n      return;\n    }\n    if (job.attempts > job.max_attempts) {\n      // Its last allowed attempt ended with a lost worker.\n      await this.finish(job, 'failed', { error: 'worker lost' });\n      return;\n    }\n    const options = resolveOptions(job.options);\n    const controller = new AbortController();\n    const timer = setTimeout(\n      () => controller.abort(new Error(`timed out after ${options.timeoutMs} ms`)),\n      options.timeoutMs\n    );\n    this.on('stopping', () => controller.abort(new Error('worker is stopping')));\n\n    let result;\n    try {\n      const handler = this.handlers.get(job.type);\n      if (!handler) {\n        throw new Error(`no handler registered for job type \"${job.type}\"`);\n      }\n      result = await handler(job.payload, {\n        signal: controller.signal,\n        jobId: job.id,\n        labels: options.labels,\n      });\n    } catch (err) {\n      await this.handleFailure(job, options, err);\n      return;\n    } finally {\n      clearTimeout(timer);\n    }\n    await this.finish(job, 'succeeded', { result: result === undefined ? null : result });\n  }\n\n  async handleFailure(job, options, err) {\n    const message = String((err && err.message) || err).slice(0, MAX_ERROR_LENGTH);\n    if (this.stopping) {\n      // A deploy should not use up one of the job's attempts.\n      await this.requeue(job, 0, message, job.attempts - 1);\n      return;\n    }\n    this.logger.warn({ err, jobId: job.id, attempt: job.attempts }, 'job attempt failed');\n    if (job.attempts >= job.max_attempts) {\n      await this.finish(job, 'failed', { error: message });\n      return;\n    }\n    await this.requeue(job, retryDelayMs(job.attempts, options.retry), message, job.attempts);\n  }\n\n  async requeue(job, delayMs, message, attempts) {\n    await this.pool.query(\n      `UPDATE jobs\n          SET status = 'queued', run_at = now() + make_interval(secs => $3), last_error = $4,\n              attempts = $5, locked_by = NULL, locked_at = NULL\n        WHERE id = $1 AND locked_by = $2 AND status = 'running'`,\n      [job.id, this.workerId, delayMs / 1000, message, attempts]\n    );\n  }\n\n  /** Stores the final state; does nothing if the lease was lost meanwhile. */\n  async finish(job, status, { result = null, error = null }) {\n    const { rowCount } = await this.pool.query(\n      `UPDATE jobs\n          SET status = $3, result = $4, last_error = $5, finished_at = now(),\n              locked_by = NULL, locked_at = NULL\n        WHERE id = $1 AND locked_by = $2 AND status = 'running'`,\n      [job.id, this.workerId, status, JSON.stringify(result), error]\n    );\n    if (rowCount === 0) {\n      this.logger.warn({ jobId: job.id }, 'lease lost before the job finished');\n      return;\n    }\n    this.logger.info({ jobId: job.id, status }, 'job finished');\n    if (job.callback_url) {\n      this.notify(job, { jobId: job.id, type: job.type, status, result, error });\n    }\n  }\n\n  /** Posts the outcome to the callback URL of the job. */\n  async notify(job, outcome) {\n    const response = await fetch(job.callback_url, {\n      method: 'POST',\n      headers: { 'content-type': 'application/json', 'x-job-id': String(job.id) },\n      body: JSON.stringify(outcome),\n      signal: AbortSignal.timeout(CALLBACK_TIMEOUT_MS),\n    });\n    if (response.body) {\n      await response.body.cancel();\n    }\n    if (!response.ok) {\n      throw new Error(`callback for job ${job.id} answered ${response.status}`);\n    }\n  }\n}\n\nmodule.exports = { JobWorker, enqueue, resolveOptions, retryDelayMs };\n",
+  "context_files": {},
+  "bugs": [
+    {
+      "match": "for (const key of Object.keys(source)) {",
+      "severity": "high",
+      "category": "prototype-pollution",
+      "keywords": [
+        "prototype pollution",
+        "__proto__",
+        "object.prototype",
+        "prototype chain",
+        "prototype-pollution",
+        "constructor.prototype",
+        "pollutes"
+      ],
+      "expected": "Job options are caller-supplied JSON and are merged recursively without skipping __proto__. A key \"__proto__\" makes the merge write into Object.prototype, which changes every object in the worker process.",
+      "until": "mergeOptions(target[key], value);",
+      "line": 37,
+      "end_line": 43
+    },
+    {
+      "match": "`SELECT id FROM jobs",
+      "until": "WHERE id = ANY($1)",
+      "severity": "high",
+      "category": "race-condition",
+      "keywords": [
+        "skip locked",
+        "for update",
+        "processed twice",
+        "claimed twice",
+        "same job",
+        "same jobs",
+        "two workers",
+        "multiple workers",
+        "double processing",
+        "race condition",
+        "not atomic",
+        "duplicate processing"
+      ],
+      "expected": "Selecting due jobs and marking them running are two separate statements without FOR UPDATE SKIP LOCKED or a status check in the UPDATE. Two workers can select the same ids and both run the job.",
+      "line": 178,
+      "end_line": 190
+    },
+    {
+      "match": "this.on('stopping', () => controller.abort(",
+      "severity": "medium",
+      "category": "listener-leak",
+      "keywords": [
+        "listener leak",
+        "leaks a listener",
+        "memory leak",
+        "never removed",
+        "removelistener",
+        "maxlisteners",
+        "listener is added",
+        "listeners accumulate",
+        "not removed",
+        ".off("
+      ],
+      "expected": "Every job adds a 'stopping' listener that is never removed. In a long-running worker the listeners and the controllers they hold pile up, causing MaxListenersExceededWarning and steady memory growth.",
+      "line": 230,
+      "end_line": 230
+    },
+    {
+      "match": "this.notify(job, { jobId: job.id, type: job.type, status, result, error });",
+      "severity": "high",
+      "category": "unhandled-rejection",
+      "keywords": [
+        "unhandled rejection",
+        "unhandled promise",
+        "not awaited",
+        "missing await",
+        "floating promise",
+        "fire-and-forget",
+        "without await",
+        "no catch",
+        "without a catch",
+        "crash the worker",
+        "crashes the process"
+      ],
+      "expected": "notify is neither awaited nor given a catch. A callback that times out or answers non-2xx rejects, and the unhandled rejection terminates the worker with all jobs in flight.",
+      "line": 292,
+      "end_line": 292
+    },
+    {
+      "match": "const response = await fetch(job.callback_url, {",
+      "severity": "high",
+      "category": "ssrf",
+      "keywords": [
+        "ssrf",
+        "server-side request forgery",
+        "internal network",
+        "internal address",
+        "internal service",
+        "metadata endpoint",
+        "169.254",
+        "private ip",
+        "localhost",
+        "loopback"
+      ],
+      "expected": "The callback URL comes from the public jobs API and only its scheme is checked. A caller can make the worker post to internal hosts or the cloud metadata address (SSRF).",
+      "line": 298,
+      "end_line": 298
+    }
+  ],
+  "traps": [
+    {
+      "match": "const running = this.runJob(job)",
+      "why": "The promise is not awaited on purpose: it has a catch, is tracked in this.active, and stop() waits for it.",
+      "line": 169,
+      "end_line": 169
+    },
+    {
+      "match": "await sleep(this.pollIntervalMs);",
+      "why": "Polling in a loop with a pause is intended; the loop never overlaps with itself and ends when stopping is set.",
+      "line": 163,
+      "end_line": 163
+    },
+    {
+      "match": "SET status = 'queued', last_error = 'worker lost', locked_by = NULL, locked_at = NULL",
+      "why": "Attempts are not checked here because runJob fails a job whose attempts exceed max_attempts.",
+      "line": 205,
+      "end_line": 205
+    }
+  ]
+}

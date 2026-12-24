@@ -1,0 +1,42 @@
+{
+  "id": "rd_express_files",
+  "filename": "src/routes/files.js",
+  "context": ["src/lib/db.js", "src/middleware/auth.js"],
+  "tags": ["javascript", "node", "express", "postgres", "files"],
+  "bugs": [
+    {
+      "match": "const DISPLAY_NAME = /^(?:",
+      "severity": "medium",
+      "category": "redos",
+      "keywords": ["redos", "catastrophic backtracking", "exponential backtracking", "backtracking", "nested quantifier", "regular expression denial", "regex denial", "blocks the event loop", "event loop"],
+      "expected": "The nested quantifier (?:[\\w-]+[ .]?)+ with an optional separator backtracks exponentially. A name of a few dozen word characters followed by an invalid one, sent to PATCH /:id, blocks the event loop for every user."
+    },
+    {
+      "match": "router.get('/shared/:token', async (req, res) => {",
+      "until": "return res.download(objectPath(rows[0].storage_key), rows[0].name);",
+      "severity": "high",
+      "category": "error-handling",
+      "keywords": ["asynchandler", "async handler", "unhandled rejection", "unhandled promise", "unhandledrejection", "rejected promise", "rejection", "not wrapped", "not caught", "uncaught"],
+      "expected": "This is the only async route not wrapped in asyncHandler. In Express 4 a rejected query is never passed to next(), so the public request hangs and the unhandled rejection terminates the Node process."
+    },
+    {
+      "match": "const imagePath = path.join(PREVIEW_ROOT, String(file.id), req.params.image);",
+      "until": "return res.sendFile(imagePath);",
+      "severity": "critical",
+      "category": "path-traversal",
+      "keywords": ["path traversal", "directory traversal", "traversal", "../", "..%2f", "%2f", "arbitrary file", "outside the preview", "outside preview_root", "escape the preview"],
+      "expected": "req.params.image is URL-decoded and joined into the path without a containment check, so ..%2f..%2f segments let any user with one file read arbitrary files on the server, including other users' objects."
+    },
+    {
+      "match": "await db.query('SELECT id, name FROM files WHERE id = $1', [req.params.id]);",
+      "severity": "critical",
+      "category": "authorization",
+      "keywords": ["ownership", "owner_id", "owner check", "idor", "authorization", "belongs to", "another user's file", "other users' files", "any file", "someone else's file", "findownedfile"],
+      "expected": "The share route loads the file by id only, without owner_id. Any signed-in user can create a public link for any sequential file id and download another user's file."
+    }
+  ],
+  "traps": [
+    {"match": "return res.download(objectPath(file.storage_key), file.name);", "why": "The path is built from a random server-generated storage key; the user-visible name only goes into Content-Disposition, which Express encodes."},
+    {"match": "WHERE id = $1 AND used_bytes + $2 <= quota_bytes`,", "why": "Quota check and reservation are one atomic UPDATE, so parallel uploads cannot exceed the quota."}
+  ]
+}

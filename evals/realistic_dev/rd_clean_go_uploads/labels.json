@@ -1,0 +1,45 @@
+{
+  "id": "rd_clean_go_uploads",
+  "filename": "internal/uploads/handler.go",
+  "context": [
+    "internal/uploads/store.go",
+    "internal/auth/auth.go"
+  ],
+  "tags": [
+    "go",
+    "net/http",
+    "uploads",
+    "clean"
+  ],
+  "bugs": [],
+  "traps": [
+    {
+      "match": "return filepath.Join(s.dir, id)",
+      "why": "No path traversal: ids are generated with rand.Text or matched against idPattern before path is called."
+    },
+    {
+      "match": "io.LimitReader(src, maxFileBytes+1))",
+      "why": "Reading one extra byte is deliberate, it detects files above the limit; exactly 20 MiB is accepted."
+    },
+    {
+      "match": "\t\t\tos.Remove(tmp.Name())",
+      "why": "Best-effort cleanup on the error path; the original error is returned and the sweeper removes leftovers."
+    },
+    {
+      "match": "context.WithTimeout(context.WithoutCancel(ctx), dbTimeout)",
+      "why": "The cleanup has to run even if the client disconnected; it is still bounded by dbTimeout."
+    },
+    {
+      "match": "s.active[userID]--",
+      "why": "Runs under s.mu; release is only deferred after a successful acquire, so the counter cannot go negative."
+    },
+    {
+      "match": "header.Set(\"Content-Disposition\", mime.FormatMediaType(",
+      "why": "FormatMediaType quotes or encodes the name and displayName removed control characters, so there is no header injection."
+    },
+    {
+      "match": "upload, err := s.store.Get(ctx, id, auth.UserID(r.Context()))",
+      "why": "Ownership is enforced by the store, which filters by owner_id."
+    }
+  ]
+}

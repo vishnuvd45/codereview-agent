@@ -1,0 +1,13 @@
+{"id": "rd_clean_fastapi_webhooks", "filename": "app/webhooks/billing.py",
+ "context": ["app/models.py", "app/deps.py"],
+ "tags": ["python", "fastapi", "sqlalchemy", "webhook", "clean"],
+ "bugs": [],
+ "traps": [
+  {"match": "if hmac.compare_digest(expected, signature.encode(\"utf-8\")):", "why": "Constant-time comparison over the raw body; the loop covers secret rotation."},
+  {"match": ".on_conflict_do_nothing(index_elements=[WebhookEvent.id])", "why": "Atomic idempotency: a parallel delivery waits for the first transaction, so there is no check-then-insert race."},
+  {"match": "await handler(session, event)", "why": "Runs in the transaction of the insert; a failure rolls the event id back too, so the next delivery is processed."},
+  {"match": "return {\"status\": \"ignored\"}", "why": "2xx for unknown types is intended, otherwise the provider repeats them for days."},
+  {"match": "invoice.refunded_cents = max(invoice.refunded_cents, data.amount_refunded)", "why": "The provider sends the running total and the row is locked, so max() is right and nothing must be added."},
+  {"match": "raise HTTPException(status_code=503, detail=\"Record not available yet\") from exc", "why": "Deliberate non-2xx so that the provider delivers again."},
+  {"match": "timestamp = int(value)", "why": "ValueError is caught by the caller and leads to 401."}
+ ]}

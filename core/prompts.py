@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from core.diff_parser import ChangeContext
+    from core.leads import Lead
     from core.models import ContextChunk, Finding, FixCheck, Plan, TestResult
     from core.windows import Part
 
@@ -16,19 +17,31 @@ ROLES = {
         "logic errors, code that does not do what its name or docstring says, wrong conditions or comparison "
         "operators, wrong sort order, off-by-one errors in ranges and loops, missing validation of arguments "
         "(negative amounts, out-of-range values), crashes on edge cases (empty input, None/null, division by zero, "
-        "missing dictionary keys), state changed before a step that can fail, unhandled exceptions, resource leaks",
+        "missing dictionary keys), state changed before a step that can fail, unhandled exceptions, resource leaks, "
+        "races (a value is checked and changed later while another request or task does the same, a lock used in one place and "
+        "forgotten in another), calls that are not awaited, work done twice after a retry or a repeated message, "
+        "several writes that belong in one transaction, errors that are hidden and answered as success, wrong units or "
+        "rounding of money, wrong date limits or time zones, listeners and timers that are never removed, "
+        "late answers that overwrite newer ones, migration steps that fail or lose data on existing rows",
     ),
     "security": (
         "Security",
-        "hardcoded secrets or keys, injection (SQL, shell command, path traversal), unsafe deserialization "
-        "(pickle, yaml.load, eval), tokens decoded without verification, plaintext passwords or weak password "
+        "missing access control (an action without a permission check, a record loaded by id without checking that it belongs "
+        "to the caller or the caller's tenant, a check that can be bypassed or that lets requests through on an error), "
+        "injection (SQL also through an ORM, sort columns or raw fragments; shell command; path traversal; template), "
+        "cross-site scripting, requests to addresses a user chooses (SSRF), open redirects, "
+        "fields the client must not set (mass assignment, prototype pollution), "
+        "hardcoded secrets or keys, unsafe deserialization "
+        "(pickle, yaml.load, eval, XML entities), tokens decoded without verification or without expiry, "
+        "signatures compared unsafely, plaintext passwords or weak password "
         "hashing (md5, sha1, unsalted hashes), "
         "missing input validation on user data, sensitive data in logs or responses",
     ),
     "performance": (
         "Performance",
         "needless repeated work inside loops, quadratic algorithms on realistic input sizes, repeated I/O or "
-        "queries inside loops (N+1), loading whole large files into memory. Report only problems that matter "
+        "queries inside loops (N+1), loading whole large files into memory, caches and lists that grow without a limit, "
+        "blocking calls in asynchronous code, unlimited parallel work. Report only problems that matter "
         "at realistic sizes",
     ),
 }
@@ -135,15 +148,29 @@ Answer with JSON: purpose (one sentence), risk_areas (up to 5 short phrases), fo
 
 def specialist_prompt(kind: str, filename: str, language: str, code: str, plan: Plan | None,
                       chunks: Sequence[ContextChunk] | None, change: ChangeContext | None = None,
-                      rules: Sequence[str] = (), part: Part | None = None) -> str:
+                      rules: Sequence[str] = (), part: Part | None = None, leads: Sequence[Lead] = (), entries: str = "") -> str:
+    """`leads`: questions about single lines (core/leads.py), answered first. `entries`: the entry points with their checks."""
     name, scope = ROLES[kind]
     notes = getattr(plan.focus, kind, "") if plan else ""
-    return f"""You are the {name} in a multi-agent code review. Look ONLY for: {scope}.
+    known = f"{entries}\n\n" if entries else ""
+    if leads:
+        from core.leads import questions
+        known += f"Questions about single lines. Most of this code is correct, so a question is not a finding yet:\n{questions(leads)}\n\n"
+        order = f"""Step 1, "checks": first one row for EACH question, Q1 to Q{len(leads)}:
+- function: the number of the question ("Q1").
+- promise: what must be true for this code to be safe.
+- verdict: read the code around the line, and the functions it calls if you can see them, before you decide. "problem" only when you can name
+  who does what and what goes wrong; "ok" when the code already handles it.
+- why: the line that decides it, and for a problem the input or the sequence of events that breaks it.
+Then go through the file ONE FUNCTION AT A TIME and add a row for every other function that has a problem in your area:"""
+    else:
+        order = """Step 1, "checks": go through the file ONE FUNCTION AT A TIME, in order, and add one row per function:"""
+    return f"""You are the {name} in a multi-agent code review. Look for: {scope}.
 Planner notes: {notes or "none"}
 
 {context_block(chunks)}{rules_block(rules)}{change_block(change, part)}{file_block(filename, language, code, part)}
 
-Step 1, "checks": go through the file ONE FUNCTION AT A TIME, in order, and add one row per function:
+{known}{order}
 - promise: what its name, docstring or comments say it does (for example "returns the n customers who spent
   the most", "amount must be positive").
 - verdict: read the body line by line and compare it with the promise. Try realistic inputs in your area:
@@ -153,7 +180,7 @@ Step 1, "checks": go through the file ONE FUNCTION AT A TIME, in order, and add 
   docstring requires, input reaching SQL, a shell, a file path or a deserializer.
 - why: for a problem, the exact line and input that breaks it.
 
-Step 2, "findings": one finding for every row with verdict "problem" that is in your area (at most 5).
+Step 2, "findings": one finding for every row with verdict "problem" that is in your area (at most 8, the worst first).
 - line: the exact line number shown at the left of the problem line.
 - severity: high = breaks or is exploitable, medium = likely bug or real risk, low = minor.
 - Only problems in this file, no style advice. If related code shows a problem is handled elsewhere, skip it.
@@ -271,10 +298,10 @@ Delete a test if you cannot make it correct. Answer with JSON: {{"tests": "<comp
 
 def critic_prompt(filename: str, language: str, code: str, raw: Sequence[Finding], tests: Sequence[TestResult],
                   test_source: str, sandbox_note: str, facts: Sequence[Finding] = (), rules: Sequence[str] = (),
-                  listing: str | None = None) -> str:
-    """`listing`: the code around these findings, for a file that is too long for one prompt."""
+                  listing: str | None = None, ids: Sequence[str] = ()) -> str:
+    """`listing`: the code around these findings, for a file that is too long for one prompt. `ids`: their names (F1, F2 ...)."""
     raw_json = [
-        {"id": f"F{i + 1}", "agent": f.agent, "line": f.line, "end_line": f.end_line, "severity": f.severity,
+        {"id": ids[i] if ids else f"F{i + 1}", "agent": f.agent, "line": f.line, "end_line": f.end_line, "severity": f.severity,
          "title": f.title, "message": f.message[:300], "fix": f.fix[:300]}
         for i, f in enumerate(raw)
     ]
@@ -291,19 +318,22 @@ Raw findings from the AI specialists: {raw_json}
 Failing sandbox tests ({sandbox_note} sandbox; outcome source_bug = proven bug, suspected_bug = only an opinion, invalid_test = the test was wrong, ambiguous_spec = undocumented case): {test_json}
 
 Rules:
-- Check every finding against the code. Keep only findings that are real, specific and correct.
-- Before keeping a security finding, quote the exact code that proves it. A query that passes values as
+- Check every finding against the code: read the reported lines, the whole function around them and the functions it calls. Every finding
+  goes into "kept" or into "removed", with its id.
+- Something that is MISSING (a permission check, an owner check, a lock, an await, an expiry) is proven when you have read the function and it is
+  not there. Do not remove such a finding because no line shows it. A query that passes values as
   parameters (?, %s, :name, $1) is NOT SQL injection. Data is only "sensitive" if it is passwords, keys,
   tokens or personal data.
 - Merge duplicates that share a root cause into one finding.
-- Remove a finding ONLY if it is wrong, a duplicate, or pure style. List every removed finding with a one-line reason.
+- Remove a finding ONLY if it is wrong, a duplicate, or pure style, with a one-line reason. For a wrong one copy into "proof" the line of code
+  that shows it: the check that is there after all, the bound parameter, the await. Without such a line the removal does not count.
 - Do NOT remove a real problem because it is minor or "fixable": give it severity low instead.
 - Performance problems are valid findings (agent "Performance"). Keep real ones.
 - A test with outcome source_bug is strong evidence: put it in the evidence of the matching finding.
 - Tests with any other outcome (invalid_test, ambiguous_spec, flaky, inconclusive, dependency, environment) are NOT evidence of a bug.
 - evidence: concrete proof (the code fragment, the failing test and its error, or where bad input comes from).
 - fix: ONLY the replacement code for lines line..end_line with correct indentation (no explanations), or "".
-- Keep the line numbers from the code listing and copy the problem line into "quote". At most 10 kept findings.
+- Keep the line numbers from the code listing and copy the problem line into "quote".
 - severity: critical, high, medium, low or info. risk: the worst severity among kept findings.
 
 Answer with JSON: risk, summary (2-3 sentences for the PR author), kept, removed."""

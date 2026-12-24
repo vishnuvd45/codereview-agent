@@ -41,20 +41,67 @@ CATEGORIES = [
 
 SQL_WORDS = re.compile(r"(?i)\b(select|insert|update|delete|where|values)\b")
 INTERPOLATION = re.compile(r"""\bf"[^"\n]*\{|\bf'[^'\n]*\{|["'`]\s*\+\s*[\w(]|[\w)]\s*\+\s*["'`]|["']\s*%\s*[\w(]|\.format\(|\$\{|["']\s*\.\s*\$""")
+INSERTED_TEXT = re.compile(r"""#\{|\{\$|["'][^"'\n]*\$[a-z_]\w*|printf\(|\bf(?:"{3}|'{3})[^"]*?\{""", re.S)
 PLACEHOLDER = re.compile(r"""\?|%s|:\w+|\$\d""")
 SENSITIVE_NAMES = re.compile(r"(?i)pass|secret|token|key|ssn|social|credit|card|cvv|email|phone|address|birth|dob|"
                              r"salary|account|iban|auth|session|cookie|credential|private|medical|health")
-SHELL_MARKS = re.compile(r"shell\s*=\s*True|os\.system|subprocess|child_process|exec\(|Runtime|system\(|popen|spawn", re.I)
+SHELL_MARKS = re.compile(r"shell\s*=\s*True|os\.system|subprocess|child_process|exec\(|Runtime|system\(|popen|spawn|exec\.Command|exec(?:File)?Sync|execFile|"
+                         r"ProcessBuilder|proc_open|passthru|Open3|\bsh\b.*-c", re.I)
+HTML_MARKS = re.compile(r"(?i)html|render|echo|print|write|template|dangerously|\.send\(|\|\s*(?:safe|raw)\b|mark_safe|markup|</?[a-z]\w*|href|\bsrc=")
+LOAD_MARKS = re.compile(r"(?i)pickle|yaml|marshal|unserialize|readObject|ObjectInputStream|deserializ|dill|joblib|BinaryFormatter|loads?\(|parse")
 FILE_ACCESS = re.compile(r"(?i)\bopen\(|path|file|\bdir|unlink|remove\(|rmtree|send_from|include|require|copy|move|extract")
 STRING_LITERAL = re.compile(r"""["'`][^"'`]{3,}["'`]""")
 
 
+# Kinds of problems only a reader of the code finds. A finding of an AI agent gets one of them by its TITLE, before the
+# older list above is asked: a message explains the consequences ("exposes personal data"), and those are not the problem.
+AGENT_CATEGORIES = [
+    ("access", r"\bidor\b|direct object|ownership|authori[sz]|unauthori[sz]|authenticat|permission|access control|tenant|privilege|role check|any (?:signed-in |logged-in )?user can|not scoped|guard"),
+    ("massassign", r"mass[- ]assign|over-?posting|protected fields"),
+    ("race", r"\brace\b|toctou|check-then-|concurren|lost update|not thread|thread[- ]safe|double[- ]spend|without (?:a |its |the )?lock|\block(?:ing|ed)?\b"),
+    ("await", r"\bawait|unawaited|floating promise|dangling task|create_task"),
+    ("timing", r"timing|constant[- ]time"),
+    ("ssrf", r"\bssrf\b|request forgery \(ssrf|server[- ]side request"),
+    ("csrf", r"\bcsrf\b|cross-site request|missing state|oauth state|state (?:parameter|check)"),
+    ("redirect", r"open redirect|unvalidated redirect|redirect"),
+    ("ssti", r"template injection|\bssti\b"),
+    ("xxe", r"\bxxe\b|external entit"),
+    ("proto", r"prototype pollution"),
+    ("idempotent", r"idempoten|processed twice|runs? twice|repeated work|duplicate (?:processing|delivery|charge)|double charge"),
+    ("nplus1", r"n\s?\+\s?1|query (?:in|inside) (?:a |the )?loop|per row"),
+    ("session", r"session fixation|expir|never expires|without expiry"),
+    ("time", r"time ?zone|naive date|date boundar|last day|date range"),
+    ("redos", r"redos|backtracking|regular expression"),
+    ("money", r"\bfloat|money|\bcents?\b|rounding|wrong unit|wrong amount"),
+    ("leak", r"memory leak|listener|interval|timer|unbounded|grows without|never (?:removed|cleared|evicted)|subscription"),
+    ("swallow", r"swallow|ignored error|error (?:is )?ignored|silently|hidden from the caller|fails? open"),
+    ("migration", r"migration|existing rows|irreversible|before (?:it is |the )?cop"),
+    ("logsecret", r"(?:password|secret|token|credential|key|card)s? (?:\w+ ){0,3}log|log\w* (?:\w+ ){0,3}(?:password|secret|token|credential|key)"),
+    ("cachekey", r"cache key"),
+]
+
+
+OWN_KINDS = {name for name, _ in AGENT_CATEGORIES} - {"swallow"}
+
+
 def category(f: Finding) -> str:
-    text = f"{f.title} {f.message}".lower()
-    for name, pattern in CATEGORIES:
-        if re.search(pattern, text):
+    """What a finding is about. Tools and rules have fixed texts; a model's title says more than its message."""
+    if f.agent.startswith(("Static:", "Quality:")) or f.rule_id:
+        text = f"{f.title} {f.message}".lower()
+        return next((name for name, pattern in CATEGORIES if re.search(pattern, text)), "other")
+    title = f.title.lower()
+    for name, pattern in AGENT_CATEGORIES:
+        if re.search(pattern, title):
             return name
-    return "other"
+    return next((name for text in (title, f.message.lower()) for name, pattern in CATEGORIES if re.search(pattern, text)), "other")
+
+
+def _claimed(f: Finding) -> str:
+    """The category the title itself claims. Only that claim needs its proof on the lines, not a word of the explanation."""
+    title = f.title.lower()
+    if any(re.search(pattern, title) for _, pattern in AGENT_CATEGORIES):
+        return "other"
+    return next((name for name, pattern in CATEGORIES if re.search(pattern, title)), "other")
 
 
 def _window(lines: list[str], f: Finding, before: int = 2, after: int = 3) -> str:
@@ -97,6 +144,37 @@ def _already_handled(f: Finding, lines: list[str]) -> str:
     return ""
 
 
+# "Use `compare_digest`", "`clearInterval` is never called", "a client can send `is_admin`": the name is missing because that IS the
+# problem. Only a statement that the code CONTAINS a name is disproved when the name is not there.
+NAME_BEFORE = re.compile(r"(?i)\b(?:use|using|add|call|return|replace|prefer|compare|check|wrap|store|pass|protect|with|via|like|such as|e\.g\.|for example|including|set|send|"
+                         r"should|must|can|could|may|no|not|never|without|missing|lacks?|ignor\w+|instead|raises?|throws?|or)\b[^.;]*$")
+NAME_AFTER = re.compile(r"(?i)^(?:\(\))?`?(?:\s*(?:,|and|or)\s*`[^`]+`)*\s*(?:\w+\s)?(?:is|are|was)?\s*(?:never|not|missing)\b(?! used)")
+
+
+def _invented_name(f: Finding, code: str) -> str:
+    """A name the finding says is in the code, although the file does not have it. "" when there is none."""
+    text, low = f"{f.title}. {f.message}", code.lower()
+    for m in re.finditer(r"`([A-Za-z_][\w.]*)`", text):
+        ident = m.group(1)
+        root = ident.split(".")[0]
+        if ident.split(".")[-1].lower() in low or re.search(r"(?:Error|Exception)$", ident):
+            continue
+        if "." in ident and root not in ("self", "this") and re.search(rf"\b{re.escape(root)}\b", code):
+            continue                               # an attribute of an object from another file: not decidable here
+        sentence = re.split(r"(?<=[.;])\s", text[:m.start()])[-1]
+        if not (NAME_BEFORE.search(sentence) or NAME_AFTER.search(text[m.end():])):
+            return ident
+    return ""
+
+
+DISCARDED = re.compile(r"\b_\s*:?=|except[^\n]*:\s*(?:pass|continue|return\b)|catch\s*(?:\([^)]*\))?\s*\{\s*\}|\.catch\(\s*\(\w*\)\s*=>\s*(?:\{\s*\}|null)")
+NAMED_ERROR = re.compile(r"(?i)\berror (?:returned|value|result) (?:by|of|from) `?[\w.]+|swallow|silently|discard")
+
+
+def _function_text(lines: list[str], line: int) -> str:
+    return next(("\n".join(lines[a - 1:b]) for a, b in _functions("\n".join(lines)).values() if a <= line <= b), "")
+
+
 def check(f: Finding, lines: list[str]) -> str | None:
     """None if the claim is supported; otherwise the reason it is rejected."""
     if f.agent.startswith(("Static:", "Quality:")) or f.status == "confirmed":
@@ -107,20 +185,24 @@ def check(f: Finding, lines: list[str]) -> str | None:
     near = _window(lines, f)
     if not exact.strip():
         return "points at an empty line"
-    for ident in re.findall(r"`([A-Za-z_][\w.]*)`", f"{f.title} {f.message}"):
-        if ident.split(".")[-1] not in "\n".join(lines):
-            return f"mentions `{ident}`, which does not exist in the file"
-    if GENERIC_ERRORS.search(f.message) and not re.search(r"[A-Z]\w+(?:Error|Exception)\b|(?i:injection|traversal|untrusted|arbitrary)", f"{f.title} {f.message}"):
+    if ident := _invented_name(f, "\n".join(lines)):
+        return f"mentions `{ident}`, which does not exist in the file"
+    text = f"{f.title} {f.message}"
+    if GENERIC_ERRORS.search(f.message) and not re.search(r"[A-Z]\w+(?:Error|Exception)\b|(?i:injection|traversal|untrusted|arbitrary)", text) \
+            and not DISCARDED.search(near) and not NAMED_ERROR.search(text) and category(f) not in OWN_KINDS:
         return "general advice about error handling; it names no input that fails"
     if why := _already_handled(f, lines):
         return why
-    cat = category(f)
+    cat = _claimed(f)
     if cat == "sql":
-        if not SQL_WORDS.search(near):
-            return "no SQL statement on or near these lines"
-        if not INTERPOLATION.search(near) and PLACEHOLDER.search(near):
+        inserted = INTERPOLATION.search(near) or INSERTED_TEXT.search(near) or \
+            re.search(r"\{\w", near) and re.search(r"\bf(?:\"{3}|'{3})", _function_text(lines, f.line))      # inside a longer f-string
+        if not inserted and SQL_WORDS.search(near) and PLACEHOLDER.search(near):
             return "the query uses parameters (placeholders), so values cannot change the SQL"
-        if not INTERPOLATION.search(near):
+        body = "" if inserted and SQL_WORDS.search(near) else _function_text(lines, f.line)      # the text is built on other lines
+        if body and not SQL_WORDS.search(body) or not body and not SQL_WORDS.search(near):
+            return "no SQL statement on or near these lines"
+        if not inserted and not (INTERPOLATION.search(body) or INSERTED_TEXT.search(body)):
             return "no values are inserted into the SQL text on these lines"
     elif cat == "sensitive" and not SENSITIVE_NAMES.search(near):
         return "no sensitive data (passwords, tokens, personal data) appears on these lines"
@@ -132,7 +214,9 @@ def check(f: Finding, lines: list[str]) -> str | None:
         return "no shell or process call on these lines"
     elif cat == "divzero" and not re.search(r"/|%|\bdiv\b|divmod", exact + "\n" + near):
         return "no division on these lines"
-    elif cat == "xss" and not re.search(r"(?i)innerhtml|html|render|echo|print|write|template|dangerously", near):
+    elif cat == "deserialize" and not LOAD_MARKS.search(near):
+        return "nothing is deserialized on these lines"
+    elif cat == "xss" and not HTML_MARKS.search(near):
         return "no HTML output on these lines"
     elif cat == "unused":
         name = re.search(r"['`\"](\w+)['`\"]", f"{f.title} {f.message}")
@@ -189,9 +273,12 @@ def _related(a: str, b: str) -> bool:
     return a == b or frozenset({a, b}) in same
 
 
+EMPTY_WORDS = {"missing", "potential", "possible", "without", "error", "errors", "check", "checks", "function", "value", "values", "wrong", "incorrect", "issue", "problem", "never", "could"}
+
+
 def _covered(f: Finding, findings: list[Finding]) -> Finding | None:
     cat = category(f)
-    words = set(re.findall(r"[a-z]{5,}", f.title.lower()))
+    words = set(re.findall(r"[a-z]{5,}", f.title.lower())) - EMPTY_WORDS
     names = set(re.findall(r"'([\w.]+)'", f.title))
     for g in findings:
         overlap = g.line - 2 <= f.end_line and f.line <= g.end_line + 2
@@ -203,12 +290,12 @@ def _covered(f: Finding, findings: list[Finding]) -> Finding | None:
         gcat = category(g)
         if cat != "other" and _related(cat, gcat):
             return g
-        if cat == "other" and gcat == "other" and words & set(re.findall(r"[a-z]{5,}", g.title.lower())):
+        if cat == "other" and gcat == "other" and len(words & (theirs := set(re.findall(r"[a-z]{5,}", g.title.lower())) - EMPTY_WORDS)) >= min(2, len(words), len(theirs) or 9):
             return g
     return None
 
 
-DEF = re.compile(r"^\s*(?:def|function|func|fn|sub)\s+(?:\([^)]*\)\s*)?(\w+)|"
+DEF = re.compile(r"^\s*(?:export\s+)?(?:default\s+)?(?:pub\s+)?(?:async\s+)?(?:def|function|func|fn|sub)\s+(?:\([^)]*\)\s*)?(\w+)|"
                  r"^\s*(?:public|private|protected|static|\w+[\w<>\[\], ]*)\s+(\w+)\s*\([^;]*\)\s*\{?\s*$", re.M)
 
 
@@ -367,9 +454,78 @@ def not_reported(kept: list[Finding], raw: list[Finding], facts: list[Finding], 
     return added
 
 
+NIT_KINDS = {"typehint", "unused", "complexity", "deadcode", "strbuild"}
+
+
+def may_remove(f: Finding, others: list[Finding], proof: str, code: str) -> str:
+    """Whether the critic's wish to remove a finding counts: "" when it does not, otherwise the ground.
+
+    The critic is a model too. It may remove a repetition of a finding that stays, a minor remark, or a finding it
+    disproves with a line of the same function that is not the reported line itself (the check that is there after all, the
+    bound parameter, the `await`). An opinion ("not proven by the code") removes nothing: a missing check cannot be quoted."""
+    kind = category(f)
+    if any(g is not f and category(g) == kind and g.line <= f.end_line + 2 and f.line <= g.end_line + 2 for g in others):
+        return "repeats another finding"
+    if kind in NIT_KINDS or f.severity in ("low", "info"):
+        return "a minor remark"
+    from core.agents import anchor_line
+    lines = code.rstrip("\n").split("\n")
+    if len(re.sub(r"\s", "", proof)) < 8:
+        return ""
+    at = anchor_line(proof, f.line, lines)
+    if at is None or f.line <= at <= f.end_line:
+        return ""
+    owner = next(((a, b) for a, b in _functions(code).values() if a <= f.line <= b), (f.line - 15, f.end_line + 15))
+    return f"line {at} disproves it" if owner[0] - 6 <= at <= owner[1] else ""
+
+
 def _backed(f: Finding) -> bool:
     """A tool's finding, also when it carries an agent's wording after protect()."""
     return f.agent.startswith(TOOL_AGENTS) or f.rule_id not in ("", "sandbox-test")
+
+
+def _subject(f: Finding) -> set[str]:
+    """The words that say what a finding is about, shortened so that "unchecked" and "checks" meet."""
+    words = re.findall(r"[a-z]{4,}", re.sub(r"[_./]", " ", f"{f.title} {f.message}".lower()))
+    return {w[:5] for w in words if w not in EMPTY_WORDS and w not in ("line", "lines", "with", "from", "that", "this", "which", "when", "every", "each", "user", "users", "request", "requests")}
+
+
+def same_problem(findings: list[Finding], code: str) -> list[Finding]:
+    """Findings of different agents about one problem become one. The bug hunter and the security agent both see the missing
+    check in delete(), on the decorator and on the query: the reader wants it once.
+
+    One problem: the same kind in the same function (at most 40 lines apart), or nearly the same words within 8 lines. The more
+    severe finding stays, then the one with the better anchor (its own quote); the other lines are named in the evidence."""
+    from core.policy import SEV_ORDER
+    spans = list(_functions(code).values())
+
+    def owner(f: Finding) -> tuple[int, int] | None:
+        return next(((a, b) for a, b in reversed(spans) if a <= f.line <= b), None)
+    out: list[Finding] = []
+    for f in sorted(findings, key=lambda f: (f.status not in ("confirmed", "supported"), SEV_ORDER[f.severity], bool(f.evidence.startswith("question")), f.line)):
+        kind, words = category(f), _subject(f)
+        twin = None
+        for g in out:
+            gap = max(f.line - g.end_line, g.line - f.end_line, 0)
+            theirs = _subject(g)
+            shared = len(words & theirs) / max(1, min(len(words), len(theirs)))
+            same_kind = kind == category(g)
+            if same_kind and kind != "other" and kind in OWN_KINDS and gap <= 40 and (gap <= 3 or owner(f) is not None and owner(f) == owner(g)) and shared >= 0.2 \
+                    or gap <= 8 and shared >= (0.35 if same_kind else 0.5):
+                twin = g
+                break
+        if twin is None:
+            out.append(f)
+            continue
+        if 0 < abs(f.line - twin.line) <= 6 and (kind in OWN_KINDS or not (twin.fix.strip() or f.fix.strip())):
+            twin.fix = ""                              # it replaced other lines than the remark now covers
+            twin.line, twin.end_line = min(f.line, twin.line), max(f.end_line, twin.end_line)      # one remark on the lines of both
+        elif f.line != twin.line:
+            note = f"also reported by {f.agent} at line {f.line}"
+            twin.evidence = f"{twin.evidence}; {note}" if twin.evidence else note
+        if not twin.fix.strip() and f.fix.strip() and (f.line, f.end_line) == (twin.line, twin.end_line):
+            twin.fix = f.fix
+    return out
 
 
 def dedupe(findings: list[Finding]) -> list[Finding]:
@@ -477,8 +633,8 @@ def protect(kept: list[Finding], static: list[Finding], tests: list[TestResult],
 
 
 # words in a finding title that name a concrete input case a generated test can exercise
-CASE_WORDS = {"empty", "none", "null", "negative", "zero", "duplicate", "duplicates", "tie", "ties", "overflow",
-              "unicode", "whitespace", "missing"}
+CASE_WORDS = {"empty", "none", "null", "negative", "zero", "tie", "ties", "overflow",
+              "unicode", "whitespace"}
 AI_ONLY = ("Static:", "Quality:", "Test runner")
 
 

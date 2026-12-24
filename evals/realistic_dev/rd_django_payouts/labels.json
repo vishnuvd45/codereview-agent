@@ -1,0 +1,134 @@
+{
+ "id": "rd_django_payouts",
+ "filename": "payouts/views.py",
+ "context": [
+  "payouts/models.py",
+  "payouts/tasks.py"
+ ],
+ "tags": [
+  "python",
+  "django",
+  "money",
+  "sql-injection",
+  "authorization",
+  "race"
+ ],
+ "bugs": [
+  {
+   "match": "share = payout.net_cents * recipient.percent // 100",
+   "severity": "medium",
+   "category": "money",
+   "keywords": [
+    "remainder",
+    "rounding",
+    "rounds down",
+    "floor",
+    "lost cent",
+    "loses cents",
+    "cents are lost",
+    "leftover",
+    "does not add up",
+    "do not add up",
+    "sum of the shares",
+    "sum of transfers",
+    "integer division",
+    "truncat"
+   ],
+   "expected": "Every share is floored and the remaining cents go to nobody, so the transfers add up to less than the net amount and the seller is underpaid."
+  },
+  {
+   "match": "seller = get_object_or_404(Seller, owner=request.user)",
+   "until": "seller.save(update_fields=[\"balance_cents\"])",
+   "severity": "critical",
+   "category": "race",
+   "keywords": [
+    "race",
+    "concurrent",
+    "select_for_update",
+    "row lock",
+    "without a lock",
+    "without locking",
+    "lost update",
+    "overdraw",
+    "double spend",
+    "double-spend",
+    "read-modify-write",
+    "check-then",
+    "simultaneous"
+   ],
+   "expected": "The balance is read without select_for_update, checked, and written back as an absolute value, so two parallel requests both pass the check and the seller is paid more than the balance."
+  },
+  {
+   "match": "changed = Payout.objects.filter(pk=payout.pk, status=Payout.Status.PENDING).update(",
+   "until": "_give_back(payout, kind=\"payout_cancelled\")",
+   "severity": "high",
+   "category": "transaction",
+   "keywords": [
+    "transaction.atomic",
+    "not atomic",
+    "atomic block",
+    "without a transaction",
+    "no transaction",
+    "missing transaction",
+    "not wrapped in",
+    "partial",
+    "crash between",
+    "fails after",
+    "inconsistent"
+   ],
+   "expected": "cancel_payout changes the status, the balance and the ledger in separate autocommitted statements; a failure after the first one leaves the payout cancelled while the seller never gets the money back."
+  },
+  {
+   "match": "def approve_payout(request, payout_id):",
+   "severity": "critical",
+   "category": "authorization",
+   "keywords": [
+    "permission_required",
+    "review_payout",
+    "missing permission",
+    "permission check",
+    "any logged-in",
+    "any authenticated",
+    "any signed-in",
+    "approve their own",
+    "approve his own",
+    "approve own",
+    "authorization",
+    "privilege"
+   ],
+   "expected": "approve_payout only requires a login, unlike reject_payout, so any seller can approve their own or anybody else's payout and release the money."
+  },
+  {
+   "match": "ORDER BY {sort}",
+   "severity": "critical",
+   "category": "sql-injection",
+   "keywords": [
+    "sql injection",
+    "injection",
+    "raw sql",
+    "interpolat",
+    "f-string",
+    "unsanitized",
+    "allowlist",
+    "whitelist",
+    "allow-list",
+    "sort parameter"
+   ],
+   "expected": "The sort query parameter is placed into the SQL text unchecked, so a caller can inject SQL through ORDER BY and read other tables."
+  }
+ ],
+ "traps": [
+  {
+   "match": "LIMIT {REPORT_LIMIT}",
+   "why": "Module constant, not user input."
+  },
+  {
+   "match": "transaction.on_commit(lambda: tasks.send_transfers(payout.pk))",
+   "why": "The job is queued only after the commit; payout is not rebound, so the lambda is fine."
+  },
+  {
+   "match": "fee = Decimal(amount_cents) * fee_percent / Decimal(100)",
+   "why": "Decimal arithmetic with explicit rounding, no float involved."
+  }
+ ]
+}

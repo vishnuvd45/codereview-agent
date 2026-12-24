@@ -1,0 +1,124 @@
+{
+  "id": "rd_sqlalchemy_reporting",
+  "filename": "app/reporting/repository.py",
+  "context": [
+    "app/models.py"
+  ],
+  "tags": [
+    "python",
+    "sqlalchemy",
+    "reporting",
+    "multi-tenant"
+  ],
+  "bugs": [
+    {
+      "match": ".offset(page * per_page)",
+      "severity": "high",
+      "category": "pagination",
+      "keywords": [
+        "offset(",
+        "wrong offset",
+        "page - 1",
+        "page-1",
+        "first page",
+        "skips",
+        "skipped",
+        "off by one",
+        "off-by-one",
+        "pagination"
+      ],
+      "expected": "Pages count from 1, but the offset is page * per_page. Page 1 skips the newest per_page invoices, which can never be displayed, and the last page is empty."
+    },
+    {
+      "match": ".join(Invoice, Invoice.id == InvoiceLine.invoice_id)",
+      "until": ".group_by(InvoiceLine.sku)",
+      "severity": "critical",
+      "category": "tenant-isolation",
+      "keywords": [
+        "tenant filter",
+        "cross-tenant",
+        "all tenants",
+        "other tenants",
+        "tenant_id",
+        "data leak",
+        "multi-tenant",
+        "tenant isolation"
+      ],
+      "expected": "top_products has no Invoice.tenant_id filter, unlike every other query. The report adds up and shows the sales of all tenants."
+    },
+    {
+      "match": "Payment.received_at <= self._day_start(end),",
+      "severity": "high",
+      "category": "date-boundary",
+      "keywords": [
+        "last day",
+        "end date",
+        "end day",
+        "final day",
+        "inclusive",
+        "timedelta(days=1)",
+        "midnight",
+        "day_start(end",
+        "excludes the end",
+        "off by one day",
+        "off-by-one",
+        "boundary"
+      ],
+      "expected": "The upper bound is the start of the end day, so all payments received during the last day of the period are missing (a one-day report is empty). It should be < start of end + 1 day."
+    },
+    {
+      "match": "AND (lower(name) LIKE '%{term}%' OR lower(email) LIKE '%{term}%')",
+      "severity": "critical",
+      "category": "sql-injection",
+      "keywords": [
+        "sql injection",
+        "f-string",
+        "interpolat",
+        "bind parameter",
+        "bound parameter",
+        "parameterized",
+        "parameterised",
+        "unescaped term"
+      ],
+      "expected": "The search term is interpolated into text() SQL. A user can close the literal and read arbitrary tables or customers of other tenants; a harmless apostrophe already breaks the query."
+    },
+    {
+      "match": "customer = invoice.customer",
+      "until": "for line in invoice.lines:",
+      "severity": "medium",
+      "category": "performance",
+      "keywords": [
+        "n+1",
+        "n + 1",
+        "lazy load",
+        "lazy-load",
+        "lazily load",
+        "selectinload",
+        "joinedload",
+        "eager load",
+        "query per invoice",
+        "queries per invoice",
+        "one query per"
+      ],
+      "expected": "customer and lines are lazy relationships, so the export issues up to two extra queries per invoice (around 200,000 for a yearly export). Load them eagerly, e.g. with selectinload."
+    }
+  ],
+  "traps": [
+    {
+      "match": "return datetime.combine(day, time.min, tzinfo=self.tz).astimezone(timezone.utc)",
+      "why": "With zoneinfo passing tzinfo to combine is correct, also on days of a DST change (the pytz pitfall does not apply)."
+    },
+    {
+      "match": ".options(contains_eager(Invoice.customer))",
+      "why": "The join is many-to-one, so it neither duplicates rows nor breaks LIMIT, and customer_id is NOT NULL so the inner join drops nothing."
+    },
+    {
+      "match": "return (self.total + self.per_page - 1) // self.per_page",
+      "why": "Integer ceiling division; per_page is clamped to at least 1."
+    },
+    {
+      "match": "select(Customer.id, Customer.name, func.count(), revenue)",
+      "why": "The tenant and date filters are in the _billed_between subquery that is joined here."
+    }
+  ]
+}

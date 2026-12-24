@@ -1,0 +1,146 @@
+{
+  "id": "rd_sqlalchemy_reporting",
+  "filename": "app/reporting/repository.py",
+  "split": "dev",
+  "suite": "realistic-dev",
+  "tags": [
+    "realistic-dev",
+    "python",
+    "sqlalchemy",
+    "reporting",
+    "multi-tenant"
+  ],
+  "code": "\"\"\"Read-only queries behind the reporting screens and the accounting export.\n\nA repository is created per request for one tenant. Date parameters are calendar\ndays in the time zone of that tenant and both ends are inclusive, because that is\nwhat the date picker sends. Timestamps are stored in UTC.\n\"\"\"\nfrom __future__ import annotations\n\nfrom collections.abc import Iterator\nfrom dataclasses import dataclass\nfrom datetime import date, datetime, time, timedelta, timezone\nfrom zoneinfo import ZoneInfo\n\nfrom sqlalchemy import Select, and_, case, func, select, text\nfrom sqlalchemy.orm import Session, contains_eager\n\nfrom app.models import Customer, Invoice, InvoiceLine, Payment, Tenant\n\nMAX_PAGE_SIZE = 200\nSEARCH_LIMIT = 20\n\n# Drafts are not issued yet and void invoices were cancelled.\nBILLED = (\"open\", \"paid\")\n\n\nclass TenantNotFound(LookupError):\n    \"\"\"The tenant of the request does not exist.\"\"\"\n\n\n@dataclass(frozen=True)\nclass Page:\n    items: list[Invoice]\n    total: int\n    page: int\n    per_page: int\n\n    @property\n    def pages(self) -> int:\n        return (self.total + self.per_page - 1) // self.per_page\n\n\n@dataclass(frozen=True)\nclass CustomerRevenue:\n    customer_id: int\n    name: str\n    invoices: int\n    revenue_cents: int\n\n\n@dataclass(frozen=True)\nclass ProductSales:\n    sku: str\n    quantity: int\n    amount_cents: int\n\n\n@dataclass(frozen=True)\nclass CustomerMatch:\n    id: int\n    name: str\n    email: str\n\n\n@dataclass(frozen=True)\nclass Aging:\n    \"\"\"Open invoice amounts by days past the due date, in cents.\"\"\"\n\n    current: int\n    days_1_30: int\n    days_31_60: int\n    days_over_60: int\n\n\n@dataclass(frozen=True)\nclass ExportRow:\n    invoice_number: str\n    customer_name: str\n    customer_email: str\n    issued_on: date\n    sku: str\n    quantity: int\n    amount_cents: int\n\n\nclass ReportingRepository:\n    \"\"\"Reporting queries of a single tenant.\"\"\"\n\n    def __init__(self, session: Session, tenant_id: int) -> None:\n        tenant = session.get(Tenant, tenant_id)\n        if tenant is None:\n            raise TenantNotFound(tenant_id)\n        self.session = session\n        self.tenant_id = tenant.id\n        self.tz = ZoneInfo(tenant.timezone)\n\n    # -- helpers -----------------------------------------------------------\n\n    def _day_start(self, day: date) -> datetime:\n        \"\"\"UTC instant at which a calendar day of the tenant begins.\"\"\"\n        return datetime.combine(day, time.min, tzinfo=self.tz).astimezone(timezone.utc)\n\n    def _billed_between(self, start: date, end: date) -> Select:\n        \"\"\"Billed invoices that were issued from start to end.\"\"\"\n        return select(Invoice).where(\n            Invoice.tenant_id == self.tenant_id,\n            Invoice.status.in_(BILLED),\n            Invoice.issued_at >= self._day_start(start),\n            Invoice.issued_at < self._day_start(end + timedelta(days=1)),\n        )\n\n    # -- screens -----------------------------------------------------------\n\n    def invoices_page(self, *, status: str | None = None, page: int = 1, per_page: int = 50) -> Page:\n        \"\"\"One page of the invoice list, newest first. Pages count from 1.\"\"\"\n        if page < 1:\n            raise ValueError(\"page starts at 1\")\n        per_page = max(1, min(per_page, MAX_PAGE_SIZE))\n\n        conditions = [Invoice.tenant_id == self.tenant_id]\n        if status is not None:\n            conditions.append(Invoice.status == status)\n\n        total = self.session.scalar(\n            select(func.count()).select_from(Invoice).where(*conditions)\n        )\n        items = self.session.scalars(\n            select(Invoice)\n            .join(Invoice.customer)\n            .options(contains_eager(Invoice.customer))\n            .where(*conditions)\n            .order_by(Invoice.issued_at.desc(), Invoice.id.desc())\n            .limit(per_page)\n            .offset(page * per_page)\n        ).all()\n        return Page(items=list(items), total=total or 0, page=page, per_page=per_page)\n\n    def revenue_by_customer(self, start: date, end: date, limit: int = 10) -> list[CustomerRevenue]:\n        \"\"\"Customers with the highest billed amount in the period.\"\"\"\n        billed = self._billed_between(start, end).subquery()\n        revenue = func.sum(billed.c.total_cents)\n        rows = self.session.execute(\n            select(Customer.id, Customer.name, func.count(), revenue)\n            .join(billed, billed.c.customer_id == Customer.id)\n            .group_by(Customer.id, Customer.name)\n            .order_by(revenue.desc(), Customer.id)\n            .limit(limit)\n        )\n        return [\n            CustomerRevenue(customer_id=cid, name=name, invoices=count, revenue_cents=int(cents))\n            for cid, name, count, cents in rows\n        ]\n\n    def top_products(self, start: date, end: date, limit: int = 10) -> list[ProductSales]:\n        \"\"\"Best selling products of the period by amount.\"\"\"\n        amount = func.sum(InvoiceLine.amount_cents)\n        rows = self.session.execute(\n            select(InvoiceLine.sku, func.sum(InvoiceLine.quantity), amount)\n            .join(Invoice, Invoice.id == InvoiceLine.invoice_id)\n            .where(\n                Invoice.status.in_(BILLED),\n                Invoice.issued_at >= self._day_start(start),\n                Invoice.issued_at < self._day_start(end + timedelta(days=1)),\n            )\n            .group_by(InvoiceLine.sku)\n            .order_by(amount.desc(), InvoiceLine.sku)\n            .limit(limit)\n        )\n        return [\n            ProductSales(sku=sku, quantity=int(quantity), amount_cents=int(cents))\n            for sku, quantity, cents in rows\n        ]\n\n    def payments_by_method(self, start: date, end: date) -> dict[str, int]:\n        \"\"\"Net amount received per payment method, refunds deducted.\"\"\"\n        rows = self.session.execute(\n            select(Payment.method, func.sum(Payment.amount_cents))\n            .where(\n                Payment.tenant_id == self.tenant_id,\n                Payment.received_at >= self._day_start(start),\n                Payment.received_at <= self._day_start(end),\n            )\n            .group_by(Payment.method)\n            .order_by(Payment.method)\n        )\n        return {method: int(cents) for method, cents in rows}\n\n    def aging(self, today: date) -> Aging:\n        \"\"\"Unpaid amounts by age. An invoice is not overdue on its due date.\n\n        Payments always settle an invoice in full, so the total of an open\n        invoice is also the amount that is still due.\n        \"\"\"\n\n        def bucket(condition):\n            return func.coalesce(func.sum(case((condition, Invoice.total_cents), else_=0)), 0)\n\n        month_ago = today - timedelta(days=30)\n        two_months_ago = today - timedelta(days=60)\n        row = self.session.execute(\n            select(\n                bucket(Invoice.due_on >= today),\n                bucket(and_(Invoice.due_on < today, Invoice.due_on >= month_ago)),\n                bucket(and_(Invoice.due_on < month_ago, Invoice.due_on >= two_months_ago)),\n                bucket(Invoice.due_on < two_months_ago),\n            ).where(Invoice.tenant_id == self.tenant_id, Invoice.status == \"open\")\n        ).one()\n        return Aging(*(int(value) for value in row))\n\n    def search_customers(self, term: str) -> list[CustomerMatch]:\n        \"\"\"Customers whose name or email contains the term, for the filter box.\"\"\"\n        term = term.strip().lower()\n        if len(term) < 2:\n            return []\n        rows = self.session.execute(\n            text(\n                f\"\"\"\n                SELECT id, name, email\n                  FROM customers\n                 WHERE tenant_id = :tenant_id\n                   AND (lower(name) LIKE '%{term}%' OR lower(email) LIKE '%{term}%')\n                 ORDER BY name, id\n                 LIMIT :limit\n                \"\"\"\n            ),\n            {\"tenant_id\": self.tenant_id, \"limit\": SEARCH_LIMIT},\n        )\n        return [CustomerMatch(id=row.id, name=row.name, email=row.email) for row in rows]\n\n    # -- export ------------------------------------------------------------\n\n    def export_rows(self, start: date, end: date) -> Iterator[ExportRow]:\n        \"\"\"One row per invoice line for the accounting system.\n\n        A yearly export of a large tenant has around 100,000 invoices.\n        \"\"\"\n        invoices = self.session.scalars(\n            self._billed_between(start, end)\n            .order_by(Invoice.issued_at, Invoice.id)\n            .execution_options(yield_per=500)\n        )\n        for invoice in invoices:\n            customer = invoice.customer\n            issued_on = invoice.issued_at.astimezone(self.tz).date()\n            for line in invoice.lines:\n                yield ExportRow(\n                    invoice_number=invoice.number,\n                    customer_name=customer.name,\n                    customer_email=customer.email,\n                    issued_on=issued_on,\n                    sku=line.sku,\n                    quantity=line.quantity,\n                    amount_cents=line.amount_cents,\n                )\n",
+  "context_files": {
+    "app/models.py": "\"\"\"ORM models of the billing schema.\"\"\"\nfrom __future__ import annotations\n\nfrom datetime import date, datetime\n\nfrom sqlalchemy import BigInteger, Date, DateTime, ForeignKey, String\nfrom sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship\n\n\nclass Base(DeclarativeBase):\n    pass\n\n\nclass Tenant(Base):\n    __tablename__ = \"tenants\"\n\n    id: Mapped[int] = mapped_column(primary_key=True)\n    name: Mapped[str] = mapped_column(String(120))\n    timezone: Mapped[str] = mapped_column(String(64), default=\"UTC\")\n\n\nclass Customer(Base):\n    __tablename__ = \"customers\"\n\n    id: Mapped[int] = mapped_column(primary_key=True)\n    tenant_id: Mapped[int] = mapped_column(ForeignKey(\"tenants.id\"), index=True)\n    name: Mapped[str] = mapped_column(String(200))\n    email: Mapped[str] = mapped_column(String(254))\n\n\nclass Invoice(Base):\n    __tablename__ = \"invoices\"\n\n    id: Mapped[int] = mapped_column(primary_key=True)\n    tenant_id: Mapped[int] = mapped_column(ForeignKey(\"tenants.id\"), index=True)\n    customer_id: Mapped[int] = mapped_column(ForeignKey(\"customers.id\"), index=True)\n    number: Mapped[str] = mapped_column(String(32))\n    status: Mapped[str] = mapped_column(String(16))  # draft, open, paid, void\n    issued_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)\n    due_on: Mapped[date] = mapped_column(Date)\n    total_cents: Mapped[int] = mapped_column(BigInteger)\n\n    customer: Mapped[Customer] = relationship()\n    lines: Mapped[list[InvoiceLine]] = relationship(order_by=\"InvoiceLine.id\")\n\n\nclass InvoiceLine(Base):\n    __tablename__ = \"invoice_lines\"\n\n    id: Mapped[int] = mapped_column(primary_key=True)\n    invoice_id: Mapped[int] = mapped_column(ForeignKey(\"invoices.id\"), index=True)\n    sku: Mapped[str] = mapped_column(String(40))\n    description: Mapped[str] = mapped_column(String(200))\n    quantity: Mapped[int]\n    amount_cents: Mapped[int] = mapped_column(BigInteger)\n\n\nclass Payment(Base):\n    \"\"\"Money received for an invoice. Refunds are rows with a negative amount.\"\"\"\n\n    __tablename__ = \"payments\"\n\n    id: Mapped[int] = mapped_column(primary_key=True)\n    tenant_id: Mapped[int] = mapped_column(ForeignKey(\"tenants.id\"), index=True)\n    invoice_id: Mapped[int] = mapped_column(ForeignKey(\"invoices.id\"), index=True)\n    method: Mapped[str] = mapped_column(String(16))  # card, transfer, cash\n    amount_cents: Mapped[int] = mapped_column(BigInteger)\n    received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)\n"
+  },
+  "bugs": [
+    {
+      "match": ".offset(page * per_page)",
+      "severity": "high",
+      "category": "pagination",
+      "keywords": [
+        "offset(",
+        "wrong offset",
+        "page - 1",
+        "page-1",
+        "first page",
+        "skips",
+        "skipped",
+        "off by one",
+        "off-by-one",
+        "pagination"
+      ],
+      "expected": "Pages count from 1, but the offset is page * per_page. Page 1 skips the newest per_page invoices, which can never be displayed, and the last page is empty.",
+      "line": 133,
+      "end_line": 133
+    },
+    {
+      "match": ".join(Invoice, Invoice.id == InvoiceLine.invoice_id)",
+      "until": ".group_by(InvoiceLine.sku)",
+      "severity": "critical",
+      "category": "tenant-isolation",
+      "keywords": [
+        "tenant filter",
+        "cross-tenant",
+        "all tenants",
+        "other tenants",
+        "tenant_id",
+        "data leak",
+        "multi-tenant",
+        "tenant isolation"
+      ],
+      "expected": "top_products has no Invoice.tenant_id filter, unlike every other query. The report adds up and shows the sales of all tenants.",
+      "line": 158,
+      "end_line": 164
+    },
+    {
+      "match": "Payment.received_at <= self._day_start(end),",
+      "severity": "high",
+      "category": "date-boundary",
+      "keywords": [
+        "last day",
+        "end date",
+        "end day",
+        "final day",
+        "inclusive",
+        "timedelta(days=1)",
+        "midnight",
+        "day_start(end",
+        "excludes the end",
+        "off by one day",
+        "off-by-one",
+        "boundary"
+      ],
+      "expected": "The upper bound is the start of the end day, so all payments received during the last day of the period are missing (a one-day report is empty). It should be < start of end + 1 day.",
+      "line": 180,
+      "end_line": 180
+    },
+    {
+      "match": "AND (lower(name) LIKE '%{term}%' OR lower(email) LIKE '%{term}%')",
+      "severity": "critical",
+      "category": "sql-injection",
+      "keywords": [
+        "sql injection",
+        "f-string",
+        "interpolat",
+        "bind parameter",
+        "bound parameter",
+        "parameterized",
+        "parameterised",
+        "unescaped term"
+      ],
+      "expected": "The search term is interpolated into text() SQL. A user can close the literal and read arbitrary tables or customers of other tenants; a harmless apostrophe already breaks the query.",
+      "line": 220,
+      "end_line": 220
+    },
+    {
+      "match": "customer = invoice.customer",
+      "until": "for line in invoice.lines:",
+      "severity": "medium",
+      "category": "performance",
+      "keywords": [
+        "n+1",
+        "n + 1",
+        "lazy load",
+        "lazy-load",
+        "lazily load",
+        "selectinload",
+        "joinedload",
+        "eager load",
+        "query per invoice",
+        "queries per invoice",
+        "one query per"
+      ],
+      "expected": "customer and lines are lazy relationships, so the export issues up to two extra queries per invoice (around 200,000 for a yearly export). Load them eagerly, e.g. with selectinload.",
+      "line": 242,
+      "end_line": 244
+    }
+  ],
+  "traps": [
+    {
+      "match": "return datetime.combine(day, time.min, tzinfo=self.tz).astimezone(timezone.utc)",
+      "why": "With zoneinfo passing tzinfo to combine is correct, also on days of a DST change (the pytz pitfall does not apply).",
+      "line": 100,
+      "end_line": 100
+    },
+    {
+      "match": ".options(contains_eager(Invoice.customer))",
+      "why": "The join is many-to-one, so it neither duplicates rows nor breaks LIMIT, and customer_id is NOT NULL so the inner join drops nothing.",
+      "line": 129,
+      "end_line": 129
+    },
+    {
+      "match": "return (self.total + self.per_page - 1) // self.per_page",
+      "why": "Integer ceiling division; per_page is clamped to at least 1.",
+      "line": 39,
+      "end_line": 39
+    },
+    {
+      "match": "select(Customer.id, Customer.name, func.count(), revenue)",
+      "why": "The tenant and date filters are in the _billed_between subquery that is joined here.",
+      "line": 142,
+      "end_line": 142
+    }
+  ]
+}

@@ -1,0 +1,113 @@
+{
+ "id": "rd_flask_sso",
+ "filename": "app/auth/sso.py",
+ "context": [
+  "app/auth/store.py",
+  "app/auth/mail.py",
+  "app/extensions.py"
+ ],
+ "tags": [
+  "python",
+  "flask",
+  "oauth",
+  "session",
+  "open-redirect",
+  "logging"
+ ],
+ "bugs": [
+  {
+   "match": "session.pop(\"oauth_state\", None)",
+   "severity": "critical",
+   "category": "csrf",
+   "keywords": [
+    "login csrf",
+    "csrf",
+    "oauth state",
+    "state parameter",
+    "state is never",
+    "state is not",
+    "state value",
+    "never compared",
+    "not compared",
+    "not verified against",
+    "oauth_state",
+    "forged callback"
+   ],
+   "expected": "The state from the callback is only required to be present and never compared with the one in the session, so an attacker can make a victim finish a sign-in with the attacker's code (login CSRF)."
+  },
+  {
+   "match": "if target and target.startswith(\"/\"):",
+   "until": "return target",
+   "severity": "medium",
+   "category": "open-redirect",
+   "keywords": [
+    "open redirect",
+    "//evil",
+    "protocol-relative",
+    "scheme-relative",
+    "double slash",
+    "starts with //",
+    "external site",
+    "external domain",
+    "netloc",
+    "phishing"
+   ],
+   "expected": "A target such as //evil.example or /\\evil.example starts with a slash but leads to another host, so the login page can be used as an open redirect."
+  },
+  {
+   "match": "current_app.logger.info(\"sso token response: %s\", payload)",
+   "severity": "high",
+   "category": "secret-logging",
+   "keywords": [
+    "access token",
+    "tokens in log",
+    "logs the token",
+    "logging the token",
+    "token response",
+    "secret",
+    "credential",
+    "sensitive",
+    "plaintext log",
+    "written to the log",
+    "leaks"
+   ],
+   "expected": "The whole token response, with access, refresh and id token, is written to the log, so everybody with log access can act as the user."
+  },
+  {
+   "match": "if link is None or link.used_at is not None:",
+   "severity": "high",
+   "category": "token-expiry",
+   "keywords": [
+    "expires_at",
+    "expire",
+    "expiry",
+    "expiration",
+    "never expires",
+    "15 minutes",
+    "link_lifetime",
+    "lifetime",
+    "old link",
+    "stale link"
+   ],
+   "expected": "use_link never checks link.expires_at, so an unused login link from an old mail signs in for ever although it is meant to live 15 minutes."
+  }
+ ],
+ "traps": [
+  {
+   "match": "@csrf.exempt",
+   "why": "Server-to-server call that is authenticated by a bearer secret; there is no browser session to protect."
+  },
+  {
+   "match": "return hashlib.sha256(token.encode(\"utf-8\")).hexdigest()",
+   "why": "A 256-bit random token needs no salted or slow hash."
+  },
+  {
+   "match": "if not store.mark_link_used(link.id):",
+   "why": "Conditional update, so two parallel requests cannot both use the link."
+  },
+  {
+   "match": "if not hmac.compare_digest(received.encode(\"utf-8\"), expected.encode(\"utf-8\")):",
+   "why": "Constant-time comparison on bytes."
+  }
+ ]
+}

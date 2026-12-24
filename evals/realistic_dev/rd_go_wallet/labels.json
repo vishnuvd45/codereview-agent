@@ -1,0 +1,134 @@
+{
+  "id": "rd_go_wallet",
+  "filename": "internal/wallet/handlers.go",
+  "context": [
+    "internal/auth/auth.go"
+  ],
+  "tags": [
+    "go",
+    "net/http",
+    "database/sql",
+    "postgres"
+  ],
+  "bugs": [
+    {
+      "match": "SELECT f.owner_id, f.currency, f.balance_cents, f.frozen, t.currency",
+      "until": "case from.BalanceCents < req.AmountCents:",
+      "severity": "critical",
+      "category": "race",
+      "keywords": [
+        "for update",
+        "row lock",
+        "lock the row",
+        "without locking",
+        "without a lock",
+        "double spend",
+        "double-spend",
+        "overdraw",
+        "negative balance",
+        "concurrent transfer",
+        "lost update",
+        "toctou",
+        "stale balance"
+      ],
+      "expected": "The balance is read without FOR UPDATE (default READ COMMITTED), then checked and debited later. Two concurrent transfers with different references both pass the check and drive the wallet negative."
+    },
+    {
+      "match": "\ttx.Commit()",
+      "severity": "high",
+      "category": "error-handling",
+      "keywords": [
+        "commit error",
+        "tx.commit",
+        "commit()",
+        "commit fail",
+        "commit result",
+        "ignored commit",
+        "unchecked commit",
+        "error from commit",
+        "error of commit",
+        "commit is ignored",
+        "commit is not checked"
+      ],
+      "expected": "The error of tx.Commit is ignored. If the commit fails (connection lost, context cancelled) the money was not moved but the client receives 201 with a transfer id."
+    },
+    {
+      "match": "UPDATE wallets SET frozen = TRUE WHERE id = $1",
+      "severity": "high",
+      "category": "authorization",
+      "keywords": [
+        "ownership",
+        "owner check",
+        "owner_id",
+        "not the owner",
+        "authorization",
+        "authorisation",
+        "idor",
+        "any user",
+        "any authenticated user",
+        "another user",
+        "other users",
+        "someone else",
+        "belongs to"
+      ],
+      "expected": "handleFreeze never checks that the wallet belongs to the caller; any authenticated user can freeze any wallet by id, and only support can undo it."
+    },
+    {
+      "match": "from, okFrom := s.rates[wallet.Currency]",
+      "until": "to, okTo := s.rates[target]",
+      "severity": "high",
+      "category": "concurrency",
+      "keywords": [
+        "data race",
+        "race condition on rates",
+        "concurrent map",
+        "map read",
+        "without the lock",
+        "without lock",
+        "without holding",
+        "rlock",
+        "s.mu",
+        "mutex",
+        "unsynchronized",
+        "unsynchronised"
+      ],
+      "expected": "s.rates is read without s.mu while refreshRates writes the same map in another goroutine. Go aborts the whole process with \"concurrent map read and map write\"."
+    },
+    {
+      "match": "`SELECT code, usd_per_unit FROM currency_rates`",
+      "until": "return fmt.Errorf(\"implausible rate",
+      "severity": "medium",
+      "category": "resource-leak",
+      "keywords": [
+        "rows.close",
+        "rows are not closed",
+        "rows not closed",
+        "never closed",
+        "not closed",
+        "close the rows",
+        "connection leak",
+        "leaks a connection",
+        "leaks the connection",
+        "leaked connection",
+        "pool exhaustion",
+        "exhaust the pool",
+        "resource leak"
+      ],
+      "expected": "rows is never closed. When a row is implausible or Scan fails the function returns early and keeps the connection; with a zero rate in the table one connection leaks every 30 seconds until the pool is exhausted."
+    }
+  ],
+  "traps": [
+    {
+      "match": "defer tx.Rollback()",
+      "why": "After a successful commit Rollback is a no-op that returns sql.ErrTxDone; this is the usual idiom."
+    },
+    {
+      "match": "if legs[1].walletID < legs[0].walletID {",
+      "why": "Swapping the two updates into id order is deliberate and prevents deadlocks; the deltas move along with the ids."
+    },
+    {
+      "match": "ORDER BY id DESC LIMIT $3`, wallet.ID, before, pageSize)",
+      "why": "Keyset pagination with bound parameters; ownership was checked by ownWallet and rows is closed by defer."
+    }
+  ]
+}

@@ -1,0 +1,128 @@
+{
+  "id": "rd_java_reports",
+  "filename": "src/main/java/com/acme/reports/web/ReportController.java",
+  "context": [
+    "src/main/java/com/acme/reports/security/AuthenticatedUser.java",
+    "src/main/java/com/acme/reports/security/SecurityConfig.java"
+  ],
+  "tags": [
+    "java",
+    "spring",
+    "jdbc",
+    "security"
+  ],
+  "bugs": [
+    {
+      "match": "\" ORDER BY \" + sort + \" \" + direction",
+      "severity": "critical",
+      "category": "sql-injection",
+      "keywords": [
+        "sql injection",
+        "injection via sort",
+        "order by",
+        "sort parameter",
+        "concatenat",
+        "allowlist",
+        "whitelist",
+        "allow-list",
+        "unvalidated sort",
+        "untrusted sort"
+      ],
+      "expected": "The request parameter sort is concatenated into ORDER BY without an allow-list. A viewer can inject expressions or subqueries and read data of other workspaces."
+    },
+    {
+      "match": "Path path = workspaceDirectory(user).resolve(file);",
+      "severity": "critical",
+      "category": "path-traversal",
+      "keywords": [
+        "path traversal",
+        "directory traversal",
+        "../",
+        "normalize",
+        "startswith",
+        "arbitrary file",
+        "outside the export",
+        "outside the workspace",
+        "absolute path",
+        "escape the directory"
+      ],
+      "expected": "file comes from the client and is resolved without normalising or checking that it stays inside the workspace directory. \"../2/x.csv\" or an absolute path returns exports of other tenants or any readable file."
+    },
+    {
+      "match": "DocumentBuilderFactory factory = DocumentBuilderFactory.newInstance();",
+      "until": "return builder.parse(in);",
+      "severity": "high",
+      "category": "xxe",
+      "keywords": [
+        "xxe",
+        "external entit",
+        "doctype",
+        "disallow-doctype-decl",
+        "secure processing",
+        "secure_processing",
+        "entity expansion",
+        "billion laughs",
+        "dtd"
+      ],
+      "expected": "The XML parser runs with default settings, so an uploaded file can declare external entities and read local files or reach internal URLs (XXE)."
+    },
+    {
+      "match": "@DeleteMapping(\"/{id}\")",
+      "until": "public void delete(",
+      "severity": "high",
+      "category": "authorization",
+      "keywords": [
+        "preauthorize",
+        "missing authorization",
+        "missing authorisation",
+        "missing role",
+        "role check",
+        "no role",
+        "hasrole",
+        "any authenticated",
+        "viewer can delete",
+        "viewers can delete",
+        "permission check",
+        "access control"
+      ],
+      "expected": "delete is the only endpoint without @PreAuthorize. SecurityConfig only demands authentication, so a read-only viewer can delete reports of the workspace."
+    },
+    {
+      "match": "private final List<String> importWarnings = new ArrayList<>();",
+      "severity": "high",
+      "category": "concurrency",
+      "keywords": [
+        "importwarnings",
+        "shared mutable",
+        "shared state",
+        "singleton",
+        "thread-safe",
+        "thread safe",
+        "threadsafe",
+        "concurrent import",
+        "concurrent request",
+        "race condition",
+        "instance field"
+      ],
+      "expected": "The controller is a singleton, so concurrent imports share this ArrayList: warnings are lost or shown to users of another workspace, and the list can throw ConcurrentModificationException."
+    }
+  ],
+  "traps": [
+    {
+      "match": "\" WHERE workspace_id = ? AND LOWER(title) LIKE ? ESCAPE '!'\"",
+      "why": "The search text is bound as a parameter and containsPattern escapes the LIKE wildcards."
+    },
+    {
+      "match": "jdbc.update(\"DELETE FROM report_rows WHERE report_id = ?\", id);",
+      "why": "requireReport has already checked that the report belongs to the workspace, and the method is transactional."
+    },
+    {
+      "match": "directory.resolve(fileName), StandardCharsets.UTF_8)",
+      "why": "The file name is generated from a numeric id and a random UUID, so the client cannot influence the path."
+    },
+    {
+      "match": "String text = \"=+-@\\t\\r\".indexOf(value.charAt(0)) >= 0",
+      "why": "Prefixing the apostrophe is deliberate protection against CSV formula injection."
+    }
+  ]
+}

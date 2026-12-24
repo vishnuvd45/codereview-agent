@@ -1,0 +1,121 @@
+{
+ "id": "rd_celery_imports",
+ "filename": "app/tasks/imports.py",
+ "context": [
+  "app/db.py",
+  "app/storage.py",
+  "app/mailer.py",
+  "app/config.py"
+ ],
+ "tags": [
+  "python",
+  "celery",
+  "psycopg2",
+  "path-traversal",
+  "resource-leak",
+  "idempotency"
+ ],
+ "bugs": [
+  {
+   "match": "path = os.path.join(target_dir, info.filename)",
+   "until": "shutil.copyfileobj(source, target)",
+   "severity": "critical",
+   "category": "path-traversal",
+   "keywords": [
+    "zip slip",
+    "zip-slip",
+    "path traversal",
+    "directory traversal",
+    "../",
+    "outside target_dir",
+    "outside the target",
+    "outside of the target",
+    "absolute path",
+    "arbitrary file",
+    "escape the target",
+    "member name"
+   ],
+   "expected": "Member names are joined to the target directory unchecked, so an archive with ../ or absolute names writes files anywhere the worker can write."
+  },
+  {
+   "match": "mailer.send_welcome(email, name)",
+   "severity": "high",
+   "category": "idempotency",
+   "keywords": [
+    "retry",
+    "retries",
+    "retried",
+    "duplicate email",
+    "duplicate welcome",
+    "duplicate mail",
+    "sent again",
+    "send again",
+    "resend",
+    "re-send",
+    "idempoten",
+    "before the commit",
+    "rolled back",
+    "rollback"
+   ],
+   "expected": "Welcome mails go out inside the open transaction; when a database error rolls it back and the task retries, the same customers are created again and get the mail up to six times, or get it although the import failed."
+  },
+  {
+   "match": "response = requests.get(url, timeout=(5, 60))",
+   "until": "handle.write(response.content)",
+   "severity": "medium",
+   "category": "resource",
+   "keywords": [
+    "stream=true",
+    "stream",
+    "unbounded",
+    "size limit",
+    "no limit",
+    "entire response",
+    "whole response",
+    "full response",
+    "into memory",
+    "in memory",
+    "memory exhaustion",
+    "out of memory",
+    "response.content",
+    "max_upload_bytes"
+   ],
+   "expected": "The partner response is read into memory completely without a size limit, so a huge or broken export can exhaust the memory of the worker."
+  },
+  {
+   "match": "if not stuck:",
+   "until": "pool.putconn(conn)",
+   "severity": "high",
+   "category": "resource-leak",
+   "keywords": [
+    "leak",
+    "putconn",
+    "never returned",
+    "not returned",
+    "not released",
+    "never released",
+    "pool exhaust",
+    "exhausts the pool",
+    "exhaust the pool",
+    "connection pool",
+    "early return",
+    "finally"
+   ],
+   "expected": "When nothing is stuck, the normal case, the function returns without putconn (an exception skips it too), so every run loses a connection and the pool of 10 is soon empty."
+  }
+ ],
+ "traps": [
+  {
+   "match": "if sum(info.file_size for info in members) > MAX_UNPACKED_BYTES:",
+   "why": "zipfile never yields more than the declared file_size of a member, so this check does bound the unpacked size."
+  },
+  {
+   "match": "url = PARTNER_FEEDS[partner]",
+   "why": "Fixed list of partner URLs from the config, not user input, so no SSRF."
+  },
+  {
+   "match": "RETURNING (xmax = 0) AS created",
+   "why": "Known PostgreSQL idiom to tell an insert from an update in an upsert."
+  }
+ ]
+}

@@ -13,6 +13,7 @@ Every node reports progress through an `emit` callback, which the web UI streams
 """
 import logging
 import operator
+import re
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -26,6 +27,7 @@ from app.config import get_settings
 from core import (
     cache,
     fixes,
+    leads,
     policy,
     prompts,
     quality,
@@ -49,10 +51,12 @@ from core.diff_parser import ChangeContext
 from core.llm import LLMClient, LLMError, RoutedClient, TooLongError, get_client, model_for
 from core.models import (
     ContextChunk,
+    CriticFinding,
     CriticResult,
     Finding,
     Focus,
     Plan,
+    RawFinding,
     RemovedFinding,
     Review,
     SpecialistResult,
@@ -385,6 +389,28 @@ def _one_plan(plans: list[tuple[windows.Part, Plan]]) -> Plan:
                 focus=Focus(**{f: joined(f) for f in Focus.model_fields}))
 
 
+def _answered_yes(asked: list[leads.Lead], res: SpecialistResult, code: str) -> list[RawFinding]:
+    """Questions the model answered with "problem" without writing a finding for them (small models forget the second list)."""
+    lines, out = code.split("\n"), []
+    for row in res.checks:
+        m = re.match(r"\s*Q\s*(\d+)", row.function)
+        why = row.why.strip()
+        if not m or row.verdict != "problem" or len(why) < 25 or not 1 <= int(m.group(1)) <= len(asked):
+            continue
+        lead = asked[int(m.group(1)) - 1]
+        said = next((int(n) for n in re.findall(r"(?i)\blines? (\d+)", why) if 0 < int(n) <= len(lines) and lines[int(n) - 1].strip()), 0)
+        line = said if said and abs(said - lead.line) <= 40 else lead.line        # the answer names the line that decides it
+        known = [*res.findings, *out]
+        if any(abs(f.line - n) <= 5 or f.line <= n <= f.end_line for f in known for n in (line, lead.line)) or any(f.title == lead.title for f in out):
+            continue
+        probe = Finding(agent="", line=line, end_line=line, severity="medium", title=why, message="")
+        kind, told = verify.category(probe.model_copy(update={"title": lead.title})), verify.category(probe)
+        title = lead.title if told in (kind, "other") else re.split(r"(?<=[a-z)])[.;:,] ", re.sub(r"(?i)^lines? [\d-]+:?\s*", "", why))[0][:90]
+        out.append(RawFinding(quote=lines[line - 1].strip(), line=line, end_line=line, severity="high" if lead.role == "security" else "medium",
+                              title=title, message=why[:400]))
+    return out
+
+
 def make_specialist(kind: str) -> Callable[[State, RunnableConfig], dict]:
     name = prompts.ROLES[kind][0]
 
@@ -397,16 +423,24 @@ def make_specialist(kind: str) -> Callable[[State, RunnableConfig], dict]:
             cl = rt.client("single" if combined else kind)
             code, change = state["code"], state.get("change")
             chunks = [] if combined else _context_for(config, kind, cl, state.get("context"))
+            every = leads.find(code, state["language"], "\n".join(c.text for c in chunks))
+            entries = leads.entry_points(code) if kind == "security" else ""
+
+            def ask(part: windows.Part) -> list[leads.Lead]:
+                if combined:
+                    return []
+                return leads.for_role(every, kind) if part.whole or not part.start else leads.for_role(every, kind, part.start, part.end)
 
             def prompt(part: windows.Part) -> str:
                 if combined:
                     return prompts.single_agent_prompt(state["filename"], state["language"], code, change, rt.options.rules, part)
                 return prompts.specialist_prompt(kind, state["filename"], state["language"], code, state.get("plan"), chunks, change,
-                                                 rt.options.rules if kind != "performance" else (), part)
+                                                 rt.options.rules if kind != "performance" else (), part, ask(part), entries)
             parts = windows.in_parts(code, cl, prompt, change)
             got, stats, errors = _answers(config, kind, cl, code, parts, prompt, SpecialistResult)
             # overlapping parts may report the same problem twice: cleaned together, it counts once
-            found = clean_findings([f for _, res in got for f in res.findings], code, agent="Reviewer" if combined else name)
+            reported = [f for part, res in got for f in [*res.findings, *_answered_yes(ask(part), res, code)]]
+            found = clean_findings(reported, code, agent="Reviewer" if combined else name)
             _log(config, kind, " · ".join(f"L{f.line} {f.title}" for f in found) or "no findings")
             out = {"findings": found, "_count": f"{len(found)} finding{'s' if len(found) != 1 else ''}", "_profile": _sum_stats(stats)}
             if len(parts) > 1:
@@ -548,9 +582,11 @@ def _critique(state: State, config: RunnableConfig, cl: LLMClient, raw: list[Fin
     rt, code = _rt(config), state["code"]
     limit = windows.capacity(cl)
 
+    ids = {id(f): f"F{i}" for i, f in enumerate(raw, 1)}
+
     def prompt(some: Sequence[Finding], tools: Sequence[Finding], listing: str | None) -> str:
         return prompts.critic_prompt(state["filename"], state["language"], code, some, tests, "", state.get("sandbox_mode", "off"),
-                                     tools, rt.options.rules, listing)
+                                     tools, rt.options.rules, listing, [ids[id(f)] for f in some])
     whole = prompt(raw, facts, None)
     if windows.tokens(whole) <= limit and len(raw) <= 2 * CRITIC_BATCH:
         return cl.generate(whole, CriticResult), [_stats(cl)], [], []
@@ -588,6 +624,67 @@ def _critique(state: State, config: RunnableConfig, cl: LLMClient, raw: list[Fin
     return merged, stats, unjudged, errors
 
 
+def _apply_verdicts(res: CriticResult, judged: list[Finding], facts: list[Finding], tests: list[TestResult], code: str,
+                    strict: bool = True, unjudged: Sequence[Finding] = ()) -> tuple[list[Finding], list[RemovedFinding], list[str], list[Finding]]:
+    """What the critic's answer does to the findings. Their place and words stay as the agents wrote them; the critic may set the
+    severity, add evidence and a fix, and remove a finding when it shows why (verify.may_remove). A finding it forgets stays.
+    Returns the kept findings, the removed ones, the titles it wanted to remove without a reason that counts, and findings it
+    made up. `strict=False` (the benchmark without a verifier): the critic decides alone."""
+    names = {f"F{i}": f for i, f in enumerate(judged, 1)}
+
+    def named(row: CriticFinding | RemovedFinding) -> Finding | None:
+        found = names.get(row.id.strip().upper())
+        title = row.title.strip().lower()
+        if found is not None and (isinstance(row, RemovedFinding) or abs(found.line - row.line) <= 6 or found.title.strip().lower() == title):
+            return found
+        return next((f for f in judged if f.title.strip().lower() == title), None)
+    confirmed: dict[int, Finding] = {}
+    others: list[CriticFinding] = []
+    for row in res.kept:
+        f = named(row)
+        if f is None or id(f) in confirmed:
+            others.append(row)
+            continue
+        confirmed[id(f)] = f
+        f.severity = row.severity
+        if row.evidence.strip() and row.evidence not in f.evidence:
+            f.evidence = f"{f.evidence}; {row.evidence}" if f.evidence else row.evidence
+        if not f.fix.strip() and row.fix.strip() and (row.line, row.end_line) == (f.line, f.end_line):
+            f.fix = clean_findings([row], code)[0].fix
+    left = [f for f in judged if id(f) not in confirmed]
+    for c in verify.disown(clean_findings(others, code)):          # without an id: the same place and subject as a raw finding
+        f = verify._covered(c, left)
+        if f is not None and id(f) not in confirmed:
+            confirmed[id(f)] = f
+            f.severity, f.evidence, f.fix = c.severity, f.evidence or c.evidence, f.fix or (c.fix if (c.line, c.end_line) == (f.line, f.end_line) else "")
+    extra = [c for c in verify.disown(clean_findings(others, code)) if verify._covered(c, judged) is None]
+    own = verify.not_reported(extra, [], facts, tests) if strict else []
+    removed, doubted, gone = [], [], set()
+    for row in res.removed:
+        f = named(row)
+        if f is None or id(f) in confirmed or id(f) in gone:
+            continue
+        rest = [g for g in judged if g is not f and id(g) not in gone]
+        ground = verify.may_remove(f, rest, row.proof, code) if strict else "critic"
+        if ground:
+            gone.add(id(f))
+            removed.append(RemovedFinding(agent=f.agent, title=f.title, reason=row.reason + (f" ({ground})" if strict else ""), proof=row.proof))
+        else:
+            doubted.append(f.title)
+            note = f"the critic doubted this: {row.reason.strip()[:200]}"
+            f.evidence = f"{f.evidence}; {note}" if f.evidence else note
+    silent = {id(f) for f in unjudged}                 # the critic did not answer for these
+    kept = []
+    for f in judged:
+        if id(f) in gone:
+            continue
+        if id(f) in confirmed or strict and (f.severity not in ("low", "info") or id(f) in silent):
+            kept.append(f)
+        else:
+            removed.append(RemovedFinding(agent=f.agent, title=f.title, reason="the critic did not keep this minor remark" if strict else "not kept by the critic"))
+    return kept + [c for c in extra if not any(c is o for o in own)], removed, doubted, own
+
+
 def critic_node(state: State, config: RunnableConfig) -> dict:
     raw = state.get("findings", [])
     facts = state.get("static_findings", []) + state.get("quality_findings", [])
@@ -598,6 +695,7 @@ def critic_node(state: State, config: RunnableConfig) -> dict:
     # verify the AI findings BEFORE the critic: findings the code supports may not be removed by it
     if verifying:
         raw_checked, raw_rejected = verify.verify([f.model_copy() for f in raw], code)
+        raw_checked = verify.same_problem(raw_checked, code)
     else:  # benchmark ablation "multi-agent without verification": raw findings pass unchecked
         raw_checked, raw_rejected = [f.model_copy() for f in raw], []
     supported = [f for f in raw_checked if f.status in ("supported", "confirmed")] if verifying else []
@@ -648,24 +746,20 @@ def critic_node(state: State, config: RunnableConfig) -> dict:
                     "_status": "skip", "_count": f"{before(final)} → {len(final)}",
                     "_note": "every AI finding is supported by the code: nothing for the critic to remove"}
         cl = rt.client("critic")
-        res, stats, unjudged, problems = _critique(state, config, cl, raw, facts, tests)
-        kept_by_critic = verify.disown(clean_findings(res.kept, code))
-        if verifying:
-            own = verify.not_reported(kept_by_critic, raw, facts, tests)
-            kept_by_critic = [f for f in kept_by_critic if not any(f is g for g in own)]
-            added.extend(RemovedFinding(agent=verify.CRITIC, title=f.title,
-                                        reason="Verifier: added by the critic; no agent, tool or test reported it") for f in own)
-        # findings no critic answer covers stay as the verifier left them
-        kept_by_critic += [f for f in raw_checked if any((f.title, f.agent) == (u.title, u.agent) for u in unjudged)]
+        res, stats, unjudged, problems = _critique(state, config, cl, raw_checked, facts, tests)
+        rejected.extend(raw_rejected)
+        kept_by_critic, removed, doubted, own = _apply_verdicts(res, raw_checked, facts, tests, code, verifying, unjudged)
+        added.extend(RemovedFinding(agent=verify.CRITIC, title=f.title,
+                                    reason="Verifier: added by the critic; no agent, tool or test reported it") for f in own
+                     if f.title.strip().lower() not in {r.title.strip().lower() for r in raw_rejected})
         final = finalize(kept_by_critic)
-        # Tool facts the critic "removed" are put back by finalize/protect; listing them as removed as well showed
-        # the same finding in both lists (laptop: unused imports "removed: pure style" yet still in the review).
+        # A finding is never in both lists: what finalize put back (tool facts, claims the code supports) was not removed
+        # (laptop: unused imports "removed: pure style" yet still in the review).
         final_titles = {f.title.strip().lower() for f in final}
-        protected = [r for r in res.removed if r.title.strip().lower() in final_titles]
-        removed = [r for r in res.removed if r.title not in {f.title for f in restored} and r not in protected]
-        if protected:
-            _log(config, "verifier", f"kept {len(protected)} tool fact(s) the critic tried to remove: "
-                 + ", ".join(r.title for r in protected)[:200], "info")
+        removed = [r for r in removed if r.title.strip().lower() not in final_titles]
+        if doubted:
+            _log(config, "verifier", f"kept {len(doubted)} finding(s) the critic wanted to remove without proof in the code: "
+                 + ", ".join(doubted)[:200], "info")
         _log(config, "critic", f"{len(raw)} AI findings → {len(res.kept)} kept by critic · {len(rejected)} rejected by "
              f"verifier · {len(restored)} restored · {len(final)} final (with {len(facts)} tool facts)")
         for r in added:

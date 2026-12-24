@@ -33,16 +33,38 @@ def _clean_fix(fix: str, original: list[str]) -> str:
     return fixed
 
 
+QUOTE_PREFIX = re.compile(r"(?m)^\s*(?:L(?:ine )?)?\d+\s*[|:]\s?")
+
+
+def _flat(text: str) -> str:
+    """Code without what a model changes when it copies: white space and the kind of quotation marks."""
+    return re.sub(r"\s+", "", text).replace("'", '"').replace("`", '"')
+
+
+def _loose_match(q: str, reported: int, src: list[str]) -> int | None:
+    """The first line of a quote that covers several lines, is shortened with "...", or has other spacing or quotation marks."""
+    whole, owner = [], []
+    for i, line in enumerate(src, 1):
+        t = _flat(line)
+        whole.append(t)
+        owner += [i] * len(t)
+    text = "".join(whole)
+    pieces = [p for p in (_flat(p) for p in re.split(r"\.\.\.|\u2026", q.strip("`"))) if len(p) >= 8]
+    if not pieces or any(p not in text for p in pieces):
+        return None
+    return min((owner[m.start()] for m in re.finditer(re.escape(pieces[0]), text)), key=lambda i: abs(i - reported))
+
+
 def anchor_line(quote: str, reported: int, src: list[str]) -> int | None:
     """Find the line the model quoted, closest to the line it reported. None if the quote is not in the file."""
-    q = NUM_PREFIX.sub("", quote or "").strip()
-    if len(q) < 3:
-        return reported
+    q = QUOTE_PREFIX.sub("", quote or "").strip()
+    if len(q) < 3:                                 # no quote: the reported line, or the first one with code after it
+        return next((i for i in range(reported, min(reported + 3, len(src)) + 1) if src[i - 1].strip()), reported)
     exact = [i + 1 for i, l in enumerate(src) if l.strip() == q]
     partial = [i + 1 for i, l in enumerate(src) if len(q) >= 8 and q in l]
     hits = exact or partial
     if not hits:
-        return None
+        return _loose_match(q, reported, src)
     return min(hits, key=lambda i: abs(i - reported))
 
 

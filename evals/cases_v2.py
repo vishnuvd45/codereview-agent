@@ -17,6 +17,7 @@ Fields (in addition to the v1 fields id / filename / code / bugs / traps):
 Every label was written by hand. Unlabelled lines are believed correct; if a reviewer finds a real problem that
 is not labelled, the case is wrong and must be fixed (not the metric).
 """
+import json
 from pathlib import Path
 
 
@@ -1348,3 +1349,21 @@ CASES_V2 += [
     _real("rl_clean_react_orders_table", "src/components/OrdersTable.tsx", ["react", "clean", "trap"], [], [
         {"match": "dangerouslySetInnerHTML={{ __html: clean }}", "keywords": XSS_KW, "why": "the text went through DOMPurify with a short list of tags"}]),
 ]
+
+
+def _practice() -> list[dict]:
+    """Realistic files to work on: rules and prompts may be tuned here, never on the suite "realistic".
+
+    Written on 2026-12-23 by authors who had not seen the held-out files. Each folder in evals/realistic_dev/ holds its sources and a
+    labels.json. How the bugs were proven is described in docs/BENCHMARK_BASELINE.md."""
+    out = []
+    for path in sorted((Path(__file__).parent / "realistic_dev").glob("*/labels.json")):
+        d = json.loads(path.read_text(encoding="utf-8"))
+        out.append({"id": d["id"], "filename": d["filename"], "split": "dev", "suite": "realistic-dev", "tags": ["realistic-dev", *d["tags"]],
+                    "code": (path.parent / d["filename"]).read_text(encoding="utf-8"),
+                    "context_files": {c: (path.parent / c).read_text(encoding="utf-8") for c in d.get("context", [])},
+                    "bugs": d["bugs"], "traps": d.get("traps", [])})
+    return out
+
+
+CASES_V2 += _practice()

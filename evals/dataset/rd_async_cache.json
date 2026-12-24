@@ -1,0 +1,142 @@
+{
+  "id": "rd_async_cache",
+  "filename": "app/services/profiles.py",
+  "split": "dev",
+  "suite": "realistic-dev",
+  "tags": [
+    "realistic-dev",
+    "python",
+    "asyncio",
+    "asyncpg",
+    "cache",
+    "multi-tenant",
+    "race"
+  ],
+  "code": "\"\"\"User profiles for the API, read through an in-process cache.\n\nOne ProfileService lives as long as the process and is shared by all requests.\nOther processes may change a profile as well, so readers accept data that is up\nto PROFILE_TTL seconds old. Search results may be SEARCH_TTL seconds old.\n\"\"\"\nimport asyncio\nimport contextlib\nimport logging\nimport time\nfrom collections.abc import Iterable\nfrom dataclasses import dataclass\nfrom datetime import datetime, timezone\n\nimport asyncpg\n\nfrom app.services.ttl_cache import TTLCache\n\nlogger = logging.getLogger(__name__)\n\nPROFILE_TTL = 60.0\nPROFILE_CACHE_SIZE = 20_000\nSEARCH_TTL = 15.0\nSEARCH_LIMIT = 50\nFLUSH_INTERVAL = 30.0\nCOMMAND_TIMEOUT = 10.0\n\nPROFILE_COLUMNS = \"tenant_id, user_id, display_name, email, title\"\n\n\n@dataclass(frozen=True, slots=True)\nclass Profile:\n    tenant_id: int\n    user_id: int\n    display_name: str\n    email: str\n    title: str\n\n\nclass ProfileNotFound(LookupError):\n    \"\"\"The tenant has no user with this id.\"\"\"\n\n\ndef _profile_from_row(row) -> Profile:\n    return Profile(\n        tenant_id=row[\"tenant_id\"],\n        user_id=row[\"user_id\"],\n        display_name=row[\"display_name\"],\n        email=row[\"email\"],\n        title=row[\"title\"],\n    )\n\n\ndef _profile_key(user_id: int) -> str:\n    return f\"profile:{user_id}\"\n\n\ndef _like_pattern(text: str) -> str:\n    \"\"\"Pattern for a substring match in which % and _ stand for themselves.\"\"\"\n    escaped = text.replace(\"\\\\\", \"\\\\\\\\\").replace(\"%\", \"\\\\%\").replace(\"_\", \"\\\\_\")\n    return f\"%{escaped}%\"\n\n\nclass ProfileService:\n    \"\"\"Loads, searches and changes profiles.\n\n    Call start() once when the application starts and close() when it stops.\n    \"\"\"\n\n    def __init__(self, dsn: str, pool_size: int = 10):\n        self._dsn = dsn\n        self._pool_size = pool_size\n        self._pool: asyncpg.Pool | None = None\n        self._profiles = TTLCache(PROFILE_CACHE_SIZE, PROFILE_TTL)\n        self._searches: dict[tuple[int, str], tuple[float, tuple[Profile, ...]]] = {}\n        self._last_seen: dict[tuple[int, int], datetime] = {}\n        self._flush_task: asyncio.Task | None = None\n\n    async def start(self) -> None:\n        \"\"\"Start the background work. The database is contacted at the first query.\"\"\"\n        if self._flush_task is None:\n            self._flush_task = asyncio.create_task(self._flush_loop(), name=\"profile-last-seen\")\n\n    async def close(self) -> None:\n        \"\"\"Stop the background work, write what is left and close the connections.\"\"\"\n        if self._flush_task is not None:\n            self._flush_task.cancel()\n            with contextlib.suppress(asyncio.CancelledError):\n                await self._flush_task\n            self._flush_task = None\n        try:\n            await self.flush_last_seen()\n        except (asyncpg.PostgresError, OSError, asyncio.TimeoutError):\n            logger.exception(\"last-seen times of the final interval were not written\")\n        if self._pool is not None:\n            await self._pool.close()\n            self._pool = None\n\n    async def _get_pool(self) -> asyncpg.Pool:\n        \"\"\"Open the connection pool at the first use.\"\"\"\n        if self._pool is None:\n            self._pool = await asyncpg.create_pool(\n                self._dsn,\n                min_size=2,\n                max_size=self._pool_size,\n                command_timeout=COMMAND_TIMEOUT,\n            )\n        return self._pool\n\n    async def get_profile(self, tenant_id: int, user_id: int) -> Profile:\n        \"\"\"Return one profile, from the cache when it is fresh enough.\"\"\"\n        key = _profile_key(user_id)\n        cached = self._profiles.get(key)\n        if cached is not None:\n            return cached\n        pool = await self._get_pool()\n        row = await pool.fetchrow(\n            f\"SELECT {PROFILE_COLUMNS} FROM profiles WHERE tenant_id = $1 AND user_id = $2\",\n            tenant_id,\n            user_id,\n        )\n        if row is None:\n            raise ProfileNotFound(user_id)\n        profile = _profile_from_row(row)\n        self._profiles.put(key, profile)\n        return profile\n\n    async def get_profiles(self, tenant_id: int, user_ids: Iterable[int]) -> dict[int, Profile]:\n        \"\"\"Return the profiles that exist, by user id. Used for lists of comments.\"\"\"\n        found: dict[int, Profile] = {}\n        missing: list[int] = []\n        for user_id in set(user_ids):\n            cached = self._profiles.get(_profile_key(user_id))\n            if cached is not None:\n                found[user_id] = cached\n            else:\n                missing.append(user_id)\n        if missing:\n            pool = await self._get_pool()\n            rows = await pool.fetch(\n                f\"SELECT {PROFILE_COLUMNS} FROM profiles\"\n                \" WHERE tenant_id = $1 AND user_id = ANY($2::bigint[])\",\n                tenant_id,\n                missing,\n            )\n            for row in rows:\n                profile = _profile_from_row(row)\n                self._profiles.put(_profile_key(profile.user_id), profile)\n                found[profile.user_id] = profile\n        return found\n\n    async def search(self, tenant_id: int, text: str) -> tuple[Profile, ...]:\n        \"\"\"Find users of a tenant by a part of their name or email.\n\n        The people picker calls this for every key stroke, so the same searches\n        come in again and again within a few seconds.\n        \"\"\"\n        text = text.strip().lower()\n        if len(text) < 2:\n            return ()\n        key = (tenant_id, text)\n        cached = self._searches.get(key)\n        if cached is not None and cached[0] > time.monotonic():\n            return cached[1]\n        pool = await self._get_pool()\n        rows = await pool.fetch(\n            f\"SELECT {PROFILE_COLUMNS} FROM profiles\"\n            \" WHERE tenant_id = $1 AND (display_name ILIKE $2 OR email ILIKE $2)\"\n            \" ORDER BY display_name, user_id LIMIT $3\",\n            tenant_id,\n            _like_pattern(text),\n            SEARCH_LIMIT,\n        )\n        result = tuple(_profile_from_row(row) for row in rows)\n        self._searches[key] = (time.monotonic() + SEARCH_TTL, result)\n        return result\n\n    async def update_profile(\n        self, tenant_id: int, user_id: int, *, display_name: str, title: str\n    ) -> Profile:\n        \"\"\"Change name and title. The caller has checked that the user may do this.\"\"\"\n        display_name = display_name.strip()\n        if not display_name:\n            raise ValueError(\"display_name must not be empty\")\n        pool = await self._get_pool()\n        row = await pool.fetchrow(\n            \"UPDATE profiles SET display_name = $3, title = $4\"\n            f\" WHERE tenant_id = $1 AND user_id = $2 RETURNING {PROFILE_COLUMNS}\",\n            tenant_id,\n            user_id,\n            display_name,\n            title.strip(),\n        )\n        if row is None:\n            raise ProfileNotFound(user_id)\n        profile = _profile_from_row(row)\n        self._profiles.put(_profile_key(user_id), profile)\n        return profile\n\n    async def delete_profile(self, tenant_id: int, user_id: int) -> None:\n        \"\"\"Remove a profile; deleting one that is already gone is fine.\"\"\"\n        pool = await self._get_pool()\n        await pool.execute(\n            \"DELETE FROM profiles WHERE tenant_id = $1 AND user_id = $2\", tenant_id, user_id\n        )\n        self._profiles.drop(_profile_key(user_id))\n        self._last_seen.pop((tenant_id, user_id), None)\n\n    def touch(self, tenant_id: int, user_id: int) -> None:\n        \"\"\"Remember that the user is active; written to the database in batches.\"\"\"\n        self._last_seen[(tenant_id, user_id)] = datetime.now(timezone.utc)\n\n    async def flush_last_seen(self) -> int:\n        \"\"\"Write the collected last-seen times and return how many there were.\"\"\"\n        if not self._last_seen:\n            return 0\n        batch, self._last_seen = self._last_seen, {}\n        try:\n            pool = await self._get_pool()\n            await pool.executemany(\n                \"UPDATE profiles SET last_seen_at = GREATEST(last_seen_at, $3)\"\n                \" WHERE tenant_id = $1 AND user_id = $2\",\n                [(tenant_id, user_id, seen) for (tenant_id, user_id), seen in batch.items()],\n            )\n        except BaseException:  # also when the task is cancelled\n            # Keep the times for the next attempt; newer ones win over the batch.\n            self._last_seen = {**batch, **self._last_seen}\n            raise\n        return len(batch)\n\n    async def _flush_loop(self) -> None:\n        \"\"\"Write the last-seen times every FLUSH_INTERVAL seconds.\"\"\"\n        while True:\n            try:\n                await asyncio.sleep(FLUSH_INTERVAL)\n                count = await self.flush_last_seen()\n                logger.debug(\"wrote %s last-seen times\", count)\n            except (Exception, asyncio.CancelledError):\n                logger.exception(\"writing last-seen times failed, next attempt follows\")\n",
+  "context_files": {
+    "app/services/ttl_cache.py": "\"\"\"A small in-process cache with a lifetime and a maximum number of entries.\"\"\"\nimport time\nfrom collections import OrderedDict\nfrom typing import Any\n\n\nclass TTLCache:\n    \"\"\"Least recently used entries are dropped first. For use in one event loop.\"\"\"\n\n    def __init__(self, max_entries: int, ttl: float):\n        self._max_entries = max_entries\n        self._ttl = ttl\n        self._entries: OrderedDict[Any, tuple[float, Any]] = OrderedDict()\n\n    def get(self, key: Any) -> Any | None:\n        entry = self._entries.get(key)\n        if entry is None:\n            return None\n        if entry[0] <= time.monotonic():\n            del self._entries[key]\n            return None\n        self._entries.move_to_end(key)\n        return entry[1]\n\n    def put(self, key: Any, value: Any) -> None:\n        self._entries[key] = (time.monotonic() + self._ttl, value)\n        self._entries.move_to_end(key)\n        while len(self._entries) > self._max_entries:\n            self._entries.popitem(last=False)\n\n    def drop(self, key: Any) -> None:\n        self._entries.pop(key, None)\n",
+    "app/services/schema.sql": "-- User ids are numbered per tenant: the first user of every tenant has id 1.\nCREATE TABLE profiles (\n    tenant_id    bigint NOT NULL REFERENCES tenants (id),\n    user_id      bigint NOT NULL,\n    display_name text NOT NULL,\n    email        text NOT NULL,\n    title        text NOT NULL DEFAULT '',\n    last_seen_at timestamptz,\n    PRIMARY KEY (tenant_id, user_id)\n);\n"
+  },
+  "bugs": [
+    {
+      "match": "return f\"profile:{user_id}\"",
+      "severity": "critical",
+      "category": "tenant-isolation",
+      "keywords": [
+        "tenant",
+        "cross-tenant",
+        "another tenant",
+        "other tenants",
+        "cache key",
+        "key collision",
+        "tenant_id",
+        "tenant isolation"
+      ],
+      "expected": "User ids are only unique within a tenant but the cache key leaves the tenant out, so a tenant gets the cached profile (name, email) of another tenant's user with the same id.",
+      "line": 55,
+      "end_line": 55
+    },
+    {
+      "match": "if self._pool is None:",
+      "until": "return self._pool",
+      "severity": "high",
+      "category": "race",
+      "keywords": [
+        "race",
+        "concurrent",
+        "two pools",
+        "multiple pools",
+        "second pool",
+        "more than one pool",
+        "several pools",
+        "asyncio.lock",
+        "check-then",
+        "initialization",
+        "initialisation",
+        "leaked pool",
+        "pool is leaked",
+        "created twice",
+        "pool twice"
+      ],
+      "expected": "create_pool is awaited between the check and the assignment, so requests that arrive together at start-up each open a pool; all but the last are never closed and hold their connections.",
+      "line": 101,
+      "end_line": 108
+    },
+    {
+      "match": "self._searches[key] = (time.monotonic() + SEARCH_TTL, result)",
+      "severity": "high",
+      "category": "memory",
+      "keywords": [
+        "unbounded",
+        "grows without",
+        "grow without",
+        "never evicted",
+        "never removed",
+        "never deleted",
+        "no eviction",
+        "memory leak",
+        "memory growth",
+        "without bound",
+        "max size",
+        "maximum size",
+        "grows forever",
+        "size limit",
+        "never evict",
+        "expired entries",
+        "grows with",
+        "keeps expired"
+      ],
+      "expected": "Expired search results are ignored but never removed and the dict has no maximum size, so each distinct search text stays in memory with up to 50 profiles until the process runs out of memory.",
+      "line": 175,
+      "end_line": 175
+    },
+    {
+      "match": "except (Exception, asyncio.CancelledError):",
+      "until": "logger.exception(\"writing last-seen times failed",
+      "severity": "high",
+      "category": "cancellation",
+      "keywords": [
+        "cancellederror",
+        "cancellation",
+        "cancelled",
+        "canceled",
+        "swallow",
+        "never stops",
+        "cannot be stopped",
+        "hangs",
+        "hang on shutdown",
+        "shutdown",
+        "close() waits"
+      ],
+      "expected": "The loop catches CancelledError and goes on, so close() cancels the task and then waits for it for ever; shutdown hangs, the last times are not written and the pool stays open.",
+      "line": 238,
+      "end_line": 239
+    }
+  ],
+  "traps": [
+    {
+      "match": "batch, self._last_seen = self._last_seen, {}",
+      "why": "No await between reading and replacing the dict, so no update from touch() can be lost.",
+      "line": 217,
+      "end_line": 217
+    },
+    {
+      "match": "except BaseException:  # also when the task is cancelled",
+      "why": "Restores the batch and raises again, so cancellation is not swallowed.",
+      "line": 225,
+      "end_line": 225
+    },
+    {
+      "match": "\" WHERE tenant_id = $1 AND (display_name ILIKE $2 OR email ILIKE $2)\"",
+      "why": "The f-string only inserts a constant column list; values are bound parameters.",
+      "line": 168,
+      "end_line": 168
+    },
+    {
+      "match": "with contextlib.suppress(asyncio.CancelledError):",
+      "why": "Awaiting a task that was just cancelled here is expected to raise CancelledError.",
+      "line": 88,
+      "end_line": 88
+    }
+  ]
+}

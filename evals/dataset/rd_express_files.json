@@ -1,0 +1,117 @@
+{
+  "id": "rd_express_files",
+  "filename": "src/routes/files.js",
+  "split": "dev",
+  "suite": "realistic-dev",
+  "tags": [
+    "realistic-dev",
+    "javascript",
+    "node",
+    "express",
+    "postgres",
+    "files"
+  ],
+  "code": "'use strict';\n\n/**\n * File sharing API, mounted at /api/files (Express 4).\n *\n * Objects live on the shared volume under random storage keys. The name a user\n * sees is only kept in the database. A background worker renders one PNG per\n * page into PREVIEW_ROOT/<file id>/.\n */\n\nconst crypto = require('node:crypto');\nconst fs = require('node:fs/promises');\nconst path = require('node:path');\nconst express = require('express');\nconst multer = require('multer');\n\nconst db = require('../lib/db');\nconst { requireAuth } = require('../middleware/auth');\n\nconst DATA_ROOT = path.resolve(process.env.FILES_DATA_ROOT || '/var/lib/filedrop');\nconst OBJECT_ROOT = path.join(DATA_ROOT, 'objects');\nconst PREVIEW_ROOT = path.join(DATA_ROOT, 'previews');\nconst STAGING_ROOT = path.join(DATA_ROOT, 'staging');\n\nconst MAX_FILE_BYTES = 200 * 1024 * 1024;\nconst MAX_NAME_LENGTH = 180;\nconst DEFAULT_PAGE_SIZE = 50;\nconst MAX_PAGE_SIZE = 200;\nconst DEFAULT_SHARE_HOURS = 72;\nconst MAX_SHARE_HOURS = 24 * 30;\n\n// Words separated by single spaces or dots, followed by an extension.\nconst DISPLAY_NAME = /^(?:[\\w-]+[ .]?)+\\.[A-Za-z0-9]{1,8}$/;\n\nconst router = express.Router();\nconst upload = multer({\n  dest: STAGING_ROOT,\n  limits: { fileSize: MAX_FILE_BYTES, files: 1, fields: 4 },\n});\n\n/** Forwards a rejected handler promise to the Express error middleware. */\nfunction asyncHandler(handler) {\n  return (req, res, next) => {\n    Promise.resolve(handler(req, res, next)).catch(next);\n  };\n}\n\nfunction hashToken(token) {\n  return crypto.createHash('sha256').update(token).digest('hex');\n}\n\nfunction objectPath(storageKey) {\n  return path.join(OBJECT_ROOT, storageKey.slice(0, 2), storageKey);\n}\n\n/** Multer hands over the multipart file name as latin1; browsers send UTF-8. */\nfunction uploadedName(file) {\n  const decoded = Buffer.from(file.originalname, 'latin1').toString('utf8');\n  const base = path.basename(decoded).replace(/[\\u0000-\\u001f\\u007f]/g, '').trim();\n  return base.slice(0, MAX_NAME_LENGTH) || 'untitled';\n}\n\nfunction toFileDto(row) {\n  return {\n    id: row.id,\n    name: row.name,\n    sizeBytes: Number(row.size_bytes),\n    pageCount: row.page_count,\n    createdAt: row.created_at,\n  };\n}\n\n/** Loads a file that belongs to the given user, or null. */\nasync function findOwnedFile(fileId, userId) {\n  const { rows } = await db.query(\n    `SELECT id, name, size_bytes, storage_key, page_count, created_at\n       FROM files\n      WHERE id = $1 AND owner_id = $2`,\n    [fileId, userId]\n  );\n  return rows[0] || null;\n}\n\nrouter.param('id', (req, res, next, value) => {\n  if (!/^\\d{1,15}$/.test(value)) {\n    return res.status(404).json({ error: 'file not found' });\n  }\n  return next();\n});\n\n/**\n * GET /shared/:token\n * Public download through a share link; the token is the credential.\n */\nrouter.get('/shared/:token', async (req, res) => {\n  const { rows } = await db.query(\n    `UPDATE file_shares s\n        SET download_count = s.download_count + 1\n       FROM files f\n      WHERE s.token_hash = $1 AND s.expires_at > now() AND f.id = s.file_id\n      RETURNING f.name, f.storage_key`,\n    [hashToken(req.params.token)]\n  );\n  if (rows.length === 0) {\n    return res.status(404).json({ error: 'link is invalid or has expired' });\n  }\n  res.set('Cache-Control', 'private, no-store');\n  return res.download(objectPath(rows[0].storage_key), rows[0].name);\n});\n\nrouter.use(requireAuth);\nrouter.use(express.json({ limit: '16kb' }));\n\n/** GET / - the caller's files, newest first, with a keyset cursor. */\nrouter.get('/', asyncHandler(async (req, res) => {\n  const requested = Number.parseInt(req.query.limit, 10) || DEFAULT_PAGE_SIZE;\n  const limit = Math.min(Math.max(requested, 1), MAX_PAGE_SIZE);\n  const before = /^\\d{1,15}$/.test(req.query.before || '') ? req.query.before : null;\n\n  const { rows } = await db.query(\n    `SELECT id, name, size_bytes, page_count, created_at\n       FROM files\n      WHERE owner_id = $1 AND ($2::bigint IS NULL OR id < $2::bigint)\n      ORDER BY id DESC\n      LIMIT $3`,\n    [req.user.id, before, limit + 1]\n  );\n  const page = rows.slice(0, limit);\n  res.json({\n    files: page.map(toFileDto),\n    nextBefore: rows.length > limit ? page[page.length - 1].id : null,\n  });\n}));\n\n/**\n * POST / - multipart upload with a single `file` field.\n * Quota, row and object move succeed or fail together.\n */\nrouter.post('/', upload.single('file'), asyncHandler(async (req, res) => {\n  if (!req.file) {\n    return res.status(400).json({ error: 'a file field is required' });\n  }\n  const storageKey = crypto.randomBytes(20).toString('hex');\n  const target = objectPath(storageKey);\n\n  try {\n    const created = await db.withTransaction(async (client) => {\n      const reserved = await client.query(\n        `UPDATE users\n            SET used_bytes = used_bytes + $2\n          WHERE id = $1 AND used_bytes + $2 <= quota_bytes`,\n        [req.user.id, req.file.size]\n      );\n      if (reserved.rowCount === 0) {\n        return null;\n      }\n      const inserted = await client.query(\n        `INSERT INTO files (owner_id, name, size_bytes, storage_key)\n         VALUES ($1, $2, $3, $4)\n         RETURNING id, name, size_bytes, page_count, created_at`,\n        [req.user.id, uploadedName(req.file), req.file.size, storageKey]\n      );\n      await fs.mkdir(path.dirname(target), { recursive: true });\n      await fs.rename(req.file.path, target);\n      return inserted.rows[0];\n    });\n    if (!created) {\n      return res.status(413).json({ error: 'storage quota exceeded' });\n    }\n    return res.status(201).json(toFileDto(created));\n  } catch (err) {\n    await fs.rm(target, { force: true });\n    throw err;\n  } finally {\n    await fs.rm(req.file.path, { force: true });\n  }\n}));\n\nrouter.get('/:id', asyncHandler(async (req, res) => {\n  const file = await findOwnedFile(req.params.id, req.user.id);\n  if (!file) {\n    return res.status(404).json({ error: 'file not found' });\n  }\n  return res.json(toFileDto(file));\n}));\n\n/** GET /:id/content - always served as an attachment, never inline. */\nrouter.get('/:id/content', asyncHandler(async (req, res) => {\n  const file = await findOwnedFile(req.params.id, req.user.id);\n  if (!file) {\n    return res.status(404).json({ error: 'file not found' });\n  }\n  res.set('X-Content-Type-Options', 'nosniff');\n  return res.download(objectPath(file.storage_key), file.name);\n}));\n\n/** GET /:id/previews/:image - a rendered page, e.g. page-3.png. */\nrouter.get('/:id/previews/:image', asyncHandler(async (req, res) => {\n  const file = await findOwnedFile(req.params.id, req.user.id);\n  if (!file) {\n    return res.status(404).json({ error: 'file not found' });\n  }\n  const imagePath = path.join(PREVIEW_ROOT, String(file.id), req.params.image);\n  res.set('Cache-Control', 'private, max-age=3600');\n  return res.sendFile(imagePath);\n}));\n\n/** PATCH /:id - change the display name; the stored object is untouched. */\nrouter.patch('/:id', asyncHandler(async (req, res) => {\n  const name = typeof req.body.name === 'string' ? req.body.name.trim() : '';\n  if (!name || name.length > MAX_NAME_LENGTH || !DISPLAY_NAME.test(name)) {\n    return res.status(400).json({ error: 'name must look like \"Quarterly report.pdf\"' });\n  }\n  const { rows } = await db.query(\n    `UPDATE files SET name = $3\n      WHERE id = $1 AND owner_id = $2\n      RETURNING id, name, size_bytes, page_count, created_at`,\n    [req.params.id, req.user.id, name]\n  );\n  if (rows.length === 0) {\n    return res.status(404).json({ error: 'file not found' });\n  }\n  return res.json(toFileDto(rows[0]));\n}));\n\n/**\n * POST /:id/shares - create a public link.\n * The token is returned once; only its hash is stored.\n */\nrouter.post('/:id/shares', asyncHandler(async (req, res) => {\n  const hours = req.body.expiresInHours === undefined\n    ? DEFAULT_SHARE_HOURS\n    : req.body.expiresInHours;\n  if (!Number.isInteger(hours) || hours < 1 || hours > MAX_SHARE_HOURS) {\n    return res.status(400).json({ error: `expiresInHours must be 1-${MAX_SHARE_HOURS}` });\n  }\n  const { rows: files } = await db.query('SELECT id, name FROM files WHERE id = $1', [req.params.id]);\n  if (files.length === 0) {\n    return res.status(404).json({ error: 'file not found' });\n  }\n\n  const token = crypto.randomBytes(24).toString('base64url');\n  const { rows } = await db.query(\n    `INSERT INTO file_shares (file_id, created_by, token_hash, expires_at)\n     VALUES ($1, $2, $3, now() + make_interval(hours => $4))\n     RETURNING id, expires_at`,\n    [files[0].id, req.user.id, hashToken(token), hours]\n  );\n  return res.status(201).json({\n    id: rows[0].id,\n    fileName: files[0].name,\n    url: `/api/files/shared/${token}`,\n    expiresAt: rows[0].expires_at,\n  });\n}));\n\n/** DELETE /:id/shares/:shareId - revoke a link on one of the caller's files. */\nrouter.delete('/:id/shares/:shareId', asyncHandler(async (req, res) => {\n  if (!/^\\d{1,15}$/.test(req.params.shareId)) {\n    return res.status(404).json({ error: 'share not found' });\n  }\n  const { rowCount } = await db.query(\n    `DELETE FROM file_shares s\n      USING files f\n      WHERE s.id = $1 AND s.file_id = $2 AND f.id = s.file_id AND f.owner_id = $3`,\n    [req.params.shareId, req.params.id, req.user.id]\n  );\n  if (rowCount === 0) {\n    return res.status(404).json({ error: 'share not found' });\n  }\n  return res.status(204).end();\n}));\n\n/** DELETE /:id - shares go with the row (ON DELETE CASCADE). */\nrouter.delete('/:id', asyncHandler(async (req, res) => {\n  const removed = await db.withTransaction(async (client) => {\n    const { rows } = await client.query(\n      `DELETE FROM files WHERE id = $1 AND owner_id = $2\n       RETURNING id, storage_key, size_bytes`,\n      [req.params.id, req.user.id]\n    );\n    if (rows.length === 0) {\n      return null;\n    }\n    await client.query(\n      'UPDATE users SET used_bytes = used_bytes - $2 WHERE id = $1',\n      [req.user.id, rows[0].size_bytes]\n    );\n    return rows[0];\n  });\n  if (!removed) {\n    return res.status(404).json({ error: 'file not found' });\n  }\n  // The row is gone, so a failed cleanup only leaves unreachable bytes behind.\n  await Promise.all([\n    fs.rm(objectPath(removed.storage_key), { force: true }),\n    fs.rm(path.join(PREVIEW_ROOT, String(removed.id)), { recursive: true, force: true }),\n  ]).catch((err) => console.error('object cleanup failed', { fileId: removed.id, err }));\n  return res.status(204).end();\n}));\n\nrouter.use((err, req, res, next) => {\n  if (err instanceof multer.MulterError) {\n    const status = err.code === 'LIMIT_FILE_SIZE' ? 413 : 400;\n    return res.status(status).json({ error: err.message });\n  }\n  return next(err);\n});\n\nmodule.exports = router;\n",
+  "context_files": {
+    "src/lib/db.js": "'use strict';\n\nconst { Pool } = require('pg');\n\nconst pool = new Pool({ connectionString: process.env.DATABASE_URL, max: 20 });\n\npool.on('error', (err) => {\n  console.error('idle postgres client failed', err);\n});\n\nfunction query(text, params) {\n  return pool.query(text, params);\n}\n\n/** Runs `work(client)` inside a transaction and returns its result. */\nasync function withTransaction(work) {\n  const client = await pool.connect();\n  try {\n    await client.query('BEGIN');\n    const result = await work(client);\n    await client.query('COMMIT');\n    return result;\n  } catch (err) {\n    await client.query('ROLLBACK').catch(() => {});\n    throw err;\n  } finally {\n    client.release();\n  }\n}\n\nmodule.exports = { pool, query, withTransaction };\n",
+    "src/middleware/auth.js": "'use strict';\n\nconst crypto = require('node:crypto');\nconst db = require('../lib/db');\n\n/** Resolves the bearer session token to `req.user` or answers 401. */\nasync function requireAuth(req, res, next) {\n  try {\n    const [scheme, token] = (req.get('authorization') || '').split(' ');\n    if (scheme !== 'Bearer' || !token) {\n      return res.status(401).json({ error: 'authentication required' });\n    }\n    const tokenHash = crypto.createHash('sha256').update(token).digest('hex');\n    const { rows } = await db.query(\n      `SELECT u.id, u.email\n         FROM sessions s JOIN users u ON u.id = s.user_id\n        WHERE s.token_hash = $1 AND s.expires_at > now()`,\n      [tokenHash]\n    );\n    if (rows.length === 0) {\n      return res.status(401).json({ error: 'authentication required' });\n    }\n    req.user = rows[0];\n    return next();\n  } catch (err) {\n    return next(err);\n  }\n}\n\nmodule.exports = { requireAuth };\n"
+  },
+  "bugs": [
+    {
+      "match": "const DISPLAY_NAME = /^(?:",
+      "severity": "medium",
+      "category": "redos",
+      "keywords": [
+        "redos",
+        "catastrophic backtracking",
+        "exponential backtracking",
+        "backtracking",
+        "nested quantifier",
+        "regular expression denial",
+        "regex denial",
+        "blocks the event loop",
+        "event loop"
+      ],
+      "expected": "The nested quantifier (?:[\\w-]+[ .]?)+ with an optional separator backtracks exponentially. A name of a few dozen word characters followed by an invalid one, sent to PATCH /:id, blocks the event loop for every user.",
+      "line": 33,
+      "end_line": 33
+    },
+    {
+      "match": "router.get('/shared/:token', async (req, res) => {",
+      "until": "return res.download(objectPath(rows[0].storage_key), rows[0].name);",
+      "severity": "high",
+      "category": "error-handling",
+      "keywords": [
+        "asynchandler",
+        "async handler",
+        "unhandled rejection",
+        "unhandled promise",
+        "unhandledrejection",
+        "rejected promise",
+        "rejection",
+        "not wrapped",
+        "not caught",
+        "uncaught"
+      ],
+      "expected": "This is the only async route not wrapped in asyncHandler. In Express 4 a rejected query is never passed to next(), so the public request hangs and the unhandled rejection terminates the Node process.",
+      "line": 95,
+      "end_line": 108
+    },
+    {
+      "match": "const imagePath = path.join(PREVIEW_ROOT, String(file.id), req.params.image);",
+      "until": "return res.sendFile(imagePath);",
+      "severity": "critical",
+      "category": "path-traversal",
+      "keywords": [
+        "path traversal",
+        "directory traversal",
+        "traversal",
+        "../",
+        "..%2f",
+        "%2f",
+        "arbitrary file",
+        "outside the preview",
+        "outside preview_root",
+        "escape the preview"
+      ],
+      "expected": "req.params.image is URL-decoded and joined into the path without a containment check, so ..%2f..%2f segments let any user with one file read arbitrary files on the server, including other users' objects.",
+      "line": 203,
+      "end_line": 205
+    },
+    {
+      "match": "await db.query('SELECT id, name FROM files WHERE id = $1', [req.params.id]);",
+      "severity": "critical",
+      "category": "authorization",
+      "keywords": [
+        "ownership",
+        "owner_id",
+        "owner check",
+        "idor",
+        "authorization",
+        "belongs to",
+        "another user's file",
+        "other users' files",
+        "any file",
+        "someone else's file",
+        "findownedfile"
+      ],
+      "expected": "The share route loads the file by id only, without owner_id. Any signed-in user can create a public link for any sequential file id and download another user's file.",
+      "line": 237,
+      "end_line": 237
+    }
+  ],
+  "traps": [
+    {
+      "match": "return res.download(objectPath(file.storage_key), file.name);",
+      "why": "The path is built from a random server-generated storage key; the user-visible name only goes into Content-Disposition, which Express encodes.",
+      "line": 194,
+      "end_line": 194
+    },
+    {
+      "match": "WHERE id = $1 AND used_bytes + $2 <= quota_bytes`,",
+      "why": "Quota check and reservation are one atomic UPDATE, so parallel uploads cannot exceed the quota.",
+      "line": 151,
+      "end_line": 151
+    }
+  ]
+}

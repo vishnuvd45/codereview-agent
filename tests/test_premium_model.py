@@ -89,7 +89,7 @@ def test_reasoning_is_requested_given_room_and_removed(ollama):
     cl = llm.get_client("bug", "deep")
     assert cl.generate("p", Plan).purpose == "right" and cl.model == R1
     asked = ollama.asked[0]
-    assert asked["model"] == R1 and asked["think"] is True and asked["options"]["num_predict"] == 1600 + 3000 and asked["timeout"] >= 1200
+    assert asked["model"] == R1 and asked["think"] is True and asked["options"]["num_predict"] == llm.MAX_OUTPUT["bug"] + 3000 and asked["timeout"] >= 1200
     assert cl.stats.last()["tier"] == "premium"
     llm.get_client("tests", "deep").generate("p", Plan)
     assert ollama.asked[1]["model"] == LARGE and "think" not in ollama.asked[1] and ollama.asked[1]["options"]["num_predict"] == 2500

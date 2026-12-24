@@ -118,10 +118,10 @@ def score_case(case: dict, findings: list[dict], output_text: str = "") -> dict:
     found, correct, hallucinations, exact = set(), 0, 0, 0
     sev_checked, sev_ok = set(), 0
     for f in findings:
-        if any(_hits(f, t) for t in traps):
+        hit = [i for i, b in enumerate(bugs) if _hits(f, b)]
+        if any(_hits(f, t) for t in traps if t.get("keywords") or not hit):     # a trap without keywords may stand next to a bug
             hallucinations += 1
             continue
-        hit = [i for i, b in enumerate(bugs) if _hits(f, b)]
         if hit:
             correct += 1
             found.update(hit)
@@ -227,8 +227,10 @@ def load_cases(only: str | None = None, split: str = "all", suite: str = "all", 
     if split != "all":
         cases = [c for c in cases if c.get("split", "dev") == split]
     if suite == "all":                                  # the original 64 cases, so that new runs stay comparable with old ones
-        cases = [c for c in cases if only or c.get("suite", "v1") != "realistic"]
-    elif suite != "full":
+        cases = [c for c in cases if only or not c.get("suite", "v1").startswith("realistic")]
+    elif suite == "full":                               # the practice files are no measurement: rules were tuned on them
+        cases = [c for c in cases if only or c.get("suite", "v1") != "realistic-dev"]
+    else:
         cases = [c for c in cases if c.get("suite", "v1") == suite]
     if tags:
         want = set(tags.split(","))
@@ -486,9 +488,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--no-model", action="store_true", help="skip configurations that need a model")
     ap.add_argument("--cases", help="comma-separated case ids")
     ap.add_argument("--split", choices=["all", "dev", "heldout"], default="all")
-    ap.add_argument("--suite", choices=["all", "v1", "v2", "realistic", "full"], default="all",
+    ap.add_argument("--suite", choices=["all", "v1", "v2", "realistic", "realistic-dev", "full"], default="all",
                     help="v1 = the original 12 small files (quick check); v2 = 52 small files; all = both, 64 files (default); "
-                         "realistic = 19 files of 200 to 400 lines as in a pull request, held out; full = everything")
+                         "realistic = 19 files of 200 to 400 lines as in a pull request, held out; "
+                         "realistic-dev = 16 such files to tune on; full = everything except realistic-dev")
     ap.add_argument("--tags", help="only cases with one of these tags, e.g. sql,prompt-injection")
     ap.add_argument("--models", help="comma-separated Ollama models to compare (or 'routed'), e.g. "
                                      "qwen2.5-coder:1.5b,qwen2.5-coder:3b,qwen2.5-coder:7b,routed")

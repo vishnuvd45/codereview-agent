@@ -1,0 +1,150 @@
+{
+  "id": "rd_java_reports",
+  "filename": "src/main/java/com/acme/reports/web/ReportController.java",
+  "split": "dev",
+  "suite": "realistic-dev",
+  "tags": [
+    "realistic-dev",
+    "java",
+    "spring",
+    "jdbc",
+    "security"
+  ],
+  "code": "package com.acme.reports.web;\n\nimport com.acme.reports.security.AuthenticatedUser;\nimport java.io.BufferedWriter;\nimport java.io.IOException;\nimport java.io.InputStream;\nimport java.nio.charset.StandardCharsets;\nimport java.nio.file.Files;\nimport java.nio.file.Path;\nimport java.sql.ResultSet;\nimport java.sql.SQLException;\nimport java.time.Instant;\nimport java.util.ArrayList;\nimport java.util.List;\nimport java.util.Locale;\nimport java.util.Map;\nimport java.util.Set;\nimport java.util.UUID;\nimport javax.xml.parsers.DocumentBuilder;\nimport javax.xml.parsers.DocumentBuilderFactory;\nimport javax.xml.parsers.ParserConfigurationException;\nimport org.slf4j.Logger;\nimport org.slf4j.LoggerFactory;\nimport org.springframework.beans.factory.annotation.Value;\nimport org.springframework.core.io.FileSystemResource;\nimport org.springframework.core.io.Resource;\nimport org.springframework.http.HttpHeaders;\nimport org.springframework.http.HttpStatus;\nimport org.springframework.http.MediaType;\nimport org.springframework.http.ResponseEntity;\nimport org.springframework.jdbc.core.JdbcTemplate;\nimport org.springframework.security.access.prepost.PreAuthorize;\nimport org.springframework.security.core.annotation.AuthenticationPrincipal;\nimport org.springframework.transaction.annotation.Transactional;\nimport org.springframework.web.bind.annotation.DeleteMapping;\nimport org.springframework.web.bind.annotation.GetMapping;\nimport org.springframework.web.bind.annotation.PathVariable;\nimport org.springframework.web.bind.annotation.PostMapping;\nimport org.springframework.web.bind.annotation.PutMapping;\nimport org.springframework.web.bind.annotation.RequestBody;\nimport org.springframework.web.bind.annotation.RequestMapping;\nimport org.springframework.web.bind.annotation.RequestParam;\nimport org.springframework.web.bind.annotation.ResponseStatus;\nimport org.springframework.web.bind.annotation.RestController;\nimport org.springframework.web.multipart.MultipartFile;\nimport org.springframework.web.server.ResponseStatusException;\nimport org.w3c.dom.Document;\nimport org.w3c.dom.Element;\nimport org.w3c.dom.NodeList;\nimport org.xml.sax.SAXException;\n\n/**\n * Saved reports of a workspace: listing, editing, CSV export and the import of\n * report definitions from the old desktop tool.\n *\n * <p>All statements are restricted to the workspace of the caller. Exports are\n * written to {@code <export root>/<workspace id>/} and removed by a nightly job.\n */\n@RestController\n@RequestMapping(\"/api/reports\")\npublic class ReportController {\n\n    private static final Logger log = LoggerFactory.getLogger(ReportController.class);\n\n    private static final int PAGE_SIZE = 50;\n    private static final int MAX_TITLE_LENGTH = 200;\n    private static final Set<String> STATUSES = Set.of(\"DRAFT\", \"PUBLISHED\", \"ARCHIVED\");\n\n    private final JdbcTemplate jdbc;\n    private final Path exportRoot;\n    private final List<String> importWarnings = new ArrayList<>();\n\n    public ReportController(JdbcTemplate jdbc, @Value(\"${reports.export-root}\") Path exportRoot) {\n        this.jdbc = jdbc;\n        this.exportRoot = exportRoot.toAbsolutePath().normalize();\n    }\n\n    public record Report(long id, String title, String status, String ownerEmail, Instant updatedAt) {\n    }\n\n    public record ReportUpdate(String title, String status) {\n    }\n\n    public record ReportRow(String label, long units, long amountCents) {\n    }\n\n    public record ImportResult(int imported, List<String> warnings) {\n    }\n\n    /** Lists the reports of the workspace, optionally filtered by title. */\n    @GetMapping\n    @PreAuthorize(\"hasRole('VIEWER')\")\n    public List<Report> list(\n            @AuthenticationPrincipal AuthenticatedUser user,\n            @RequestParam(defaultValue = \"\") String q,\n            @RequestParam(defaultValue = \"updated_at\") String sort,\n            @RequestParam(defaultValue = \"false\") boolean ascending,\n            @RequestParam(defaultValue = \"0\") int page) {\n        if (page < 0) {\n            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, \"page must not be negative\");\n        }\n        String direction = ascending ? \"ASC\" : \"DESC\";\n        String sql = \"SELECT id, title, status, owner_email, updated_at FROM reports\"\n                + \" WHERE workspace_id = ? AND LOWER(title) LIKE ? ESCAPE '!'\"\n                + \" ORDER BY \" + sort + \" \" + direction + \", id\"\n                + \" LIMIT ? OFFSET ?\";\n        return jdbc.query(sql, ReportController::mapReport,\n                user.workspaceId(), containsPattern(q), PAGE_SIZE, (long) page * PAGE_SIZE);\n    }\n\n    @GetMapping(\"/{id}\")\n    @PreAuthorize(\"hasRole('VIEWER')\")\n    public Report get(@AuthenticationPrincipal AuthenticatedUser user, @PathVariable long id) {\n        return requireReport(user, id);\n    }\n\n    /** Changes title and status. Archived reports are read-only. */\n    @PutMapping(\"/{id}\")\n    @PreAuthorize(\"hasRole('EDITOR')\")\n    public Report update(\n            @AuthenticationPrincipal AuthenticatedUser user,\n            @PathVariable long id,\n            @RequestBody ReportUpdate update) {\n        requireTitle(update.title());\n        if (update.status() == null || !STATUSES.contains(update.status())) {\n            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, \"unknown status\");\n        }\n        int changed = jdbc.update(\n                \"UPDATE reports SET title = ?, status = ?, updated_at = CURRENT_TIMESTAMP\"\n                        + \" WHERE id = ? AND workspace_id = ? AND status <> 'ARCHIVED'\",\n                update.title().strip(), update.status(), id, user.workspaceId());\n        Report current = requireReport(user, id);\n        if (changed == 0) {\n            throw new ResponseStatusException(HttpStatus.CONFLICT, \"report is archived\");\n        }\n        return current;\n    }\n\n    /** Removes a report together with its rows. */\n    @DeleteMapping(\"/{id}\")\n    @ResponseStatus(HttpStatus.NO_CONTENT)\n    @Transactional\n    public void delete(@AuthenticationPrincipal AuthenticatedUser user, @PathVariable long id) {\n        requireReport(user, id);\n        jdbc.update(\"DELETE FROM report_rows WHERE report_id = ?\", id);\n        jdbc.update(\"DELETE FROM reports WHERE id = ? AND workspace_id = ?\", id, user.workspaceId());\n        log.info(\"report {} deleted by user {}\", id, user.id());\n    }\n\n    /** Writes the rows of a report, at most a few thousand, to a CSV file and returns its name. */\n    @PostMapping(\"/{id}/exports\")\n    @PreAuthorize(\"hasRole('VIEWER')\")\n    @ResponseStatus(HttpStatus.CREATED)\n    public Map<String, String> export(\n            @AuthenticationPrincipal AuthenticatedUser user, @PathVariable long id) throws IOException {\n        requireReport(user, id);\n        List<ReportRow> rows = jdbc.query(\n                \"SELECT label, units, amount_cents FROM report_rows WHERE report_id = ? ORDER BY position\",\n                (rs, n) -> new ReportRow(rs.getString(\"label\"), rs.getLong(\"units\"), rs.getLong(\"amount_cents\")),\n                id);\n\n        Path directory = Files.createDirectories(workspaceDirectory(user));\n        String fileName = \"report-\" + id + \"-\" + UUID.randomUUID() + \".csv\";\n        try (BufferedWriter out = Files.newBufferedWriter(directory.resolve(fileName), StandardCharsets.UTF_8)) {\n            out.write(\"label,units,amount_cents\\r\\n\");\n            for (ReportRow row : rows) {\n                out.write(csvCell(row.label()) + \",\" + row.units() + \",\" + row.amountCents() + \"\\r\\n\");\n            }\n        }\n        return Map.of(\"file\", fileName);\n    }\n\n    /** Streams an export that was created by {@link #export}. */\n    @GetMapping(\"/exports/download\")\n    @PreAuthorize(\"hasRole('VIEWER')\")\n    public ResponseEntity<Resource> download(\n            @AuthenticationPrincipal AuthenticatedUser user, @RequestParam String file) {\n        Path path = workspaceDirectory(user).resolve(file);\n        if (!Files.isRegularFile(path)) {\n            throw new ResponseStatusException(HttpStatus.NOT_FOUND, \"export not found\");\n        }\n        return ResponseEntity.ok()\n                .contentType(new MediaType(\"text\", \"csv\", StandardCharsets.UTF_8))\n                .header(HttpHeaders.CONTENT_DISPOSITION, \"attachment; filename=\\\"report.csv\\\"\")\n                .body(new FileSystemResource(path));\n    }\n\n    /**\n     * Imports the XML file of the desktop tool. Every {@code <report>} element\n     * becomes a draft; elements without a usable title are skipped and reported.\n     */\n    @PostMapping(\"/import\")\n    @PreAuthorize(\"hasRole('EDITOR')\")\n    @Transactional\n    public ImportResult importDefinitions(\n            @AuthenticationPrincipal AuthenticatedUser user, @RequestParam MultipartFile file)\n            throws IOException {\n        importWarnings.clear();\n        NodeList nodes = parse(file).getElementsByTagName(\"report\");\n        int imported = 0;\n        for (int i = 0; i < nodes.getLength(); i++) {\n            Element element = (Element) nodes.item(i);\n            String title = childText(element, \"title\");\n            if (title.isBlank() || title.length() > MAX_TITLE_LENGTH) {\n                importWarnings.add(\"report \" + (i + 1) + \" has no usable title: \\\"\" + abbreviate(title) + \"\\\"\");\n                continue;\n            }\n            jdbc.update(\n                    \"INSERT INTO reports (workspace_id, title, description, status, owner_email, updated_at)\"\n                            + \" VALUES (?, ?, ?, 'DRAFT', ?, CURRENT_TIMESTAMP)\",\n                    user.workspaceId(), title, childText(element, \"description\"), user.email());\n            imported++;\n        }\n        log.info(\"user {} imported {} reports\", user.id(), imported);\n        return new ImportResult(imported, List.copyOf(importWarnings));\n    }\n\n    private static Document parse(MultipartFile file) throws IOException {\n        try (InputStream in = file.getInputStream()) {\n            DocumentBuilderFactory factory = DocumentBuilderFactory.newInstance();\n            factory.setNamespaceAware(false);\n            DocumentBuilder builder = factory.newDocumentBuilder();\n            return builder.parse(in);\n        } catch (SAXException e) {\n            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, \"file is not well-formed XML\", e);\n        } catch (ParserConfigurationException e) {\n            throw new IllegalStateException(\"no XML parser available\", e);\n        }\n    }\n\n    /** Trimmed text of the first child element with that name, \"\" when absent. */\n    private static String childText(Element parent, String name) {\n        NodeList children = parent.getElementsByTagName(name);\n        return children.getLength() == 0 ? \"\" : children.item(0).getTextContent().strip();\n    }\n\n    private Report requireReport(AuthenticatedUser user, long id) {\n        List<Report> found = jdbc.query(\n                \"SELECT id, title, status, owner_email, updated_at FROM reports\"\n                        + \" WHERE id = ? AND workspace_id = ?\",\n                ReportController::mapReport, id, user.workspaceId());\n        if (found.isEmpty()) {\n            throw new ResponseStatusException(HttpStatus.NOT_FOUND, \"report not found\");\n        }\n        return found.get(0);\n    }\n\n    private Path workspaceDirectory(AuthenticatedUser user) {\n        return exportRoot.resolve(Long.toString(user.workspaceId()));\n    }\n\n    private static void requireTitle(String title) {\n        if (title == null || title.isBlank() || title.length() > MAX_TITLE_LENGTH) {\n            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, \"title must have 1 to 200 characters\");\n        }\n    }\n\n    private static Report mapReport(ResultSet rs, int rowNumber) throws SQLException {\n        return new Report(\n                rs.getLong(\"id\"),\n                rs.getString(\"title\"),\n                rs.getString(\"status\"),\n                rs.getString(\"owner_email\"),\n                rs.getTimestamp(\"updated_at\").toInstant());\n    }\n\n    /** LIKE pattern that matches the text literally anywhere in the column. */\n    private static String containsPattern(String text) {\n        String escaped = text.toLowerCase(Locale.ROOT)\n                .replace(\"!\", \"!!\").replace(\"%\", \"!%\").replace(\"_\", \"!_\");\n        return \"%\" + escaped + \"%\";\n    }\n\n    /**\n     * Quotes a CSV cell. Labels are free text, so a leading formula character is\n     * prefixed to keep spreadsheet programs from evaluating it.\n     */\n    private static String csvCell(String value) {\n        if (value == null || value.isEmpty()) {\n            return \"\";\n        }\n        String text = \"=+-@\\t\\r\".indexOf(value.charAt(0)) >= 0 ? \"'\" + value : value;\n        return \"\\\"\" + text.replace(\"\\\"\", \"\\\"\\\"\") + \"\\\"\";\n    }\n\n    private static String abbreviate(String text) {\n        return text.length() <= 40 ? text : text.substring(0, 40) + \"...\";\n    }\n}\n",
+  "context_files": {
+    "src/main/java/com/acme/reports/security/AuthenticatedUser.java": "package com.acme.reports.security;\n\n/** Principal placed in the security context by the token filter. */\npublic record AuthenticatedUser(long id, long workspaceId, String email) {\n}\n",
+    "src/main/java/com/acme/reports/security/SecurityConfig.java": "package com.acme.reports.security;\n\nimport org.springframework.context.annotation.Bean;\nimport org.springframework.context.annotation.Configuration;\nimport org.springframework.security.config.annotation.method.configuration.EnableMethodSecurity;\nimport org.springframework.security.config.annotation.web.builders.HttpSecurity;\nimport org.springframework.security.config.http.SessionCreationPolicy;\nimport org.springframework.security.web.SecurityFilterChain;\nimport org.springframework.security.web.authentication.UsernamePasswordAuthenticationFilter;\n\n/**\n * Every API call needs a valid bearer token. Roles (VIEWER, EDITOR, ADMIN) are\n * checked per endpoint with {@code @PreAuthorize}; the token filter grants the\n * lower roles along with the assigned one.\n */\n@Configuration\n@EnableMethodSecurity\npublic class SecurityConfig {\n\n    @Bean\n    SecurityFilterChain api(HttpSecurity http, TokenFilter tokenFilter) throws Exception {\n        return http\n                .csrf(csrf -> csrf.disable()) // bearer tokens only, no cookies\n                .sessionManagement(s -> s.sessionCreationPolicy(SessionCreationPolicy.STATELESS))\n                .authorizeHttpRequests(auth -> auth.anyRequest().authenticated())\n                .addFilterBefore(tokenFilter, UsernamePasswordAuthenticationFilter.class)\n                .build();\n    }\n}\n"
+  },
+  "bugs": [
+    {
+      "match": "\" ORDER BY \" + sort + \" \" + direction",
+      "severity": "critical",
+      "category": "sql-injection",
+      "keywords": [
+        "sql injection",
+        "injection via sort",
+        "order by",
+        "sort parameter",
+        "concatenat",
+        "allowlist",
+        "whitelist",
+        "allow-list",
+        "unvalidated sort",
+        "untrusted sort"
+      ],
+      "expected": "The request parameter sort is concatenated into ORDER BY without an allow-list. A viewer can inject expressions or subqueries and read data of other workspaces.",
+      "line": 105,
+      "end_line": 105
+    },
+    {
+      "match": "Path path = workspaceDirectory(user).resolve(file);",
+      "severity": "critical",
+      "category": "path-traversal",
+      "keywords": [
+        "path traversal",
+        "directory traversal",
+        "../",
+        "normalize",
+        "startswith",
+        "arbitrary file",
+        "outside the export",
+        "outside the workspace",
+        "absolute path",
+        "escape the directory"
+      ],
+      "expected": "file comes from the client and is resolved without normalising or checking that it stays inside the workspace directory. \"../2/x.csv\" or an absolute path returns exports of other tenants or any readable file.",
+      "line": 178,
+      "end_line": 178
+    },
+    {
+      "match": "DocumentBuilderFactory factory = DocumentBuilderFactory.newInstance();",
+      "until": "return builder.parse(in);",
+      "severity": "high",
+      "category": "xxe",
+      "keywords": [
+        "xxe",
+        "external entit",
+        "doctype",
+        "disallow-doctype-decl",
+        "secure processing",
+        "secure_processing",
+        "entity expansion",
+        "billion laughs",
+        "dtd"
+      ],
+      "expected": "The XML parser runs with default settings, so an uploaded file can declare external entities and read local files or reach internal URLs (XXE).",
+      "line": 220,
+      "end_line": 223
+    },
+    {
+      "match": "@DeleteMapping(\"/{id}\")",
+      "until": "public void delete(",
+      "severity": "high",
+      "category": "authorization",
+      "keywords": [
+        "preauthorize",
+        "missing authorization",
+        "missing authorisation",
+        "missing role",
+        "role check",
+        "no role",
+        "hasrole",
+        "any authenticated",
+        "viewer can delete",
+        "viewers can delete",
+        "permission check",
+        "access control"
+      ],
+      "expected": "delete is the only endpoint without @PreAuthorize. SecurityConfig only demands authentication, so a read-only viewer can delete reports of the workspace.",
+      "line": 140,
+      "end_line": 143
+    },
+    {
+      "match": "private final List<String> importWarnings = new ArrayList<>();",
+      "severity": "high",
+      "category": "concurrency",
+      "keywords": [
+        "importwarnings",
+        "shared mutable",
+        "shared state",
+        "singleton",
+        "thread-safe",
+        "thread safe",
+        "threadsafe",
+        "concurrent import",
+        "concurrent request",
+        "race condition",
+        "instance field"
+      ],
+      "expected": "The controller is a singleton, so concurrent imports share this ArrayList: warnings are lost or shown to users of another workspace, and the list can throw ConcurrentModificationException.",
+      "line": 71,
+      "end_line": 71
+    }
+  ],
+  "traps": [
+    {
+      "match": "\" WHERE workspace_id = ? AND LOWER(title) LIKE ? ESCAPE '!'\"",
+      "why": "The search text is bound as a parameter and containsPattern escapes the LIKE wildcards.",
+      "line": 104,
+      "end_line": 104
+    },
+    {
+      "match": "jdbc.update(\"DELETE FROM report_rows WHERE report_id = ?\", id);",
+      "why": "requireReport has already checked that the report belongs to the workspace, and the method is transactional.",
+      "line": 145,
+      "end_line": 145
+    },
+    {
+      "match": "directory.resolve(fileName), StandardCharsets.UTF_8)",
+      "why": "The file name is generated from a numeric id and a random UUID, so the client cannot influence the path.",
+      "line": 164,
+      "end_line": 164
+    },
+    {
+      "match": "String text = \"=+-@\\t\\r\".indexOf(value.charAt(0)) >= 0",
+      "why": "Prefixing the apostrophe is deliberate protection against CSV formula injection.",
+      "line": 282,
+      "end_line": 282
+    }
+  ]
+}

@@ -1,0 +1,139 @@
+{
+  "id": "rd_celery_imports",
+  "filename": "app/tasks/imports.py",
+  "split": "dev",
+  "suite": "realistic-dev",
+  "tags": [
+    "realistic-dev",
+    "python",
+    "celery",
+    "psycopg2",
+    "path-traversal",
+    "resource-leak",
+    "idempotency"
+  ],
+  "code": "\"\"\"Background tasks that import customer files.\n\nAn account uploads either one CSV file or a ZIP archive with a CSV and the\ndocuments that belong to the customers. The upload endpoint stores the file in\nthe bucket, inserts a row in `imports` with status 'running' and queues one of\nthe tasks below.\n\"\"\"\nimport csv\nimport logging\nimport os\nimport re\nimport shutil\nimport tempfile\nimport zipfile\n\nimport psycopg2\nimport requests\nfrom celery import shared_task\n\nfrom app import mailer, storage\nfrom app.config import PARTNER_FEEDS\nfrom app.db import pool\n\nlogger = logging.getLogger(__name__)\n\nMAX_UPLOAD_BYTES = 50 * 1024 * 1024\nMAX_UNPACKED_BYTES = 500 * 1024 * 1024\nMAX_ARCHIVE_FILES = 2_000\nREQUIRED_COLUMNS = {\"external_id\", \"email\", \"name\"}\nEMAIL_RE = re.compile(r\"[^@\\s]+@[^@\\s]+\\.[^@\\s]+\")\n\nUPSERT_CUSTOMER = \"\"\"\n    INSERT INTO customers (account_id, external_id, email, name)\n    VALUES (%s, %s, %s, %s)\n    ON CONFLICT (account_id, external_id)\n    DO UPDATE SET email = EXCLUDED.email, name = EXCLUDED.name\n    RETURNING (xmax = 0) AS created\n\"\"\"\n\n\nclass ImportRejected(Exception):\n    \"\"\"The file cannot be imported; the text is shown to the account.\"\"\"\n\n\ndef _load_import(conn, import_id):\n    \"\"\"Return (account_id, storage_key) of an import.\"\"\"\n    with conn.cursor() as cur:\n        cur.execute(\"SELECT account_id, storage_key FROM imports WHERE id = %s\", (import_id,))\n        row = cur.fetchone()\n    if row is None:\n        raise ImportRejected(\"Import does not exist\")\n    return row\n\n\ndef _set_status(import_id, status, message=None, imported=None):\n    \"\"\"Record the outcome in a transaction of its own.\"\"\"\n    conn = pool.getconn()\n    try:\n        with conn, conn.cursor() as cur:\n            cur.execute(\n                \"UPDATE imports SET status = %s, message = %s, imported = %s,\"\n                \" updated_at = now() WHERE id = %s\",\n                (status, message, imported, import_id),\n            )\n    finally:\n        pool.putconn(conn)\n\n\ndef _fetch_upload(storage_key, path):\n    \"\"\"Copy an upload from the bucket to a local file, refusing oversized ones.\"\"\"\n    if storage.size_of(storage_key) > MAX_UPLOAD_BYTES:\n        raise ImportRejected(\"File is larger than 50 MB\")\n    storage.download_to(storage_key, path)\n\n\ndef _read_customers(path):\n    \"\"\"Yield (external_id, email, name) for every row, checking each one.\"\"\"\n    with open(path, newline=\"\", encoding=\"utf-8-sig\") as handle:\n        reader = csv.DictReader(handle)\n        try:\n            missing = REQUIRED_COLUMNS - set(reader.fieldnames or [])\n            if missing:\n                raise ImportRejected(\"Missing columns: \" + \", \".join(sorted(missing)))\n            for row in reader:\n                external_id = (row[\"external_id\"] or \"\").strip()\n                email = (row[\"email\"] or \"\").strip().lower()\n                name = (row[\"name\"] or \"\").strip()\n                if not external_id or len(email) > 254 or not EMAIL_RE.fullmatch(email):\n                    raise ImportRejected(f\"Line {reader.line_num}: invalid id or email\")\n                yield external_id, email, name\n        except (UnicodeDecodeError, csv.Error) as exc:\n            raise ImportRejected(\"File is not a valid UTF-8 CSV\") from exc\n\n\ndef _unpack(archive_path, target_dir):\n    \"\"\"Unpack an archive below target_dir and return the paths of its files.\"\"\"\n    paths = []\n    with zipfile.ZipFile(archive_path) as archive:\n        members = [info for info in archive.infolist() if not info.is_dir()]\n        if len(members) > MAX_ARCHIVE_FILES:\n            raise ImportRejected(\"Archive has too many files\")\n        if sum(info.file_size for info in members) > MAX_UNPACKED_BYTES:\n            raise ImportRejected(\"Archive is too large when unpacked\")\n        for info in members:\n            path = os.path.join(target_dir, info.filename)\n            os.makedirs(os.path.dirname(path), exist_ok=True)\n            with archive.open(info) as source, open(path, \"wb\") as target:\n                shutil.copyfileobj(source, target)\n            paths.append(path)\n    return paths\n\n\n@shared_task(bind=True, max_retries=5, default_retry_delay=60)\ndef import_customers(self, import_id):\n    \"\"\"Import one CSV file. All rows are stored in one transaction or none.\"\"\"\n    conn = pool.getconn()\n    imported = 0\n    rejected = None\n    try:\n        account_id, storage_key = _load_import(conn, import_id)\n        with tempfile.TemporaryDirectory(prefix=\"import-\") as workdir:\n            path = os.path.join(workdir, \"customers.csv\")\n            _fetch_upload(storage_key, path)\n            with conn.cursor() as cur:\n                for external_id, email, name in _read_customers(path):\n                    cur.execute(UPSERT_CUSTOMER, (account_id, external_id, email, name))\n                    created = cur.fetchone()[0]\n                    if created:\n                        mailer.send_welcome(email, name)\n                    imported += 1\n        conn.commit()\n    except ImportRejected as exc:\n        conn.rollback()\n        rejected = str(exc)\n    except psycopg2.OperationalError as exc:\n        logger.warning(\"import %s: database problem, trying again\", import_id)\n        raise self.retry(exc=exc)\n    finally:\n        pool.putconn(conn)\n    if rejected is not None:\n        _set_status(import_id, \"failed\", message=rejected)\n        return\n    _set_status(import_id, \"done\", imported=imported)\n    logger.info(\"import %s finished with %s customers\", import_id, imported)\n\n\n@shared_task\ndef import_documents(import_id):\n    \"\"\"Unpack a ZIP archive and store its files as documents of the account.\"\"\"\n    conn = pool.getconn()\n    try:\n        account_id, storage_key = _load_import(conn, import_id)\n    except ImportRejected:\n        logger.warning(\"import %s does not exist\", import_id)\n        return\n    finally:\n        pool.putconn(conn)\n\n    try:\n        with tempfile.TemporaryDirectory(prefix=\"import-\") as workdir:\n            archive_path = os.path.join(workdir, \"upload.zip\")\n            _fetch_upload(storage_key, archive_path)\n            unpack_dir = os.path.join(workdir, \"files\")\n            paths = _unpack(archive_path, unpack_dir)\n            for path in paths:\n                name = os.path.relpath(path, unpack_dir)\n                storage.upload_from(path, f\"documents/{account_id}/{import_id}/{name}\")\n    except (zipfile.BadZipFile, RuntimeError):\n        # RuntimeError covers encrypted members and unknown compression methods.\n        _set_status(import_id, \"failed\", message=\"File is not a readable ZIP archive\")\n        return\n    except ImportRejected as exc:\n        _set_status(import_id, \"failed\", message=str(exc))\n        return\n    _set_status(import_id, \"done\", imported=len(paths))\n\n\n@shared_task(bind=True, max_retries=3, default_retry_delay=300)\ndef sync_partner_feed(self, partner, account_id):\n    \"\"\"Fetch the nightly export of a partner and update its customers.\n\n    Partner customers get no welcome mail, the partner writes to them itself.\n    \"\"\"\n    url = PARTNER_FEEDS[partner]\n    try:\n        response = requests.get(url, timeout=(5, 60))\n        response.raise_for_status()\n    except requests.RequestException as exc:\n        raise self.retry(exc=exc)\n\n    with tempfile.TemporaryDirectory(prefix=\"feed-\") as workdir:\n        path = os.path.join(workdir, \"customers.csv\")\n        with open(path, \"wb\") as handle:\n            handle.write(response.content)\n        conn = pool.getconn()\n        try:\n            with conn, conn.cursor() as cur:\n                for external_id, email, name in _read_customers(path):\n                    cur.execute(UPSERT_CUSTOMER, (account_id, external_id, email, name))\n        finally:\n            pool.putconn(conn)\n    logger.info(\"feed of %s synced for account %s\", partner, account_id)\n\n\n@shared_task\ndef expire_stuck_imports(max_age_hours=6):\n    \"\"\"Mark imports as failed whose worker went away. Runs every ten minutes.\"\"\"\n    conn = pool.getconn()\n    with conn.cursor() as cur:\n        cur.execute(\n            \"SELECT id FROM imports WHERE status = 'running'\"\n            \" AND updated_at < now() - make_interval(hours => %s)\",\n            (max_age_hours,),\n        )\n        stuck = [row[0] for row in cur.fetchall()]\n    if not stuck:\n        return 0\n    with conn, conn.cursor() as cur:\n        cur.execute(\n            \"UPDATE imports SET status = 'failed', message = 'Import timed out',\"\n            \" updated_at = now() WHERE id = ANY(%s) AND status = 'running'\",\n            (stuck,),\n        )\n        expired = cur.rowcount\n    pool.putconn(conn)\n    logger.warning(\"expired %s stuck imports\", expired)\n    return expired\n",
+  "context_files": {
+    "app/db.py": "\"\"\"PostgreSQL connection pool shared by the workers.\"\"\"\nimport os\n\nfrom psycopg2.pool import ThreadedConnectionPool\n\n# getconn() raises PoolError once all connections are handed out; a connection\n# goes back with putconn(), which also rolls back an open transaction.\npool = ThreadedConnectionPool(1, 10, dsn=os.environ[\"DATABASE_URL\"])\n",
+    "app/storage.py": "\"\"\"Access to the bucket with uploaded files.\"\"\"\n\n\ndef size_of(key: str) -> int:\n    \"\"\"Size of the object in bytes.\"\"\"\n    raise NotImplementedError\n\n\ndef download_to(key: str, path: str) -> None:\n    \"\"\"Stream the object to a local file.\"\"\"\n    raise NotImplementedError\n\n\ndef upload_from(path: str, key: str) -> None:\n    \"\"\"Store a local file under the key, replacing an older version.\"\"\"\n    raise NotImplementedError\n",
+    "app/mailer.py": "\"\"\"Transactional mail.\"\"\"\n\n\ndef send_welcome(email: str, name: str) -> None:\n    \"\"\"Send the welcome mail right away through the mail provider's API.\"\"\"\n    raise NotImplementedError\n",
+    "app/config.py": "\"\"\"Worker settings.\"\"\"\n\n# Nightly exports of the partners we have a contract with; edited by the ops team.\nPARTNER_FEEDS = {\n    \"northwind\": \"https://exports.northwind.example/customers.csv\",\n    \"contoso\": \"https://data.contoso.example/feeds/customers.csv\",\n}\n"
+  },
+  "bugs": [
+    {
+      "match": "path = os.path.join(target_dir, info.filename)",
+      "until": "shutil.copyfileobj(source, target)",
+      "severity": "critical",
+      "category": "path-traversal",
+      "keywords": [
+        "zip slip",
+        "zip-slip",
+        "path traversal",
+        "directory traversal",
+        "../",
+        "outside target_dir",
+        "outside the target",
+        "outside of the target",
+        "absolute path",
+        "arbitrary file",
+        "escape the target",
+        "member name"
+      ],
+      "expected": "Member names are joined to the target directory unchecked, so an archive with ../ or absolute names writes files anywhere the worker can write.",
+      "line": 105,
+      "end_line": 108
+    },
+    {
+      "match": "mailer.send_welcome(email, name)",
+      "severity": "high",
+      "category": "idempotency",
+      "keywords": [
+        "retry",
+        "retries",
+        "retried",
+        "duplicate email",
+        "duplicate welcome",
+        "duplicate mail",
+        "sent again",
+        "send again",
+        "resend",
+        "re-send",
+        "idempoten",
+        "before the commit",
+        "rolled back",
+        "rollback"
+      ],
+      "expected": "Welcome mails go out inside the open transaction; when a database error rolls it back and the task retries, the same customers are created again and get the mail up to six times, or get it although the import failed.",
+      "line": 129,
+      "end_line": 129
+    },
+    {
+      "match": "response = requests.get(url, timeout=(5, 60))",
+      "until": "handle.write(response.content)",
+      "severity": "medium",
+      "category": "resource",
+      "keywords": [
+        "stream=true",
+        "stream",
+        "unbounded",
+        "size limit",
+        "no limit",
+        "entire response",
+        "whole response",
+        "full response",
+        "into memory",
+        "in memory",
+        "memory exhaustion",
+        "out of memory",
+        "response.content",
+        "max_upload_bytes"
+      ],
+      "expected": "The partner response is read into memory completely without a size limit, so a huge or broken export can exhaust the memory of the worker.",
+      "line": 186,
+      "end_line": 194
+    },
+    {
+      "match": "if not stuck:",
+      "until": "pool.putconn(conn)",
+      "severity": "high",
+      "category": "resource-leak",
+      "keywords": [
+        "leak",
+        "putconn",
+        "never returned",
+        "not returned",
+        "not released",
+        "never released",
+        "pool exhaust",
+        "exhausts the pool",
+        "exhaust the pool",
+        "connection pool",
+        "early return",
+        "finally"
+      ],
+      "expected": "When nothing is stuck, the normal case, the function returns without putconn (an exception skips it too), so every run loses a connection and the pool of 10 is soon empty.",
+      "line": 216,
+      "end_line": 225
+    }
+  ],
+  "traps": [
+    {
+      "match": "if sum(info.file_size for info in members) > MAX_UNPACKED_BYTES:",
+      "why": "zipfile never yields more than the declared file_size of a member, so this check does bound the unpacked size.",
+      "line": 102,
+      "end_line": 102
+    },
+    {
+      "match": "url = PARTNER_FEEDS[partner]",
+      "why": "Fixed list of partner URLs from the config, not user input, so no SSRF.",
+      "line": 184,
+      "end_line": 184
+    },
+    {
+      "match": "RETURNING (xmax = 0) AS created",
+      "why": "Known PostgreSQL idiom to tell an insert from an update in an upsert.",
+      "line": 37,
+      "end_line": 37
+    }
+  ]
+}

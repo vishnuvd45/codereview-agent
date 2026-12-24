@@ -1,0 +1,130 @@
+{
+  "id": "rd_fastapi_tickets",
+  "filename": "app/routes/tickets.py",
+  "split": "dev",
+  "suite": "realistic-dev",
+  "tags": [
+    "realistic-dev",
+    "python",
+    "fastapi",
+    "sqlalchemy",
+    "authorization",
+    "race"
+  ],
+  "code": "\"\"\"Support ticket endpoints.\n\nCustomers work with the tickets they opened themselves. Agents and admins see\nthe whole queue, can leave internal notes and move tickets between each other.\n\"\"\"\nimport logging\nfrom datetime import datetime\nfrom typing import Literal\n\nfrom fastapi import APIRouter, Depends, HTTPException, Query, status\nfrom pydantic import BaseModel, ConfigDict, Field\nfrom sqlalchemy import func, select, update\nfrom sqlalchemy.orm import Session\n\nfrom app import storage\nfrom app.deps import get_current_user, get_db, require_admin, require_agent\nfrom app.models import Attachment, Comment, Ticket, User, utcnow\n\nlogger = logging.getLogger(__name__)\n\nrouter = APIRouter(prefix=\"/tickets\", tags=[\"tickets\"])\n\nDOWNLOAD_LINK_SECONDS = 300\n\nPriority = Literal[\"low\", \"normal\", \"high\", \"urgent\"]\nStatus = Literal[\"open\", \"pending\", \"closed\"]\n\n\nclass TicketCreate(BaseModel):\n    subject: str = Field(min_length=3, max_length=200)\n    body: str = Field(min_length=1, max_length=20_000)\n    priority: Priority = \"normal\"\n\n\nclass TicketOut(BaseModel):\n    model_config = ConfigDict(from_attributes=True)\n\n    id: int\n    requester_id: int\n    assignee_id: int | None\n    subject: str\n    status: str\n    priority: str\n    created_at: datetime\n    updated_at: datetime\n    closed_at: datetime | None\n\n\nclass TicketPage(BaseModel):\n    items: list[TicketOut]\n    total: int\n    page: int\n    per_page: int\n\n\nclass CommentCreate(BaseModel):\n    body: str = Field(min_length=1, max_length=20_000)\n    internal: bool = False\n\n\nclass CommentOut(BaseModel):\n    model_config = ConfigDict(from_attributes=True)\n\n    id: int\n    author_id: int\n    body: str\n    internal: bool\n    created_at: datetime\n\n\nclass AttachmentOut(BaseModel):\n    model_config = ConfigDict(from_attributes=True)\n\n    id: int\n    filename: str\n    size_bytes: int\n\n\nclass DownloadLink(BaseModel):\n    filename: str\n    url: str\n    expires_in: int\n\n\nclass ReassignRequest(BaseModel):\n    from_agent_id: int\n    to_agent_id: int\n\n\ndef _visible_ticket(db: Session, ticket_id: int, user: User, *, lock: bool = False) -> Ticket:\n    \"\"\"Load a ticket the user may see.\n\n    Someone else's ticket answers 404 as well, so ids cannot be enumerated.\n    \"\"\"\n    stmt = select(Ticket).where(Ticket.id == ticket_id)\n    if not user.is_staff:\n        stmt = stmt.where(Ticket.requester_id == user.id)\n    if lock:\n        stmt = stmt.with_for_update()\n    ticket = db.scalars(stmt).one_or_none()\n    if ticket is None:\n        raise HTTPException(status_code=404, detail=\"Ticket not found\")\n    return ticket\n\n\n@router.get(\"\", response_model=TicketPage)\ndef list_tickets(\n    status_filter: Status | None = Query(default=None, alias=\"status\"),\n    q: str | None = Query(default=None, max_length=100),\n    page: int = Query(default=1, ge=1),\n    per_page: int = Query(default=25, ge=1, le=100),\n    db: Session = Depends(get_db),\n    user: User = Depends(get_current_user),\n):\n    \"\"\"Newest tickets first, limited to the caller's own unless they are staff.\"\"\"\n    conditions = []\n    if not user.is_staff:\n        conditions.append(Ticket.requester_id == user.id)\n    if status_filter:\n        conditions.append(Ticket.status == status_filter)\n    if q:\n        conditions.append(Ticket.subject.icontains(q, autoescape=True))\n\n    total = db.scalar(select(func.count()).select_from(Ticket).where(*conditions))\n    rows = db.scalars(\n        select(Ticket)\n        .where(*conditions)\n        .order_by(Ticket.created_at.desc(), Ticket.id.desc())\n        .offset(page * per_page)\n        .limit(per_page)\n    ).all()\n    return TicketPage(items=rows, total=total, page=page, per_page=per_page)\n\n\n@router.post(\"\", response_model=TicketOut, status_code=status.HTTP_201_CREATED)\ndef create_ticket(\n    payload: TicketCreate,\n    db: Session = Depends(get_db),\n    user: User = Depends(get_current_user),\n):\n    \"\"\"Open a ticket; the description becomes its first comment.\"\"\"\n    ticket = Ticket(requester_id=user.id, subject=payload.subject, priority=payload.priority)\n    ticket.comments.append(Comment(author_id=user.id, body=payload.body))\n    db.add(ticket)\n    db.commit()\n    logger.info(\"ticket %s opened by user %s\", ticket.id, user.id)\n    return ticket\n\n\n@router.post(\"/reassign\")\ndef reassign_tickets(\n    payload: ReassignRequest,\n    db: Session = Depends(get_db),\n    admin: User = Depends(require_admin),\n):\n    \"\"\"Hand every unfinished ticket of one agent to another, e.g. before a leave.\"\"\"\n    target = db.get(User, payload.to_agent_id)\n    if target is None or not target.active or not target.is_staff:\n        raise HTTPException(status_code=422, detail=\"Target must be an active agent\")\n    result = db.execute(\n        update(Ticket)\n        .where(Ticket.assignee_id == payload.from_agent_id, Ticket.status != \"closed\")\n        .values(assignee_id=target.id)\n    )\n    db.commit()\n    logger.info(\n        \"admin %s moved %s tickets from %s to %s\",\n        admin.id, result.rowcount, payload.from_agent_id, target.id,\n    )\n    return {\"moved\": result.rowcount}\n\n\n@router.get(\"/attachments/{attachment_id}\", response_model=DownloadLink)\ndef download_attachment(\n    attachment_id: int,\n    db: Session = Depends(get_db),\n    user: User = Depends(get_current_user),\n):\n    \"\"\"Return a short-lived link to the stored file.\"\"\"\n    attachment = db.get(Attachment, attachment_id)\n    if attachment is None:\n        raise HTTPException(status_code=404, detail=\"Attachment not found\")\n    url = storage.signed_url(\n        attachment.storage_key, attachment.filename, expires_in=DOWNLOAD_LINK_SECONDS\n    )\n    logger.info(\"user %s fetched attachment %s\", user.id, attachment.id)\n    return DownloadLink(filename=attachment.filename, url=url, expires_in=DOWNLOAD_LINK_SECONDS)\n\n\n@router.get(\"/{ticket_id}\", response_model=TicketOut)\ndef get_ticket(\n    ticket_id: int,\n    db: Session = Depends(get_db),\n    user: User = Depends(get_current_user),\n):\n    return _visible_ticket(db, ticket_id, user)\n\n\n@router.get(\"/{ticket_id}/comments\", response_model=list[CommentOut])\ndef list_comments(\n    ticket_id: int,\n    db: Session = Depends(get_db),\n    user: User = Depends(get_current_user),\n):\n    \"\"\"Conversation in order. Internal notes are shown to staff only.\"\"\"\n    ticket = _visible_ticket(db, ticket_id, user)\n    stmt = select(Comment).where(Comment.ticket_id == ticket.id)\n    if not user.is_staff:\n        stmt = stmt.where(Comment.internal.is_(False))\n    return db.scalars(stmt.order_by(Comment.created_at, Comment.id)).all()\n\n\n@router.post(\n    \"/{ticket_id}/comments\", response_model=CommentOut, status_code=status.HTTP_201_CREATED\n)\ndef add_comment(\n    ticket_id: int,\n    payload: CommentCreate,\n    db: Session = Depends(get_db),\n    user: User = Depends(get_current_user),\n):\n    \"\"\"Reply on a ticket. A customer reply puts a pending ticket back in the queue.\"\"\"\n    if payload.internal and not user.is_staff:\n        raise HTTPException(status_code=403, detail=\"Only staff can write internal notes\")\n    ticket = _visible_ticket(db, ticket_id, user, lock=True)\n    if ticket.status == \"closed\":\n        raise HTTPException(status_code=409, detail=\"Ticket is closed\")\n\n    comment = Comment(\n        ticket_id=ticket.id, author_id=user.id, body=payload.body, internal=payload.internal\n    )\n    db.add(comment)\n    if user.id == ticket.requester_id and ticket.status == \"pending\":\n        ticket.status = \"open\"\n    ticket.updated_at = utcnow()\n    db.commit()\n    return comment\n\n\n@router.get(\"/{ticket_id}/attachments\", response_model=list[AttachmentOut])\ndef list_attachments(\n    ticket_id: int,\n    db: Session = Depends(get_db),\n    user: User = Depends(get_current_user),\n):\n    ticket = _visible_ticket(db, ticket_id, user)\n    return ticket.attachments\n\n\n@router.post(\"/{ticket_id}/claim\", response_model=TicketOut)\ndef claim_ticket(\n    ticket_id: int,\n    db: Session = Depends(get_db),\n    agent: User = Depends(require_agent),\n):\n    \"\"\"Take an unassigned ticket from the queue.\"\"\"\n    ticket = _visible_ticket(db, ticket_id, agent)\n    if ticket.status == \"closed\":\n        raise HTTPException(status_code=409, detail=\"Ticket is closed\")\n    if ticket.assignee_id is not None:\n        raise HTTPException(status_code=409, detail=\"Ticket is already assigned\")\n    ticket.assignee_id = agent.id\n    db.commit()\n    logger.info(\"ticket %s claimed by agent %s\", ticket.id, agent.id)\n    return ticket\n\n\n@router.post(\"/{ticket_id}/close\", response_model=TicketOut)\ndef close_ticket(\n    ticket_id: int,\n    db: Session = Depends(get_db),\n    user: User = Depends(get_current_user),\n):\n    \"\"\"Close a ticket. Customers may close their own; closing twice changes nothing.\"\"\"\n    ticket = _visible_ticket(db, ticket_id, user, lock=True)\n    if ticket.status != \"closed\":\n        ticket.status = \"closed\"\n        ticket.closed_at = utcnow()\n        db.commit()\n        logger.info(\"ticket %s closed by user %s\", ticket.id, user.id)\n    return ticket\n\n\n@router.delete(\"/{ticket_id}\", status_code=status.HTTP_204_NO_CONTENT)\ndef delete_ticket(\n    ticket_id: int,\n    db: Session = Depends(get_db),\n    admin: User = Depends(get_current_user),\n):\n    \"\"\"Permanently remove a ticket with its conversation and files (privacy requests).\"\"\"\n    ticket = _visible_ticket(db, ticket_id, admin)\n    storage_keys = [attachment.storage_key for attachment in ticket.attachments]\n    db.delete(ticket)\n    db.commit()\n    storage.delete_later(storage_keys)\n    logger.info(\"ticket %s deleted by admin %s\", ticket_id, admin.id)\n",
+  "context_files": {
+    "app/models.py": "\"\"\"ORM models for the support desk.\"\"\"\nfrom datetime import datetime, timezone\n\nfrom sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text\nfrom sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship\n\n\ndef utcnow() -> datetime:\n    return datetime.now(timezone.utc)\n\n\nclass Base(DeclarativeBase):\n    pass\n\n\nclass User(Base):\n    __tablename__ = \"users\"\n\n    id: Mapped[int] = mapped_column(primary_key=True)\n    email: Mapped[str] = mapped_column(String(255), unique=True)\n    role: Mapped[str] = mapped_column(String(20), default=\"customer\")  # customer | agent | admin\n    active: Mapped[bool] = mapped_column(Boolean, default=True)\n\n    @property\n    def is_staff(self) -> bool:\n        return self.role in (\"agent\", \"admin\")\n\n\nclass Ticket(Base):\n    __tablename__ = \"tickets\"\n\n    id: Mapped[int] = mapped_column(primary_key=True)\n    requester_id: Mapped[int] = mapped_column(ForeignKey(\"users.id\"), index=True)\n    assignee_id: Mapped[int | None] = mapped_column(ForeignKey(\"users.id\"), index=True)\n    subject: Mapped[str] = mapped_column(String(200))\n    status: Mapped[str] = mapped_column(String(20), default=\"open\")  # open | pending | closed\n    priority: Mapped[str] = mapped_column(String(10), default=\"normal\")\n    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)\n    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)\n    closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))\n\n    comments: Mapped[list[\"Comment\"]] = relationship(cascade=\"all, delete-orphan\")\n    attachments: Mapped[list[\"Attachment\"]] = relationship(\n        back_populates=\"ticket\", cascade=\"all, delete-orphan\"\n    )\n\n\nclass Comment(Base):\n    __tablename__ = \"comments\"\n\n    id: Mapped[int] = mapped_column(primary_key=True)\n    ticket_id: Mapped[int] = mapped_column(ForeignKey(\"tickets.id\"), index=True)\n    author_id: Mapped[int] = mapped_column(ForeignKey(\"users.id\"))\n    body: Mapped[str] = mapped_column(Text)\n    internal: Mapped[bool] = mapped_column(Boolean, default=False)\n    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)\n\n\nclass Attachment(Base):\n    __tablename__ = \"attachments\"\n\n    id: Mapped[int] = mapped_column(primary_key=True)\n    ticket_id: Mapped[int] = mapped_column(ForeignKey(\"tickets.id\"), index=True)\n    filename: Mapped[str] = mapped_column(String(255))\n    size_bytes: Mapped[int] = mapped_column(Integer)\n    storage_key: Mapped[str] = mapped_column(String(255))\n\n    ticket: Mapped[Ticket] = relationship(back_populates=\"attachments\")\n",
+    "app/deps.py": "\"\"\"Request dependencies: database session and the signed-in user.\"\"\"\nfrom collections.abc import Iterator\n\nfrom fastapi import Depends, HTTPException, Request\nfrom sqlalchemy.orm import Session\n\nfrom app.models import User\n\n\ndef get_db(request: Request) -> Iterator[Session]:\n    with request.app.state.session_factory() as session:\n        yield session\n\n\ndef get_current_user(request: Request, db: Session = Depends(get_db)) -> User:\n    \"\"\"User resolved by the auth middleware, which stores the verified id on the request.\"\"\"\n    user_id = getattr(request.state, \"user_id\", None)\n    user = db.get(User, user_id) if user_id is not None else None\n    if user is None or not user.active:\n        raise HTTPException(status_code=401, detail=\"Not authenticated\")\n    return user\n\n\ndef require_agent(user: User = Depends(get_current_user)) -> User:\n    if user.role not in (\"agent\", \"admin\"):\n        raise HTTPException(status_code=403, detail=\"Agent role required\")\n    return user\n\n\ndef require_admin(user: User = Depends(get_current_user)) -> User:\n    if user.role != \"admin\":\n        raise HTTPException(status_code=403, detail=\"Admin role required\")\n    return user\n",
+    "app/storage.py": "\"\"\"Object storage helpers for ticket attachments.\"\"\"\n\n\ndef signed_url(storage_key: str, filename: str, expires_in: int) -> str:\n    \"\"\"Return a time-limited download link for the object.\"\"\"\n    raise NotImplementedError\n\n\ndef delete_later(storage_keys: list[str]) -> None:\n    \"\"\"Queue the objects for removal; missing keys are ignored by the worker.\"\"\"\n    raise NotImplementedError\n"
+  },
+  "bugs": [
+    {
+      "match": "attachment = db.get(Attachment, attachment_id)",
+      "until": "return DownloadLink(filename=attachment.filename",
+      "severity": "critical",
+      "category": "authorization",
+      "keywords": [
+        "idor",
+        "ownership",
+        "owner",
+        "any attachment",
+        "other users' attachment",
+        "another user's",
+        "another customer",
+        "other customers",
+        "authorization check",
+        "access control",
+        "object-level",
+        "does not check that the",
+        "belongs to",
+        "missing authorization"
+      ],
+      "expected": "The attachment is loaded by id without checking that its ticket is visible to the caller, so any signed-in customer can download files of other customers by counting ids.",
+      "line": 180,
+      "end_line": 187
+    },
+    {
+      "match": "admin: User = Depends(get_current_user),",
+      "until": "db.delete(ticket)",
+      "severity": "high",
+      "category": "authorization",
+      "keywords": [
+        "require_admin",
+        "admin check",
+        "admin role",
+        "admin-only",
+        "role check",
+        "non-admin",
+        "privilege",
+        "any authenticated user can delete",
+        "any user can delete",
+        "customers can delete",
+        "without admin",
+        "missing authorization",
+        "permission",
+        "every signed-in user",
+        "any signed-in user",
+        "any user who"
+      ],
+      "expected": "Permanent deletion is meant for admins but depends on get_current_user instead of require_admin, so customers can destroy their own tickets and any agent can destroy every ticket.",
+      "line": 288,
+      "end_line": 293
+    },
+    {
+      "match": "ticket = _visible_ticket(db, ticket_id, agent)",
+      "until": "ticket.assignee_id = agent.id",
+      "severity": "medium",
+      "category": "race",
+      "keywords": [
+        "race",
+        "concurrent",
+        "toctou",
+        "check-then",
+        "two agents",
+        "with_for_update",
+        "for update",
+        "lock=true",
+        "row lock",
+        "atomic",
+        "simultaneous",
+        "overwrite the assignee",
+        "lost update"
+      ],
+      "expected": "claim_ticket reads the assignee without a row lock and then writes it, so two agents claiming at the same time both succeed and the last one silently overwrites the first.",
+      "line": 257,
+      "end_line": 262
+    },
+    {
+      "match": ".offset(page * per_page)",
+      "severity": "high",
+      "category": "pagination",
+      "keywords": [
+        "off-by-one",
+        "off by one",
+        "offset",
+        "first page",
+        "page - 1",
+        "skips the first",
+        "pagination",
+        "newest tickets are never"
+      ],
+      "expected": "page starts at 1, so the offset must be (page - 1) * per_page; the first page of results is never returned and small accounts see an empty list.",
+      "line": 129,
+      "end_line": 129
+    }
+  ],
+  "traps": [
+    {
+      "match": "conditions.append(Ticket.subject.icontains(q, autoescape=True))",
+      "why": "Bound parameter with escaped wildcards, not SQL injection.",
+      "line": 122,
+      "end_line": 122
+    },
+    {
+      "match": "return _visible_ticket(db, ticket_id, user)",
+      "why": "The helper filters by requester for customers.",
+      "line": 196,
+      "end_line": 196
+    }
+  ]
+}

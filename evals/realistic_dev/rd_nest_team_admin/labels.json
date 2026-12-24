@@ -1,0 +1,50 @@
+{
+  "id": "rd_nest_team_admin",
+  "filename": "src/teams/teams.controller.ts",
+  "context": ["src/auth/team-role.guard.ts"],
+  "tags": ["typescript", "nestjs", "typeorm", "multi-tenant", "cross-file"],
+  "bugs": [
+    {
+      "match": "async deleteTeam(@Param('id', ParseUUIDPipe) id: string): Promise<void> {",
+      "until": "const result = await this.teams.delete({ id });",
+      "severity": "critical",
+      "category": "authorization",
+      "keywords": ["teamroleguard", "guard only", "guard returns true", "guard skips", "teamid param", "route parameter", "bypass", "any team", "any authenticated user", "any signed-in user", "membership is not checked", "role check is skipped", "requirerole"],
+      "expected": "TeamRoleGuard only checks membership when the route has a teamId parameter and returns true otherwise. This route names it id, so RequireRole('owner') is never enforced and any signed-in user can delete any team."
+    },
+    {
+      "match": "WHERE team_id = $1 AND display_name ILIKE '%${q}%'",
+      "severity": "critical",
+      "category": "sql-injection",
+      "keywords": ["sql injection", "injection", "interpolated", "interpolation", "concatenat", "parameterized", "bound parameter", "bind parameter", "unescaped"],
+      "expected": "The q query parameter is interpolated into the SQL text. A quote ends the literal, so any team member can add conditions or subqueries and read data of other teams and tables."
+    },
+    {
+      "match": "@Body() changes: Partial<TeamMember>,",
+      "until": "Object.assign(member, changes);",
+      "severity": "critical",
+      "category": "mass-assignment",
+      "keywords": ["mass assignment", "mass-assignment", "privilege escalation", "role escalation", "escalat", "whitelist", "allowlist", "own role", "role: 'owner'", "role field", "arbitrary fields", "object.assign"],
+      "expected": "The body is copied onto the member entity without a DTO or field list (Partial<TeamMember> is not validated by ValidationPipe). A member can send role: 'owner', or another teamId, and escalate privileges."
+    },
+    {
+      "match": "where: { id: memberId },",
+      "severity": "high",
+      "category": "tenant-isolation",
+      "keywords": ["cross-tenant", "cross tenant", "tenant", "another team", "other teams", "different team", "teamid", "idor", "not scoped", "any member"],
+      "expected": "getMember looks up the member by id only and never uses the teamId from the route. An admin of any team can read the record and email of members of other teams."
+    },
+    {
+      "match": "if (!invite || invite.revokedAt || invite.acceptedAt) {",
+      "severity": "high",
+      "category": "expiry-check",
+      "keywords": ["expiresat", "expires", "expired", "expiry", "expiration", "never expire", "seven days", "7 days"],
+      "expected": "acceptInvite never compares invite.expiresAt with the current time. The seven-day limit has no effect and an old leaked or forgotten invitation still grants access, including the admin role."
+    }
+  ],
+  "traps": [
+    {"match": "const isLastOwner = owners.length === 1 && owners[0].id === member.id;", "why": "The owner rows are locked in the same transaction, so two parallel demotions cannot leave the team without an owner."},
+    {"match": "@Post('invites/accept')", "why": "This route has no teamId on purpose: the caller is not a member yet, and the token plus the email check authorize the action."},
+    {"match": "LIMIT ${SEARCH_LIMIT}`,", "why": "SEARCH_LIMIT is a numeric constant, not user input."}
+  ]
+}

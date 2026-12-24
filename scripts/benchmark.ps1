@@ -16,7 +16,7 @@ param(
                  "no-critic", "no-tests")][string]$Pipeline = "hybrid",
     [string]$Configs = "",                       # "all" or e.g. "static-only,single,hybrid" (instead of -Models)
     [ValidateSet("all", "dev", "heldout")][string]$Split = "all",
-    [ValidateSet("all", "v1", "v2", "realistic", "full")][string]$Suite = "all",
+    [ValidateSet("all", "v1", "v2", "realistic", "realistic-dev", "full")][string]$Suite = "all",
     [ValidateSet("fast", "standard", "deep")][string]$Mode = "standard",
     [switch]$NoModel,
     [switch]$Quick

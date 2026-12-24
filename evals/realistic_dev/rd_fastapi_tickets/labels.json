@@ -1,0 +1,114 @@
+{
+ "id": "rd_fastapi_tickets",
+ "filename": "app/routes/tickets.py",
+ "context": [
+  "app/models.py",
+  "app/deps.py",
+  "app/storage.py"
+ ],
+ "tags": [
+  "python",
+  "fastapi",
+  "sqlalchemy",
+  "authorization",
+  "race"
+ ],
+ "bugs": [
+  {
+   "match": "attachment = db.get(Attachment, attachment_id)",
+   "until": "return DownloadLink(filename=attachment.filename",
+   "severity": "critical",
+   "category": "authorization",
+   "keywords": [
+    "idor",
+    "ownership",
+    "owner",
+    "any attachment",
+    "other users' attachment",
+    "another user's",
+    "another customer",
+    "other customers",
+    "authorization check",
+    "access control",
+    "object-level",
+    "does not check that the",
+    "belongs to",
+    "missing authorization"
+   ],
+   "expected": "The attachment is loaded by id without checking that its ticket is visible to the caller, so any signed-in customer can download files of other customers by counting ids."
+  },
+  {
+   "match": "admin: User = Depends(get_current_user),",
+   "until": "db.delete(ticket)",
+   "severity": "high",
+   "category": "authorization",
+   "keywords": [
+    "require_admin",
+    "admin check",
+    "admin role",
+    "admin-only",
+    "role check",
+    "non-admin",
+    "privilege",
+    "any authenticated user can delete",
+    "any user can delete",
+    "customers can delete",
+    "without admin",
+    "missing authorization",
+    "permission",
+    "every signed-in user",
+    "any signed-in user",
+    "any user who"
+   ],
+   "expected": "Permanent deletion is meant for admins but depends on get_current_user instead of require_admin, so customers can destroy their own tickets and any agent can destroy every ticket."
+  },
+  {
+   "match": "ticket = _visible_ticket(db, ticket_id, agent)",
+   "until": "ticket.assignee_id = agent.id",
+   "severity": "medium",
+   "category": "race",
+   "keywords": [
+    "race",
+    "concurrent",
+    "toctou",
+    "check-then",
+    "two agents",
+    "with_for_update",
+    "for update",
+    "lock=true",
+    "row lock",
+    "atomic",
+    "simultaneous",
+    "overwrite the assignee",
+    "lost update"
+   ],
+   "expected": "claim_ticket reads the assignee without a row lock and then writes it, so two agents claiming at the same time both succeed and the last one silently overwrites the first."
+  },
+  {
+   "match": ".offset(page * per_page)",
+   "severity": "high",
+   "category": "pagination",
+   "keywords": [
+    "off-by-one",
+    "off by one",
+    "offset",
+    "first page",
+    "page - 1",
+    "skips the first",
+    "pagination",
+    "newest tickets are never"
+   ],
+   "expected": "page starts at 1, so the offset must be (page - 1) * per_page; the first page of results is never returned and small accounts see an empty list."
+  }
+ ],
+ "traps": [
+  {
+   "match": "conditions.append(Ticket.subject.icontains(q, autoescape=True))",
+   "why": "Bound parameter with escaped wildcards, not SQL injection."
+  },
+  {
+   "match": "return _visible_ticket(db, ticket_id, user)",
+   "why": "The helper filters by requester for customers."
+  }
+ ]
+}

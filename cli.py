@@ -39,7 +39,19 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from app.config import chosen_provider, get_settings
-from core import apply_fixes, config_file, dismissals, feedback, gate, indexer, policy, post_merge, review_store, verify
+from core import (
+    apply_fixes,
+    config_file,
+    dismissals,
+    feedback,
+    gate,
+    indexer,
+    policy,
+    post_merge,
+    review_store,
+    triage,
+    verify,
+)
 from core.change_source import DIFF_ARGS, ChangeError, ChangeSet, from_git, from_pull_request, git, safe_read
 from core.code_utils import is_reviewable
 from core.graph import Options, run_review, run_static_review
@@ -54,6 +66,7 @@ from core.report import money
 from core.rules_engine import Rule
 from core.rules_engine import describe as describe_rules
 from core.slop import SlopConfig
+from core.triage import TriageConfig
 
 COLOURS = {"critical": "\033[91m", "high": "\033[93m", "medium": "\033[94m", "low": "\033[90m", "info": "\033[90m",
            "dim": "\033[2m", "b": "\033[1m", "x": "\033[0m", "minus": "\033[31m", "plus": "\033[32m", "ok": "\033[92m"}
@@ -87,6 +100,7 @@ class Choices:
     custom: tuple[Rule, ...] = ()
     security_scan: bool = False
     cve: bool = False
+    triage: TriageConfig = TriageConfig()
     policy: gate.MergePolicy | None = None
     notes: list[str] = field(default_factory=list)
 
@@ -287,7 +301,7 @@ def choose(args: argparse.Namespace, repo_config: str, more: Callable[[config_fi
     cfg = more(config_file.parse(text, args.config or config_file.FILENAME))
     out = Choices(mode=args.mode or cfg.mode or "standard", ignore=cfg.ignore_patterns, rules_for=cfg.rules_for, checks=cfg.checks,
                   builtin_checks=dict(cfg.builtin_checks), slop=cfg.slop_detection, custom=cfg.rules, policy=None if args.fail_on else cfg.merge_policy,
-                  security_scan=cfg.security_scan, cve=cfg.security_cve,
+                  security_scan=cfg.security_scan, cve=cfg.security_cve, triage=cfg.triage,
                   severities=args.severity or config_file.shown_severities(cfg.severity_threshold))
     if cfg.llm_provider:
         if named or cfg.llm_provider == "ollama":
@@ -529,6 +543,16 @@ def _change_source(args: argparse.Namespace) -> ChangeSet:
     return cs
 
 
+def _top(args: argparse.Namespace, cs: ChangeSet) -> str:
+    """The repository with its history, "" for a pull request that was fetched without it."""
+    if cs.url:
+        return ""
+    try:
+        return git(args.repo or ".", "rev-parse", "--show-toplevel").strip()
+    except ChangeError:
+        return ""
+
+
 def _review_change(args: argparse.Namespace) -> int:
     with _change_source(args) as cs:
         ch = choose(args, cs.config_text, lambda c: config_file.of_change(c, cs))
@@ -542,6 +566,10 @@ def _review_change(args: argparse.Namespace) -> int:
         finally:
             show.close()
         r.notes += ch.notes
+        told = None
+        if args.triage:
+            told = triage.for_change(cs, [f for _, f in r.findings], {f.path: f.logic for f in r.files}, ch.triage, root=_top(args, cs))
+            r.triage = told.as_dict()
         for f in r.files:
             if f.review and not f.review.cached and not args.static_only:
                 remember(ch.mode, f.review.seconds)
@@ -556,6 +584,8 @@ def _review_change(args: argparse.Namespace) -> int:
             if r.files:
                 record = review_store.make([(x, cs.read(x.filename) or "") for x in r.reviews], label=r.label, mode=r.mode, root=cs.own_copy, url=r.url)
                 _print_change(r, _numbers(record))
+                if told:
+                    print(triage.text(told))
                 _print_verdict(r.gate)
                 _offer_chat(record)
             else:
@@ -804,6 +834,7 @@ def _parser() -> argparse.ArgumentParser:
     ap.add_argument("--fix", action="store_true", help="write verified fixes into the reviewed files (a copy of each file is kept)")
     ap.add_argument("--chat", metavar="ID", help="ask about a finished review (\"last\" is the newest): explain a finding, another fix, dismiss it; with a question "
                     "after the id one answer, without it a conversation")
+    ap.add_argument("--triage", action="store_true", help="with --diff or --pr: risk from 0 to 100, time to review, labels and suggested reviewers")
     ap.add_argument("--security", action="store_true", help="security review: only security findings, plus secrets, packages and the controls of SOC 2, PCI DSS, HIPAA and GDPR; without "
                     "files or --diff the whole repository, without a model")
     ap.add_argument("--cve", action="store_true", help="with --security: look the packages up at osv.dev (sends their names and versions, no code)")
@@ -827,6 +858,8 @@ def _mistake(args: argparse.Namespace) -> str:
     change = bool(args.pr or args.diff or args.staged)
     if args.pr and (args.diff or args.staged):
         return "use --pr or --diff, not both"
+    if args.triage and not change:
+        return "--triage works with --diff or --pr"
     if args.cve and not args.security:
         return "--cve works with --security"
     if args.security and (args.fix or args.watch):

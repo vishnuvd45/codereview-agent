@@ -17,6 +17,7 @@
     merge_policy: {block_on: [critical, high], require_all_dismissed: false, auto_approve_if_clean: false}     # what blocks a merge
     history: {weekly_summary: true, monthly_report: true}       # added to the comment after a merge (GitHub App)
     security: {scan: true, cve: false}   # secrets and packages in every review of a change; cve: ask osv.dev (sends names and versions of packages)
+    triage: {auto_label: true, auto_assign: true, risk_threshold: 70, team_mapping: {auth: [alice, bob]}}      # core/triage.py
     llm_provider: ollama                 # hosted providers count only in a file named with --config
 
 The file may come from somebody else's repository. So a mistake in it is an error with a clear message, custom rules are data for
@@ -37,6 +38,7 @@ from core.rules_engine import Rule, RuleError
 from core.rules_engine import combine as combine_rules
 from core.rules_engine import make as make_rule
 from core.slop import SlopConfig
+from core.triage import WEIGHTS, TriageConfig
 
 FILENAME = ".codereview.yml"
 MODES = ("fast", "standard", "deep")
@@ -65,6 +67,7 @@ class ReviewConfig:
     monthly_report: bool = False
     security_scan: bool = False
     security_cve: bool = False
+    triage: TriageConfig = TriageConfig()
     llm_provider: str = ""
 
     def rules_for(self, path: str) -> tuple[str, ...]:
@@ -184,11 +187,42 @@ def _security(key: str, value: Any) -> dict[str, bool]:
     return {f"security_{k}": v for k, v in _group(key, value, {"scan": _yes_no, "cve": _yes_no}).items()}
 
 
+def _number(low: int, high: int) -> Callable[[str, Any], int]:
+    def check(key: str, value: Any) -> int:
+        if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+            raise ConfigError(f"{key} must be a number from {low} to {high}, not {value!r}")
+        return value
+    return check
+
+
+def _teams(key: str, value: Any) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    if not isinstance(value, dict) or len(value) > 50:
+        raise ConfigError(f"{key} must name people per area, for example auth: [alice, bob]")
+    out = []
+    for area, people in value.items():
+        names = [people] if isinstance(people, str) else people
+        if not isinstance(names, list) or not names or not all(isinstance(x, str) and 0 < len(x) <= 80 for x in names):
+            raise ConfigError(f"{key}: {area} needs a list of names")
+        out.append((str(area).lower(), tuple(x.strip().lstrip("@") for x in names)))
+    return tuple(out)
+
+
+def _weights(key: str, value: Any) -> tuple[tuple[str, int], ...]:
+    given = _group(key, value, dict.fromkeys(WEIGHTS, _number(0, 100)))
+    if not any({**WEIGHTS, **given}.values()):
+        raise ConfigError(f"{key}: at least one weight must be above 0")
+    return tuple({**WEIGHTS, **given}.items())
+
+
+def _triage(key: str, value: Any) -> TriageConfig:
+    return TriageConfig(**_group(key, value, {"auto_label": _yes_no, "auto_assign": _yes_no, "risk_threshold": _number(1, 100), "team_mapping": _teams, "weights": _weights}))
+
+
 CHECKS: dict[str, Callable[[str, Any], Any]] = {
     "mode": _choice(MODES), "severity_threshold": _choice(SEVERITIES), "fail_on": _choice(THRESHOLDS),
     "ignore_patterns": _texts(200, 200), "custom_rules": _custom, "llm_provider": _choice(PROVIDERS),
     "path_instructions": _paths, "checks": _own_checks, "builtin_checks": _built_in, "slop_detection": _slop, "merge_policy": _policy,
-    "history": _history, "security": _security}
+    "history": _history, "security": _security, "triage": _triage}
 GROUPS = {"history", "custom_rules", "security"}                               # a group whose settings are fields of their own
 assert set(CHECKS) - GROUPS == {f.name for f in fields(ReviewConfig)} - {"weekly_summary", "monthly_report", "custom_rules", "rules", "security_scan", "security_cve"}   # nosec B101
 

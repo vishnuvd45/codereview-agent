@@ -85,6 +85,7 @@ class ChangeReview(BaseModel):
     affected: list[Review] = Field(default_factory=list)   # files outside the change that it breaks
     notes: list[str] = Field(default_factory=list)
     security: dict[str, str] = Field(default_factory=dict)  # what the security scan checked (core/security_scan.py)
+    triage: dict = Field(default_factory=dict)      # risk, labels and reviewers (core/triage.py), only when asked for
     impact: list[str] = Field(default_factory=list)        # what the change means for the rest of the repository (core/indexer.py)
     dismissed: int = 0                             # findings that are not shown because the team decided so
     gate: dict = Field(default_factory=dict)

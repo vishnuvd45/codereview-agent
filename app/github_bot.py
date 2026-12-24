@@ -29,7 +29,7 @@ from github.GithubException import GithubException
 from app import pr_state, team_memory
 from app.config import get_settings
 from app.pr_queue import PullJob, PullQueue
-from core import change_source, config_file, dismissals, feedback, gate, pr_checks, sandbox, walkthrough
+from core import change_source, config_file, dismissals, feedback, gate, pr_checks, sandbox, triage, walkthrough
 from core.change_source import ChangeError, ChangeSet
 from core.diff_parser import FileChange, parse_diff
 from core.diff_utils import added_lines, commentable_lines
@@ -154,6 +154,8 @@ def summary_body(reviews: list[Review], other: list[tuple[str, Finding]], inline
         lines += [f"**Quality gate:** {gate.describe(verdict)}", ""]
     if change and change.walkthrough:
         lines += walkthrough.markdown(change.walkthrough)
+    if change and change.triage:
+        lines += triage.markdown(triage.from_dict(change.triage))
     if change:
         lines += pr_checks.markdown(change.checks)
     lines += _dashboard([*reviews, *affected])
@@ -457,17 +459,76 @@ def _reactions(repo: Repository, pr: PullRequest) -> None:
         log.info("reactions of %s#%d not read (%s)", repo.full_name, pr.number, type(e).__name__)
 
 
-def remember_review(repo: Repository, pr: PullRequest, change: ChangeReview, code: dict[str, str], cfg: config_file.ReviewConfig, handle: CheckHandle, errored: bool) -> None:
+def owners_of(repo: Repository, base_sha: str, paths: list[str]) -> dict[str, int]:
+    """Who changed these files before, by GitHub's list of commits (the App fetches no history). Login -> commits."""
+    out: dict[str, int] = {}
+    for path in paths[:8]:
+        try:
+            for i, c in enumerate(repo.get_commits(sha=base_sha, path=path)):
+                if i >= 10:
+                    break
+                if login := getattr(c.author, "login", "") if c.author else "":
+                    out[login] = out.get(login, 0) + 1
+        except Exception as e:                         # a suggestion is not worth a failed review
+            log.info("no commits for %s (%s)", path, type(e).__name__)
+            break
+    return out
+
+
+def apply_triage(repo: Repository, pr: PullRequest, t: triage.Triage, config: triage.TriageConfig, before: list[str]) -> dict:
+    """Sets labels and asks people for a review, when the repository wants that. `before`: labels the App set earlier, which it may take away;
+    labels that people set are never removed."""
+    done: dict = {"labels": before, "asked": []}
+    if config.auto_label:
+        try:
+            have = {x.name for x in pr.get_labels()}
+            known = {x.name for x in repo.get_labels()}
+            for name in t.labels:
+                if name not in known:
+                    colour, text = triage.LABELS[name]
+                    repo.create_label(name, colour, text)
+            for name in set(before) & have - set(t.labels):
+                pr.remove_from_labels(name)
+            if new := [x for x in t.labels if x not in have]:
+                pr.add_to_labels(*new)
+            done["labels"] = sorted({*new, *(set(before) & set(t.labels))})
+        except GithubException as e:
+            log.warning("labels not set (%s): the App needs Pull requests: write, and Issues: write to create a label", e.status)
+    if config.auto_assign and t.reviewers:
+        try:
+            users, _teams = pr.get_review_requests()
+            asked = {u.login.lower() for u in users} | {r.user.login.lower() for r in pr.get_reviews() if r.user}
+            people = [w for w, _ in t.reviewers if re.fullmatch(r"[\w-]{1,39}", w) and w.lower() not in asked and repo.has_in_collaborators(w)][:2] if len(asked) < 2 else []
+            if people:
+                pr.create_review_request(reviewers=people)
+            done["asked"] = people
+        except GithubException as e:
+            log.warning("nobody was asked for a review (%s)", e.status)
+    return done
+
+
+def run_triage(repo: Repository, pr: PullRequest, change: ChangeReview, cs: ChangeSet, cfg: config_file.ReviewConfig) -> triage.Triage:
+    paths = [c.old_path for c in cs.files if c.old_path]
+    known = [r for r in pr_state.history(repo.full_name) if r["path"] in set(paths) and r["number"] != pr.number and r["verified"]]
+    author = getattr(getattr(pr, "user", None), "login", "") or ""
+    base = getattr(getattr(pr, "base", None), "sha", "") or ""
+    return triage.for_change(cs, [f for _, f in change.findings], {f.path: f.logic for f in change.files}, cfg.triage, author,
+                             owners=lambda: owners_of(repo, base, paths) if base else {}, known_bugs=len(known))
+
+
+def remember_review(repo: Repository, pr: PullRequest, change: ChangeReview, code: dict[str, str], cfg: config_file.ReviewConfig, handle: CheckHandle, errored: bool,
+                    labels: list[str] | None = None) -> None:
     """Keeps the review for questions about it, for its check, and for what happens after the merge."""
     from core import review_store
     author = getattr(getattr(pr, "user", None), "login", "") or ""
     record = review_store.make([(r, code.get(r.filename, "")) for r in change.reviews], label=change.label, mode=change.mode, url=change.url)
     merge = cfg.merge_policy
     policy = {"threshold": change.gate["threshold"], "block_on": merge.block_on, "require_all_dismissed": merge.require_all_dismissed,
-              "checks": change.gate.get("checks", []), "errored": errored, "weekly_summary": cfg.weekly_summary, "monthly_report": cfg.monthly_report}
+              "checks": change.gate.get("checks", []), "errored": errored, "labels": labels or [], "weekly_summary": cfg.weekly_summary, "monthly_report": cfg.monthly_report}
     try:
         pr_state.save_review(repo.full_name, pr.number, sha=pr.head.sha, record=record, policy=policy, blocked=change.gate["blocked"], author=author, title=change.title,
                              url=change.url, check=handle)
+        pr_state.set_fields(repo.full_name, pr.number, risk_score=change.triage.get("score"))
         pr_state.note_findings(repo.full_name, pr.number, [pr_state.entry_of(record, path, f) for _, path, f in review_store.findings(record)], author=author, sha=pr.head.sha)
     except Exception:                              # the review is posted already; only later questions miss it
         log.exception("the review of %s#%d could not be kept", repo.full_name, pr.number)
@@ -515,6 +576,12 @@ def run_pr_review(repo: Repository, pr: PullRequest, token: str, fetch: Callable
                 change.notes.append(f"{change.reused} of {len(change.files)} file(s) are the same as in an earlier review; their results were taken over. "
                                     "`/codereview full review` reviews everything again.")
             code = {r.filename: cs.read(r.filename) or "" for r in change.reviews}
+            rated = None
+            try:
+                rated = run_triage(repo, pr, change, cs, cfg)
+                change.triage = rated.as_dict()
+            except Exception:
+                log.exception("%s#%d: no triage", name, pr.number)
     except Cancelled:
         close_check(repo, handle, "cancelled", "Stopped: a newer commit was pushed")
         return {"files": 0, "cancelled": True}
@@ -553,7 +620,9 @@ def run_pr_review(repo: Repository, pr: PullRequest, token: str, fetch: Callable
     body = summary_body(reviews, other, len(inline), 0, verdict, sha, outside, s.pr_review_scope, errors, change, notes)
     summary_action = upsert_summary(pr, body)
     finish_check(repo, handle, verdict, body, bool(errors), annotations(change.reviews, verdict))
-    remember_review(repo, pr, change, code, cfg, handle, bool(errors))
+    earlier = (pr_state.review_of(name, pr.number) or {}).get("policy", {}).get("labels", [])
+    set_labels = apply_triage(repo, pr, rated, cfg.triage, earlier) if rated else {"labels": earlier}
+    remember_review(repo, pr, change, code, cfg, handle, bool(errors), set_labels["labels"])
     approval = settle_approval(pr, repo, sha, may_approve(change, cfg.merge_policy, errors)) if cfg.merge_policy.auto_approve_if_clean else ""
     log.info("%s#%d: %d new inline comments (%d already posted), summary %s, gate %s", name, pr.number, posted,
              len(inline) - len(new), summary_action, "blocked" if verdict["blocked"] else "passed")

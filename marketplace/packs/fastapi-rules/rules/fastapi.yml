@@ -1,0 +1,34 @@
+rules:
+  - id: fastapi-cors-any
+    description: Every website may call this API from its visitors' browsers
+    pattern: 'allow_origins\s*=\s*\[\s*["'']\*["'']'
+    severity: medium
+    category: security
+    languages: [python]
+    fix: List the origins that need access
+  - id: fastapi-server-error-detail
+    description: The text of an exception is sent to the caller
+    pattern: 'HTTPException\([^)]*detail\s*=\s*(f["''][^"'']*\{(e|err|exc|error)\b|(str|repr)\((e|err|exc|error)\))'
+    severity: medium
+    category: security
+    languages: [python]
+    fix: Log the exception and send a fixed message
+  - id: fastapi-on-event
+    description: on_event is deprecated
+    pattern: '@\w+\.on_event\('
+    severity: low
+    category: quality
+    languages: [python]
+    fix: Use a lifespan function
+  - id: fastapi-blocking-in-async
+    description: An async endpoint must not wait for blocking calls
+    check: no async function decorated as a route calls blocking code such as time.sleep, requests or a synchronous database driver
+    severity: medium
+    category: performance
+    languages: [python]
+  - id: fastapi-auth-on-writes
+    description: Endpoints that change data check who asks
+    check: every POST, PUT, PATCH or DELETE route depends on something that checks the user, unless it is the login itself
+    severity: high
+    category: security
+    languages: [python]

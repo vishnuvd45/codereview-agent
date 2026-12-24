@@ -6,8 +6,8 @@ cannot see, AI-written tests run in an isolated Docker sandbox to prove bugs, an
 AI claim the code does not support. Fixes are re-tested in an isolated copy and are only ever *proposed*: a human
 approves, nothing is merged.
 
-Four ways in: a web dashboard, a CLI / CI quality gate, a GitHub App that reviews pull requests, and an MCP server for Claude
-Code and Cursor. Reviews single files or whole changes, including **what a change breaks in files it does not touch**.
+Five ways in: a web dashboard, a CLI / CI quality gate, a GitHub App that reviews pull requests, a [VS Code extension](vscode-extension/README.md), and an MCP
+server for Claude Code and Cursor. Reviews single files or whole changes, including **what a change breaks in files it does not touch**.
 Free by default (local models); larger GPUs, your own model server and 14 hosted services are opt-in ([Models](docs/MODELS.md)).
 
 [![CI](https://github.com/vishnuvd45/codereview-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/vishnuvd45/codereview-agent/actions/workflows/ci.yml)
@@ -215,6 +215,13 @@ Ollama. This constraint shaped the architecture and is treated as a feature, not
 - **Security review** — `--security`: secrets, vulnerable and look-alike packages, OWASP and audit controls, HTML/PDF/SARIF reports.
 - **Triage** — risk, review time, labels and reviewers. **Several services** — what a change breaks in another service or repository.
 - **Reports** — `/dashboard`: trends, fix rate, false positives, rules, team, with CSV and JSON.
+- **VS Code extension** — squiggles, a list, verified fixes in the light bulb, questions at a finding, review on save; talks only to your own machine.
+- **Fixes on a pull request** — `--auto-fix --push`: one commit with the verified fixes, only when the project's own tests pass in a container; never security fixes, never a merge.
+  `--conflicts`: suggestions for merge conflicts.
+- **Tests for your project** — `--qa`: tests for untested functions, for uncovered lines (`--coverage`), and repairs after a change (`--maintain`). Only tests that ran and passed.
+- **Tickets** — Jira and Linear, for what was merged unsolved; a closed ticket solves its finding.
+- **Accounts** — optional: roles, single sign-on (OpenID Connect, GitHub, SAML), admin pages, encrypted keys, audit log.
+- **Marketplace** — packs of rules, agents and report templates; plain data, nothing in them is executed.
 - **Code index** — callers, endpoints, models and tests of the whole repository, updated incrementally.
 - **MCP server** — `review_file`, `review_diff`, `review_pr`, `get_findings`, `apply_fix`, `chat`, `chat_finding`, `rate_finding` for Claude Code, Cursor and others.
 - **Backend** — FastAPI, bounded queue (in-process or Redis + worker), SQLAlchemy + Alembic (SQLite / Postgres),
@@ -286,6 +293,9 @@ python cli.py app.py --provider lmstudio --model <name>        # other models fo
 python cli.py app.py --fix                                     # write VERIFIED fixes into the file (a copy is kept)
 python cli.py app.py --watch --static-only                     # review again after every save
 python cli.py --diff main --quiet                              # only the exit code: 0 clean, 1 findings, 2 error
+python cli.py --qa src/orders.py                                # tests for functions no test uses
+python cli.py --pr URL --auto-fix --push                       # verified fixes as a commit on the branch
+python cli.py marketplace install django-rules                 # a pack of rules
 python cli.py --diff main --static-only --format github        # annotations in GitHub Actions (also json, sarif)
 ```
 Exit codes: 0 pass, 1 gate blocked (verified finding ≥ `--fail-on`), 2 usage error, 3 review error.
@@ -310,7 +320,7 @@ llm_provider: ollama        # a hosted provider counts only with --config, so a 
 **Hosted models:** `LLM_PROVIDER=openai`, `anthropic` or `gemini` with its key in `.env`, or `auto` (the first one with a key, else
 Ollama). Defaults: GPT-6 Luna / GPT-6.2 Sol, Claude Haiku 5.5 / Claude Sonnet 5.6. The review shows tokens and estimated cost.
 
-**GitHub App:** step-by-step in [docs/GITHUB_APP.md](docs/GITHUB_APP.md). **MCP server:** [docs/MCP.md](docs/MCP.md).
+**VS Code:** [vscode-extension](vscode-extension/README.md). **GitHub App:** step-by-step in [docs/GITHUB_APP.md](docs/GITHUB_APP.md). **MCP server:** [docs/MCP.md](docs/MCP.md).
 
 Configuration lives in `.env` (all keys documented in `.env.example`).
 
@@ -502,14 +512,14 @@ Threat model and sandbox details: [docs/SECURITY.md](docs/SECURITY.md).
   judge's wrong verdicts are caught automatically only for list-length contradictions.
 - Compose services, Grafana and the GPU compose profile have not been run on the laptop; CI builds the image and
   checks the compose configs.
-- Not there yet, compared with commercial pull request reviewers: Bitbucket and Azure DevOps, comments on lines in GitLab, an editor extension, commits
-  made by the bot, and accounts for teams.
+- Not there yet, compared with commercial pull request reviewers: Bitbucket and Azure DevOps and comments on lines in GitLab.
 - The GitHub App is tested with a stub of GitHub and real git; it has not run as an installed App yet. Hosted providers, the
   DeepSeek-R1 tier, the larger model profiles, GitLab and the MCP server inside Claude Code or Cursor are tested without the real counterpart too.
 - Cross-file checks are exact for Python and for named JavaScript/TypeScript imports. Methods called on an object, star imports and
   other languages are left to the agents. A change is reviewed file by file, so 10 files in standard mode take a laptop a long time.
 - Static coverage for Java and TypeScript is low; concurrency and business-logic bugs depend on the models.
-- Rate limits are per process (not shared through Redis); no user accounts / repository management; no pgvector.
+- Rate limits are per process (not shared through Redis); no pgvector.
+- The VS Code extension is not in the marketplaces yet. Jira, Linear and the identity providers were replaced by stand-ins in the tests; Maven and Gradle did not run.
 - 7B always spills to CPU on a 4 GB GPU and is the slowest tier by design.
 
 ## Roadmap
@@ -517,7 +527,7 @@ Threat model and sandbox details: [docs/SECURITY.md](docs/SECURITY.md).
 1. Laptop benchmark: six configurations + per-model table, filled into this README; real screenshots.
 2. Use held-out results to tune routing (e.g. whether 3B is enough for the security agent on risky code).
 3. Repository Intelligence tab (file tree, dependency graph) in the dashboard.
-4. Shared (Redis) rate limiting, user accounts, pgvector for large repositories.
+4. Shared (Redis) rate limiting, pgvector for large repositories.
 5. More static coverage for Java/TypeScript (SpotBugs / typescript-eslint security rules).
 
 ## Contributing
@@ -530,7 +540,7 @@ Threat model and sandbox details: [docs/SECURITY.md](docs/SECURITY.md).
 5. If `requirements.txt` changes, regenerate `requirements.lock` (`uv pip compile --universal`).
 
 Project structure: `app/` (API, jobs, storage, GitHub), `core/` (pipeline, agents, routing, static, verifier,
-sandbox, fixes, reports, change reviews, `providers/`), `mcp_server/` (MCP tools and protocol), `sandbox/` (per-language harnesses), `web/` (dashboard), `evals/` (dataset + scorer),
+sandbox, fixes, reports, change reviews, `providers/`), `mcp_server/` (MCP tools and protocol), `dashboard/` (reports and admin pages), `integrations/` (Jira, Linear), `marketplace/` (packs), `vscode-extension/`, `sandbox/` (per-language harnesses), `web/` (dashboard), `evals/` (dataset + scorer),
 `scripts/` (setup / run / benchmark / UI tests), `deploy/` (Prometheus, Grafana), `migrations/` (Alembic), `tests/`.
 
 ## Author

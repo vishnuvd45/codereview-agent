@@ -1,0 +1,7 @@
+name: i18n-agent
+version: 1.0.0
+description: Finds texts and formats that cannot be translated
+author: CodeReview Agent
+license: MIT
+compatibility: ">=2.0"
+tags: [i18n, translation, frontend]

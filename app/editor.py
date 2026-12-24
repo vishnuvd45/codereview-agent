@@ -97,7 +97,7 @@ def review_text(job: Job, root: str, path: str, code: str, mode: str) -> dict:
     review, _ = only_severities(review, config_file.shown_severities(cfg.severity_threshold))
     from app.config import get_settings
     verdict = gate.evaluate(review.findings, cfg.fail_on or get_settings().gate_severity, path=path, policy=cfg.merge_policy)
-    return _finish([(review, code)], path, mode, root, verdict, [], review.errors)
+    return _finish([(review, code)], path, mode, root, verdict, list(cfg.pack_notes), review.errors)
 
 
 def _finish(reviews: list[tuple[Review, str]], label: str, mode: str, root: str, verdict: dict, notes: list[str], errors: list[str]) -> dict:
@@ -134,7 +134,7 @@ def review_changes(job: Job, root: str, kind: str, base: str, mode: str) -> dict
                           policy=cfg.merge_policy, learned=feedback.learn(feedback.read(root)), security="scan" if cfg.security_scan else "", cve=cfg.security_cve,
                           services=cfg.cross_repo, services_reach=cross_repo.local_reach(root))
         top = change_source.git(root, "rev-parse", "--show-toplevel").strip()
-        return _finish([(x, cs.read(x.filename) or "") for x in r.reviews], r.label, r.mode, top, r.gate, [*r.impact, *r.notes], [f"{f.path}: {f.error}" for f in r.files if f.error])
+        return _finish([(x, cs.read(x.filename) or "") for x in r.reviews], r.label, r.mode, top, r.gate, [*r.impact, *r.notes, *cfg.pack_notes], [f"{f.path}: {f.error}" for f in r.files if f.error])
 
 
 class Jobs:

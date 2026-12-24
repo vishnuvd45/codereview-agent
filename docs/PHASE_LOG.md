@@ -565,3 +565,16 @@ Static benchmark unchanged: 46% recall, 80% precision.
 - tree-sitter is a normal dependency now. The package used before (`tree-sitter-language-pack`) downloads grammars at run time in its current version and no longer had the function this project called.
 
 Checked: osv.dev only against a stand-in with its documented answers (the host is blocked where this was built); GitHub only against stubs; rules in words and the security agent only with stand-in models.
+
+## 2026-12-24: VS Code extension, fixes and conflicts, tests for a project, tickets, accounts, marketplace
+
+`docs/FEATURES.md` describes them. The pipeline, its agents and the model routing are unchanged; the graph has no new node. Differences from the request:
+
+- **VS Code:** the extension only talks to this machine, and a workspace cannot change the address. Review on save has a mode of its own (`static`), because a local model needs minutes for a file. Not published: that needs an account at both marketplaces.
+- **Auto-fix:** nothing is pushed without `--push`, and nothing when the project has no tests or they fail already. The GitHub App needs a yes of the server and of the repository.
+- **Tests:** repairs of existing tests are shown as a diff and written only with `--write`: a repaired expectation says what the code does now, and that may be the bug.
+- **Tickets:** a settings file names the variable of a token, and only variables of ticket systems; a Jira of one's own must be named in the environment too. Otherwise any repository could have a token sent somewhere.
+- **Accounts:** sessions are in the database, not in Redis, so that a blocked person is out at once and SQLite is enough. PyJWT instead of authlib (it was there already); python3-saml is optional.
+- **Marketplace:** agents are checks in words, not code in a sandbox, so there is nothing to execute at all. The example address of a public list does not exist; eight packs come with the tool, and `MARKETPLACE_REGISTRY` names another list.
+
+Found on the way: `SANDBOX_IMAGE` was documented but had no effect; it works now, and is needed for projects with packages.

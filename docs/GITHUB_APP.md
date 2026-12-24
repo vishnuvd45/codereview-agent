@@ -24,7 +24,7 @@ GitHub → your picture → **Settings** → **Developer settings** → **GitHub
 
 | Permission | Access | Used for |
 | --- | --- | --- |
-| Contents | Read-only | fetching the code of the pull request |
+| Contents | Read-only (read and write only if you use `auto_fix`) | fetching the code of the pull request |
 | Pull requests | Read and write | comments |
 | Checks | Read and write | the check with the result |
 | Commit statuses | Read and write | only when you leave Checks out |

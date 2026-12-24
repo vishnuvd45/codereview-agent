@@ -1,0 +1,7 @@
+name: accessibility-agent
+version: 1.0.0
+description: Looks at user interfaces with the eyes of people who use a keyboard or a screen reader
+author: CodeReview Agent
+license: MIT
+compatibility: ">=2.0"
+tags: [accessibility, a11y, frontend]

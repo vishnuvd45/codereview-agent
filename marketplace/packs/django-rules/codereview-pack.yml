@@ -1,0 +1,7 @@
+name: django-rules
+version: 1.0.0
+description: Rules for Django projects - raw SQL, unsafe settings, missing on_delete, mass assignment
+author: CodeReview Agent
+license: MIT
+compatibility: ">=2.0"
+tags: [django, python, security]

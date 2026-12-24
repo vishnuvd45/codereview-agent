@@ -23,6 +23,7 @@
     auto_fix: {enabled: false, max_fixes: 10}       # the GitHub App may push verified fixes; needs ALLOW_AUTO_FIX=true on the server too
     integrations:                        # tickets for findings (integrations/); the token is in the named environment variable
       jira: {url: "https://mycompany.atlassian.net", project: CODE, api_token_env: JIRA_API_TOKEN, auto_create: {on_merge_unresolved: true, severity: [critical, high]}}
+    packs: [django-rules]                # installed with `python cli.py marketplace install django-rules`
     llm_provider: ollama                 # hosted providers count only in a file named with --config
 
 The file may come from somebody else's repository. So a mistake in it is an error with a clear message, custom rules are data for
@@ -83,6 +84,8 @@ class ReviewConfig:
     tests: SuiteConfig = SuiteConfig()                      # how the project runs its own tests (core/suite.py)
     auto_fix: AutoFixConfig = AutoFixConfig()               # core/auto_fix.py
     integrations: Integrations = Integrations()             # integrations/: tickets
+    packs: tuple[str, ...] = ()                            # installed packs whose rules count here (marketplace/)
+    pack_notes: tuple[str, ...] = ()                       # what could not be used
     llm_provider: str = ""
 
     def rules_for(self, path: str) -> tuple[str, ...]:
@@ -301,13 +304,20 @@ def integrations_of(data: dict) -> Integrations:
     return _integrations("integrations", data)
 
 
+def _packs(key: str, value: Any) -> tuple[str, ...]:
+    names = _texts(20, 50)(key, value)
+    if wrong := [n for n in names if not re.fullmatch(r"[a-z0-9][a-z0-9-]{1,49}", n)]:
+        raise ConfigError(f"{key}: {wrong[0]!r} is not the name of a pack")
+    return names
+
+
 CHECKS: dict[str, Callable[[str, Any], Any]] = {
     "mode": _choice(MODES), "severity_threshold": _choice(SEVERITIES), "fail_on": _choice(THRESHOLDS),
     "ignore_patterns": _texts(200, 200), "custom_rules": _custom, "llm_provider": _choice(PROVIDERS),
     "path_instructions": _paths, "checks": _own_checks, "builtin_checks": _built_in, "slop_detection": _slop, "merge_policy": _policy,
-    "history": _history, "security": _security, "triage": _triage, "cross_repo": _cross, "tests": _tests, "auto_fix": _auto_fix, "integrations": _integrations}
+    "history": _history, "security": _security, "triage": _triage, "cross_repo": _cross, "tests": _tests, "auto_fix": _auto_fix, "integrations": _integrations, "packs": _packs}
 GROUPS = {"history", "custom_rules", "security"}                               # a group whose settings are fields of their own
-assert set(CHECKS) - GROUPS == {f.name for f in fields(ReviewConfig)} - {"weekly_summary", "monthly_report", "custom_rules", "rules", "security_scan", "security_cve"}   # nosec B101
+assert set(CHECKS) - GROUPS == {f.name for f in fields(ReviewConfig)} - {"weekly_summary", "monthly_report", "custom_rules", "rules", "security_scan", "security_cve", "pack_notes"}   # nosec B101
 
 
 def parse(text: str, name: str = FILENAME) -> ReviewConfig:
@@ -345,17 +355,29 @@ def with_rule_files(cfg: ReviewConfig, names: Iterable[str], read: Callable[[str
         raise ConfigError(str(e)) from e
 
 
+def with_packs(cfg: ReviewConfig) -> ReviewConfig:
+    """The settings together with the rules of the packs they name. A pack that is not installed on this machine is a note, not an error."""
+    if not cfg.packs:
+        return cfg
+    from marketplace.installer import use
+    rules, notes = use(cfg.packs, cfg.rules)
+    try:
+        return replace(cfg, rules=combine_rules([cfg.rules, rules]), pack_notes=tuple(notes))
+    except RuleError as e:
+        raise ConfigError(str(e)) from e
+
+
 def of_folder(cfg: ReviewConfig, root: str) -> ReviewConfig:
     """`with_rule_files` for a working copy."""
     from core.change_source import safe_read
     from core.rules_engine import files_of
-    return with_rule_files(cfg, files_of(root), lambda n: safe_read(root, n))
+    return with_packs(with_rule_files(cfg, files_of(root), lambda n: safe_read(root, n)))
 
 
 def of_change(cfg: ReviewConfig, cs: Any) -> ReviewConfig:
     """`with_rule_files` for a change: from your working copy, and for commits and pull requests from the base commit."""
     from core.dismissals import in_ci
-    return of_folder(cfg, cs.own_copy) if cs.own_copy and not in_ci() else with_rule_files(cfg, cs.rule_files, cs.before)
+    return of_folder(cfg, cs.own_copy) if cs.own_copy and not in_ci() else with_packs(with_rule_files(cfg, cs.rule_files, cs.before))
 
 
 def shown_severities(threshold: str) -> tuple[str, ...]:

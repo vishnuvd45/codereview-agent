@@ -1,0 +1,52 @@
+rules:
+  - id: django-raw-sql
+    description: Raw SQL that is built from strings can be injected
+    pattern: '\.(raw|extra|execute)\(\s*(f["'']|["''][^"'']*["'']\s*(%|\+|\.format))'
+    severity: high
+    category: security
+    languages: [python]
+    fix: Use the ORM, or pass the values as params
+  - id: django-debug-on
+    description: DEBUG = True shows settings and stack traces to visitors
+    pattern: '^DEBUG\s*=\s*True\b'
+    severity: high
+    category: security
+    scope: ["settings.py", "settings/*.py"]
+    exclude: ["*dev*", "*local*", "*test*"]
+    fix: Read it from the environment, with False as default
+  - id: django-allowed-hosts-any
+    description: ALLOWED_HOSTS with a star accepts every host name
+    pattern: '^ALLOWED_HOSTS\s*=\s*\[\s*["'']\*["'']'
+    severity: medium
+    category: security
+    scope: ["settings.py", "settings/*.py"]
+    exclude: ["*dev*", "*local*", "*test*"]
+    fix: List the host names of the site
+  - id: django-mark-safe
+    description: mark_safe on text that is put together can let a visitor's HTML in
+    pattern: 'mark_safe\(\s*(f["'']|[^)]*(["'']\s*[%+]|\+\s*["'']|\.format\())'
+    severity: high
+    category: security
+    languages: [python]
+    fix: Use format_html
+  - id: django-csrf-exempt
+    description: csrf_exempt switches the protection against forged requests off
+    pattern: '^\s*@(method_decorator\()?csrf_exempt\b'
+    severity: medium
+    category: security
+    languages: [python]
+    fix: Keep the protection, or check a signature in the view
+  - id: django-form-all-fields
+    description: fields = "__all__" also lets fields through that are added to the model later
+    pattern: '^\s*fields\s*=\s*["'']__all__["'']'
+    severity: medium
+    category: security
+    languages: [python]
+    fix: Name the fields
+  - id: django-null-on-text
+    description: null=True on a text field gives two values for "no text"
+    pattern: '\b(CharField|TextField|SlugField|EmailField|URLField)\([^)]*\bnull\s*=\s*True'
+    severity: low
+    category: quality
+    languages: [python]
+    fix: Use blank=True and an empty text

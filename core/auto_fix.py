@@ -254,7 +254,8 @@ def push(fix: AutoFix, folder: str, head: str, target: Target) -> str:
         p = Path(folder) / path
         if p.is_symlink() or not p.resolve().is_relative_to(Path(folder).resolve()):
             raise ApplyError(f"{path} is a link")
-        raw = p.read_bytes().decode("utf-8") if p.exists() else ""
+        # The line ends of the commit count, not those on disk: git for Windows changes them when it checks a file out.
+        raw = git(folder, "show", f"{head}:{path}") if p.exists() else ""
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_bytes((text.replace("\n", "\r\n") if "\r\n" in raw else text).encode())
     # git() runs no hooks. The person's own settings for line ends and signing do not count either.

@@ -4,7 +4,7 @@ What has been checked, and how. "Mock-tested" means automated tests with fake mo
 "Locally validated" means run on the target laptop with real models. Nothing below is marked validated until it has
 been run there and the output saved.
 
-Last updated: 2026-12-22.
+Last updated: 2026-12-24.
 
 ## Added on 2026-12-22: what was checked, and what was not
 
@@ -20,12 +20,18 @@ Last updated: 2026-12-22.
 | `--fix`, `--watch`, `--quiet`, formats, `.codereview.yml` | tests; the progress line in a Linux terminal | a Windows terminal |
 | Chat, slop detector, merge rules, ratings, history, code index | 104 tests; a whole pull request from the first push to the merge with signed webhooks, real git and the real database; the slop rules on 372,000 lines of five libraries | answers of a real model; the model part of the slop detector; an installed App on github.com |
 | Semantic diff, own rules, security review, triage, several services, dashboard | tests; semantic diff on 120 files of the standard library; the secret scanner on 1,060 library files (6 false alarms after tuning on them, 9 before); PDF, HTML and dashboard looked at in a browser | osv.dev itself; labels and review requests on github.com; rules in words with a real model |
+| VS Code extension | 12 tests inside VS Code (1.117 in a browser; the desktop version in CI), 12 without it; the real server with a real repository, dark and light | a review with a real model from the editor; Windows; installed from a marketplace |
+| Fixes on a pull request, conflicts | commits pushed to real git repositories; the project's tests in real Docker containers without network | github.com itself; the quality of conflict suggestions of a real model |
+| Tests for a project | pytest, `node --test`, jest, vitest and go test really ran, with coverage; a stand-in wrote the tests | the quality of tests a real model writes; Maven and Gradle (only the files, the command and the report format) |
+| Jira and Linear | a local server and stand-ins with the documented requests and answers | the real services |
+| Accounts | an identity provider of our own with real signatures (OpenID Connect and SAML), forged, late, repeated and foreign answers; pages looked at in a browser | Google, Entra, Okta or GitHub themselves; a security review by somebody else |
+| Marketplace | every pattern rule of the eight packs with bad and good code; refused packs; a pack from a git repository | the checks in words with a real model; a public list |
 
 ## At a glance
 
 | | Mock-tested / measured without a model (CI, cloud) | Locally validated on the laptop |
 | --- | --- | --- |
-| Test suite | **743 passed, 4 skipped** (2026-12-22) (`pytest -q`; skips need a Redis/Postgres server or optional tree-sitter) | **validated 2026-12-07: 186 passed, 0 failed, 20 skipped** (Windows, Python 3.12; skips = runtimes not installed / Docker not started). First run had 8 failures, all fixed (PHASE_LOG) |
+| Test suite | **TESTS** (2026-12-24) (`pytest -q`; skips need a Redis/Postgres server or optional tree-sitter) | **validated 2026-12-07: 186 passed, 0 failed, 20 skipped** (Windows, Python 3.12; skips = runtimes not installed / Docker not started). First run had 8 failures, all fixed (PHASE_LOG) |
 | Deterministic benchmark | **measured**: static-only 46% recall / 79% precision on 64 cases; 85% / 85% on the original 12 | n/a (same code, no model) |
 | Full pipeline with real models (routing, fallback, one call at a time, resource monitor, Docker sandbox, fixes) | stand-in models | **validated: 10 real reviews 2026-12-07 to 2026-12-09** (README "Real reviews on the laptop"; peak VRAM 2.2–3.5 GB of 4 GB; 7B → 3B fallback on low RAM observed and logged) |
 | Model accuracy on the labelled dataset (configurations, 1.5B/3B/7B/routed) | stand-in models only | **pending — benchmark not run** |

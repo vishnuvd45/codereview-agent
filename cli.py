@@ -20,6 +20,7 @@ Output and behaviour:
     --pr URL --auto-fix [--push]        verified fixes, checked with the project's tests, on the branch of the pull request
     --qa PATH [--coverage | --maintain] write tests, aim at what is not covered, or follow a change of the code
     --pr URL --conflicts                suggestions for merge conflicts
+    marketplace search|install|list ... packs of rules, agents and report templates
     --watch                             review again whenever a file changes
     --quiet                             print nothing but errors, for scripts
     --config FILE                       settings; without it .codereview.yml of the repository is used
@@ -330,6 +331,7 @@ def choose(args: argparse.Namespace, repo_config: str, more: Callable[[config_fi
         else:
             out.notes.append(f"{config_file.FILENAME} asks for llm_provider: {cfg.llm_provider}. That is ignored, because it could send code away: "
                              f"use --config {config_file.FILENAME} or set LLM_PROVIDER to allow it.")
+    out.notes += cfg.pack_notes
     filtered = bool(args.severity or cfg.severity_threshold)
     out.threshold = args.fail_on or cfg.fail_on or ("critical" if args.security else None) or (out.severities[-1] if args.quiet and filtered else get_settings().gate_severity)
     if out.threshold not in gate.THRESHOLDS:
@@ -479,6 +481,20 @@ def github_annotation(path: str, f: Finding) -> str:
 
 def _write_report(args: argparse.Namespace, reviews: list[Review], change: str = "", checks: dict[str, str] | None = None) -> None:
     from core import report
+    if args.report_template:
+        from marketplace.installer import template
+        from marketplace.packs import PackError, render
+        try:
+            pack, name = template(args.report_template)
+            found = [{"path": r.filename, "line": f.line, "severity": f.severity, "title": f.title, "message": f.message, "category": f.category, "cwe": f.cwe, "rule": f.rule_id, "verified": f.status in gate.VERIFIED}
+                     for r in reviews for f in sorted(r.findings, key=lambda f: gate.SEVERITIES.index(f.severity))]
+            target = Path(args.output if args.output and not args.report else f"codereview-{name}")
+            target.write_text(render(pack, name, found, [r.filename for r in reviews]), encoding="utf-8")
+            print(f"report written: {target}", file=sys.stderr)
+        except PackError as e:
+            print(str(e), file=sys.stderr)
+        if not args.report:
+            return
     out = Path(args.output or f"{'security' if args.security else 'codereview'}-report.{args.report}")
     if args.security:
         from core import security_report
@@ -599,7 +615,7 @@ def _review_change(args: argparse.Namespace) -> int:
         if args.comment:
             from app.host_comment import body_of, upsert
             print(f"comment {upsert(args.pr, body_of(r, cs))}: {cs.url}", file=sys.stderr)
-        if args.report:
+        if args.report or args.report_template:
             _write_report(args, r.reviews, change=r.label, checks=r.security)
         if args.format != "text":
             _print_machine(args, r.reviews, r.model_dump(), r.label)
@@ -846,7 +862,7 @@ def _security_scan(args: argparse.Namespace) -> int:
     gone = sum(apply_mute(r, mute, safe_read(root, r.filename) or "") for r in reviews) if mute else 0
     reviews = [x for r in reviews if (x := only_severities(r, ch.severities)[0]).findings]
     verdict = gate.combine([gate.evaluate(r.findings, ch.threshold, path=r.filename, policy=ch.policy) for r in reviews] or [gate.evaluate([], ch.threshold, policy=ch.policy)])
-    if args.report:
+    if args.report or args.report_template:
         _write_report(args, reviews, change=Path(root).resolve().name, checks=status)
     if args.format != "text":
         _print_machine(args, reviews, {"reviews": [r.model_dump() for r in reviews], "gate": verdict, "checks": status})
@@ -976,7 +992,7 @@ def _review_files(args: argparse.Namespace) -> int:
 
     reviews = [r for _, _, r in done]
     verdict = gate.combine(results) if results else gate.evaluate([], ch.threshold, policy=ch.policy)
-    if args.report:
+    if args.report or args.report_template:
         _write_report(args, reviews)
     if args.format != "text":
         data = [r.model_dump() for r in reviews]
@@ -1086,6 +1102,7 @@ def _parser() -> argparse.ArgumentParser:
     ap.add_argument("--config", metavar="FILE", help=f"settings file (default: {config_file.FILENAME} of the repository)")
     ap.add_argument("--report", choices=["json", "md", "html", "sarif", "pdf"],
                     help="also write a report in this format (one report for all files)")
+    ap.add_argument("--report-template", metavar="PACK", help="also write a report with the template of an installed pack (marketplace)")
     ap.add_argument("--output", help="report file (default: codereview-report.<format>)")
     return ap
 
@@ -1144,6 +1161,9 @@ def main(argv: list[str] | None = None) -> int:
     for stream in (sys.stdout, sys.stderr):        # a character the console cannot show must not end the review
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(errors="replace")
+    if (sys.argv[1:] if argv is None else argv)[:1] == ["marketplace"]:
+        from marketplace.cli import main as marketplace
+        return marketplace((sys.argv[1:] if argv is None else argv)[1:])
     args = _parser().parse_args(argv)
     _set_colours()
 

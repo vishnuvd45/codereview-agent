@@ -1,0 +1,7 @@
+name: management-report
+version: 1.0.0
+description: A short report for people who do not read code - what is open, how bad, and where
+author: CodeReview Agent
+license: MIT
+compatibility: ">=2.0"
+tags: [report, template]

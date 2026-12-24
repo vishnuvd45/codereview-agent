@@ -1,0 +1,7 @@
+name: documentation-agent
+version: 1.0.0
+description: Compares what the documentation of functions says with what they do
+author: CodeReview Agent
+license: MIT
+compatibility: ">=2.0"
+tags: [documentation, docs]

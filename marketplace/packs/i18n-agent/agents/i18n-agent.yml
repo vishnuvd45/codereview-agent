@@ -1,0 +1,17 @@
+id: i18n-agent
+description: Finds texts and formats that cannot be translated
+scope: ["*.jsx", "*.tsx", "*.js", "*.ts", "*.php", "*.py"]
+category: internationalisation
+checks:
+  - id: i18n-fixed-text
+    description: Texts for people come from the translations
+    check: in a file that already uses a translation function, no text that people read is written directly in the code
+    severity: low
+  - id: i18n-glued-sentences
+    description: Sentences are translated as a whole
+    check: no sentence for people is put together from translated pieces with + or a template
+    severity: medium
+  - id: i18n-formats
+    description: Dates, numbers and prices follow the language
+    check: no date, number or price for people is formatted by hand with a fixed order or a fixed separator
+    severity: low

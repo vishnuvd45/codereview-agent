@@ -1,0 +1,13 @@
+id: documentation-agent
+description: Compares what the documentation of functions says with what they do
+scope: ["*.py", "*.js", "*.ts", "*.go", "*.java"]
+category: documentation
+checks:
+  - id: docs-match-code
+    description: The documentation says what the function does
+    check: no docstring or doc comment names a parameter, a return value or an exception that the function does not have
+    severity: medium
+  - id: docs-public-api
+    description: Public functions are explained
+    check: every public function with more than ten lines has a docstring or a doc comment
+    severity: low

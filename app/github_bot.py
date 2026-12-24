@@ -436,7 +436,8 @@ def repo_settings(cs: ChangeSet) -> tuple[config_file.ReviewConfig, list[str]]:
     """.codereview.yml from the base commit (a pull request cannot loosen the rules it is reviewed by), and what is wrong with
     it. `llm_provider` is not followed: where code is sent is decided by whoever runs the server."""
     try:
-        return config_file.of_change(config_file.parse(cs.config_text), cs), []
+        cfg = config_file.of_change(config_file.parse(cs.config_text), cs)
+        return cfg, list(cfg.pack_notes)
     except config_file.ConfigError as e:
         return config_file.ReviewConfig(), [f"The settings of this repository were not used: {e}"]
 

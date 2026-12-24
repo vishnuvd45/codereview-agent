@@ -275,3 +275,22 @@ makes a key file next to its database: back it up with the database, or the stor
 Who gets in: people an admin added, addresses of `SSO_ALLOWED_DOMAINS`, members of the GitHub organisation, `ADMIN_EMAILS` (as admins), and groups named in `SSO_ROLE_MAP=eng-admins=admin,eng=developer`. New people get `SSO_DEFAULT_ROLE` (viewer).
 
 Sessions are in the database (PostgreSQL or SQLite), end after `SESSION_HOURS` (12), and stop at once when a person is blocked. PostgreSQL and the Redis queue: `scripts/compose.sh full`.
+
+## Marketplace
+
+```powershell
+python cli.py marketplace search django
+python cli.py marketplace install django-rules      # shows everything the pack does, then asks
+python cli.py marketplace list
+python cli.py marketplace remove django-rules
+```
+
+Then `packs: [django-rules]` in `.codereview.yml`: an installed pack does nothing until a project names it. A rule of the project wins over one of a pack with the same id.
+
+These packs come with the tool and need no network: `django-rules`, `fastapi-rules`, `react-rules`, `aws-rules` (patterns, and some checks in words), `accessibility-agent`, `i18n-agent`, `documentation-agent`,
+and the report template `management-report` (`--report-template management-report`).
+
+**Nothing in a pack is ever executed.** A pack is `codereview-pack.yml`, `rules/*.yml`, `agents/*.yml` and `templates/*.md` or `*.html`; anything else in it is a reason to refuse it. An agent is a list of checks in words for the
+project-rules agent: it has to quote a line, and its word alone never blocks a merge. Templates run in a closed environment without scripts. What you were shown is what is used: a pack that changes after the installation is ignored until it is installed again.
+
+Other packs: `MARKETPLACE_REGISTRY` names a JSON list (a file, or an https address). Its entries name a commit and a checksum, not a branch. There is no public list yet. Your own pack: `marketplace new my-rules`, then `marketplace check my-rules` prints its entry.

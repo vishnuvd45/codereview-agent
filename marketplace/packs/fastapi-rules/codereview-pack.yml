@@ -1,0 +1,7 @@
+name: fastapi-rules
+version: 1.0.0
+description: Rules for FastAPI services - blocking calls in async endpoints, open CORS, missing response models
+author: CodeReview Agent
+license: MIT
+compatibility: ">=2.0"
+tags: [fastapi, python, api]

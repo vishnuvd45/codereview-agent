@@ -1,0 +1,38 @@
+rules:
+  - id: aws-policy-any-action
+    description: A policy that allows every action
+    pattern: '["'']?(Action|actions)["'']?\s*[:=]\s*\[?\s*["'']\*["'']'
+    severity: high
+    category: security
+    fix: List the actions that are needed
+  - id: aws-policy-any-principal
+    description: Everybody on the internet is meant by this principal
+    pattern: '["'']?Principal["'']?\s*[:=]\s*(["'']\*["'']|\{\s*["'']?AWS["'']?\s*[:=]\s*["'']\*["''])'
+    severity: high
+    category: security
+    fix: Name the account or the role
+  - id: aws-s3-public-acl
+    description: Everybody can read this bucket or object
+    pattern: '\b(ACL|acl)["'']?\s*[:=]\s*["'']public-read(-write)?["'']'
+    severity: high
+    category: security
+    fix: Keep it private and hand out signed addresses
+  - id: aws-verify-off
+    description: The certificate of AWS is not checked
+    pattern: 'boto3\.(client|resource)\([^)]*verify\s*=\s*False'
+    severity: high
+    category: security
+    languages: [python]
+    fix: Leave verify out
+  - id: aws-key-in-code
+    description: An access key is written in the code
+    pattern: '\b(aws_access_key_id|aws_secret_access_key)\s*=\s*["''][A-Za-z0-9/+=]{16,}["'']'
+    severity: critical
+    category: security
+    fix: Use a role or a profile, and replace this key
+  - id: aws-list-one-page
+    description: List calls return one page only
+    check: every boto3 call whose name starts with list_ or describe_ uses a paginator or follows the token for the next page
+    severity: medium
+    category: bug
+    languages: [python]

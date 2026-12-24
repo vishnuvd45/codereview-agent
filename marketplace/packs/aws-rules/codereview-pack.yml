@@ -1,0 +1,7 @@
+name: aws-rules
+version: 1.0.0
+description: Rules for AWS code and Terraform - open access, wildcards in policies, missing encryption
+author: CodeReview Agent
+license: MIT
+compatibility: ">=2.0"
+tags: [aws, terraform, cloud, security]

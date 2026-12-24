@@ -239,7 +239,10 @@ class LocalSuite(Suite):
             tar.extractall(self.folder / "work", filter="data")
         (self.folder / "home").mkdir()
         if (modules := Path(root).resolve() / "node_modules").is_dir():
-            os.symlink(modules, self.folder / "work" / "node_modules", target_is_directory=True)
+            try:
+                os.symlink(modules, self.folder / "work" / "node_modules", target_is_directory=True)
+            except OSError:                            # Windows without the right to make links
+                shutil.copytree(modules, self.folder / "work" / "node_modules")
 
     def _exec(self, command: str, timeout: int) -> tuple[int, str]:
         keep = ("PATH", "LANG", "LC_ALL", "SYSTEMROOT", "TEMP", "TMP", "COMSPEC", "PATHEXT", "GOPATH", "JAVA_HOME")

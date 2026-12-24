@@ -1,0 +1,7 @@
+name: react-rules
+version: 1.0.0
+description: Rules for React - raw HTML, index as key, state that is changed in place, effects without a list
+author: CodeReview Agent
+license: MIT
+compatibility: ">=2.0"
+tags: [react, javascript, typescript, frontend]

@@ -1,0 +1,41 @@
+rules:
+  - id: react-raw-html
+    description: dangerouslySetInnerHTML puts text into the page as HTML
+    pattern: 'dangerouslySetInnerHTML\s*=\s*\{'
+    severity: high
+    category: security
+    languages: [javascript, typescript]
+    fix: Render the text, or clean it with a sanitizer first
+  - id: react-index-as-key
+    description: The index as key mixes rows up when the list changes
+    pattern: '\bkey=\{\s*(index|idx|i)\s*\}'
+    severity: medium
+    category: bug
+    languages: [javascript, typescript]
+    fix: Use an id of the row
+  - id: react-javascript-url
+    description: A javascript address runs code when it is clicked
+    pattern: '(href|src)=(\{\s*)?["''`]javascript:'
+    severity: high
+    category: security
+    languages: [javascript, typescript]
+    fix: Use a button with onClick
+  - id: react-target-blank
+    description: The page that opens can reach back to this one in old browsers
+    pattern: 'target=["'']_blank["''](?![^>]*\brel=)[^>]*>'
+    severity: low
+    category: security
+    languages: [javascript, typescript]
+    fix: Add rel="noopener noreferrer"
+  - id: react-state-changed-in-place
+    description: State is replaced, never changed
+    check: no component changes a value from useState in place, for example with push, splice, sort or an assignment to one of its fields
+    severity: medium
+    category: bug
+    languages: [javascript, typescript]
+  - id: react-effect-cleanup
+    description: Effects clean up after themselves
+    check: every useEffect that starts a timer, a subscription or an event listener returns a function that ends it
+    severity: medium
+    category: bug
+    languages: [javascript, typescript]

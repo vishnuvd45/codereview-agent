@@ -1,0 +1,21 @@
+id: accessibility-agent
+description: Looks at user interfaces with the eyes of people who use a keyboard or a screen reader
+scope: ["*.jsx", "*.tsx", "*.js", "*.ts", "*.php"]
+category: accessibility
+checks:
+  - id: a11y-image-text
+    description: Pictures have a text
+    check: every img element has an alt attribute, an empty one when the picture is decoration
+    severity: medium
+  - id: a11y-real-buttons
+    description: Things that are clicked can be reached with the keyboard
+    check: no div or span has a click handler without a role, a tabIndex and a keyboard handler
+    severity: medium
+  - id: a11y-labels
+    description: Fields have a name
+    check: every input, select and textarea has a label element, aria-label or aria-labelledby
+    severity: medium
+  - id: a11y-focus-visible
+    description: The focus can be seen
+    check: no style removes the outline of the focus without another sign for it
+    severity: low

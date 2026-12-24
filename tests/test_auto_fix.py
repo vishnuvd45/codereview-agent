@@ -178,6 +178,17 @@ def test_windows_line_ends_stay_and_a_fix_can_have_two_edits(pull):
     assert git(pull.bare, "show", "feature:stats.py") == "import math\r\ndef f(xs):\r\n    return math.floor(xs[0])\r\n"
 
 
+def test_line_ends_are_those_of_the_commit_not_of_the_disk(pull, tmp_path, monkeypatch):
+    """git for Windows checks files out with CRLF; the pushed commit must not change every line of the file."""
+    (tmp_path / "gitconfig").write_text("[core]\n\tautocrlf = true\n")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "gitconfig"))
+    with from_pull_request(URL) as cs:
+        assert b"\r\n" in (Path(cs.root) / "stats.py").read_bytes()
+        made = auto_fix.make(review(LAST), cs)
+        auto_fix.push(made, cs.root, cs.head, auto_fix.target_of(URL, cs.head))
+    assert git(pull.bare, "diff", "--numstat", "feature^", "feature").split()[:2] == ["1", "1"]
+
+
 def test_the_command_line(pull, monkeypatch, capsys):
     monkeypatch.setattr(cli, "review_change", lambda cs, **kw: review(LAST, SQL).model_copy(update={"gate": {"blocked": False, "threshold": "high", "reasons": [], "blocking": [], "counted": 0}}))
     monkeypatch.setattr(cli, "_print_change", lambda *a: None)

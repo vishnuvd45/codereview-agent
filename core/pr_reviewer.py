@@ -30,6 +30,7 @@ from app.config import get_settings
 from core import (
     cache,
     cross_file,
+    cross_repo,
     cve_checker,
     feedback,
     gate,
@@ -392,7 +393,9 @@ def review_change(cs: ChangeSet, *, mode: str = "standard", static_only: bool = 
                   builtin_checks: dict[str, str] | None = None, describe: bool = False, reuse: bool = False,
                   client: Callable[[], Any] | None = None, mute: Callable[[str, Finding, str], str] | None = None,
                   index_store: str | None = None, slop: SlopConfig | None = None, policy: gate.MergePolicy | None = None,
-                  learned: feedback.Learned | None = None, custom: Sequence[Rule] = (), security: str = "", cve: bool = False) -> ChangeReview:
+                  learned: feedback.Learned | None = None, custom: Sequence[Rule] = (), security: str = "", cve: bool = False,
+                  services: cross_repo.CrossRepo | None = None, services_store: str | None = None,
+                  services_reach: Callable[[cross_repo.Service], str] | None = None) -> ChangeReview:
     """Reviews every changed file and the effects between files.
 
     `review_file`: how one file is reviewed (default: here; the GitHub App uses the job queue). `max_files`: files that get
@@ -404,7 +407,8 @@ def review_change(cs: ChangeSet, *, mode: str = "standard", static_only: bool = 
     `mute`: (path, finding, its code line) -> why a finding is not to be shown, "" when it is. `index_store`: folder of the code
     index of a working copy (core/indexer.py); without it the index is only in memory. `policy`: what blocks, instead of the
     threshold. `learned`: ratings of earlier findings. `custom`: the project's rules with an id (core/rules_engine.py).
-    `security`: "scan" also looks for secrets and at packages, "only" is the security review (core/security_scan.py); `cve`: may ask osv.dev."""
+    `security`: "scan" also looks for secrets and at packages, "only" is the security review (core/security_scan.py); `cve`: may ask osv.dev.
+    `services`: the services of a monorepo or of several repositories (core/cross_repo.py), `services_reach`: the folder of another repository."""
     s = get_settings()
     start = time.perf_counter()
     emit = emit or (lambda e: None)
@@ -522,7 +526,11 @@ def review_change(cs: ChangeSet, *, mode: str = "standard", static_only: bool = 
         effect = indexer.impact(indexer.refresh(cs.root or "", index_store), cs.files, cs.read, cs.before)
         asked_for = " ".join(x.finding.title for x in located if x.finding.rule_id == "crossfile:removed-route")
         located += [x for x in effect.located if not any(f"`{word}`" in asked_for for word in x.finding.title.split())]
-        out.impact = effect.lines()
+        out.impact += effect.lines()
+    if services and cs.root:
+        found, told = cross_repo.review(services, cs.root, cs.files, cs.read, cs.before, {(x.path, x.finding.line) for x in located}, services_store, services_reach)
+        located += found
+        out.impact += told
     if security:
         if security == "only":
             located = []

@@ -29,7 +29,18 @@ from github.GithubException import GithubException
 from app import pr_state, team_memory
 from app.config import get_settings
 from app.pr_queue import PullJob, PullQueue
-from core import change_source, config_file, dismissals, feedback, gate, pr_checks, sandbox, triage, walkthrough
+from core import (
+    change_source,
+    config_file,
+    cross_repo,
+    dismissals,
+    feedback,
+    gate,
+    pr_checks,
+    sandbox,
+    triage,
+    walkthrough,
+)
 from core.change_source import ChangeError, ChangeSet
 from core.diff_parser import FileChange, parse_diff
 from core.diff_utils import added_lines, commentable_lines
@@ -273,7 +284,8 @@ def to_fix(verdict: dict) -> str:
 def annotations(reviews: list[Review], verdict: dict) -> list[dict]:
     """The findings at their lines, for the Checks API (at most 50 in one request): what blocks first, then by severity."""
     blocking = {(b["path"], b["id"]) for b in verdict["blocking"]}
-    found = sorted(((r.filename, f) for r in reviews for f in r.findings), key=lambda x: ((x[0], x[1].id) not in blocking, gate.SEVERITIES.index(x[1].severity)))
+    # another repository ("billing: src/a.ts") has no place on this check
+    found = sorted(((r.filename, f) for r in reviews if ": " not in r.filename for f in r.findings), key=lambda x: ((x[0], x[1].id) not in blocking, gate.SEVERITIES.index(x[1].severity)))
     out = []
     for path, f in found[:50]:
         proven = f.status in gate.VERIFIED
@@ -459,6 +471,16 @@ def _reactions(repo: Repository, pr: PullRequest) -> None:
         log.info("reactions of %s#%d not read (%s)", repo.full_name, pr.number, type(e).__name__)
 
 
+def _same_owner(repo_name: str, token: str) -> Callable[[Any], str]:
+    """Other repositories of a multi-repo setup: only those of the same owner, so that a settings file cannot make the server fetch anything else."""
+    def reach(s: Any) -> str:
+        owner = repo_name.split("/")[0]
+        if not re.fullmatch(rf"https://github\.com/{re.escape(owner)}/[\w.-]+/?", s.repo, re.I) or s.repo.rstrip("/").endswith(("/.", "/..")):
+            raise ChangeError(f"the App reads only repositories of {owner} on github.com")
+        return cross_repo.fetch(s.repo.rstrip("/"), get_settings().cache_dir, token)
+    return reach
+
+
 def owners_of(repo: Repository, base_sha: str, paths: list[str]) -> dict[str, int]:
     """Who changed these files before, by GitHub's list of commits (the App fetches no history). Login -> commits."""
     out: dict[str, int] = {}
@@ -570,7 +592,8 @@ def run_pr_review(repo: Repository, pr: PullRequest, token: str, fetch: Callable
                                    ignore_patterns=cfg.ignore_patterns, rules_for=lambda path: (*cfg.rules_for(path), *remembered), mute=dismissals.both(team_memory.muter(name, fingerprint), dismissals.muter(dismissals.for_change(cs))), checks=cfg.checks,
                                    builtin_checks=dict(cfg.builtin_checks), describe=True, reuse=not full,
                                    severities=config_file.shown_severities(cfg.severity_threshold), client=client, slop=cfg.slop_detection, policy=cfg.merge_policy, learned=learned, custom=cfg.rules,
-                                   security="scan" if cfg.security_scan else "", cve=cfg.security_cve)
+                                   security="scan" if cfg.security_scan else "", cve=cfg.security_cve,
+                                   services=cfg.cross_repo, services_reach=_same_owner(name, token))
             change.notes += problem
             if change.reused:
                 change.notes.append(f"{change.reused} of {len(change.files)} file(s) are the same as in an earlier review; their results were taken over. "

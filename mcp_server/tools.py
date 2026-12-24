@@ -18,7 +18,17 @@ from pathlib import Path
 from typing import Any
 
 from app.config import get_settings
-from core import apply_fixes, change_source, config_file, dismissals, feedback, gate, repo_index, review_store
+from core import (
+    apply_fixes,
+    change_source,
+    config_file,
+    cross_repo,
+    dismissals,
+    feedback,
+    gate,
+    repo_index,
+    review_store,
+)
 from core.change_source import ChangeError
 from core.code_utils import is_reviewable
 from core.graph import Options, run_review, run_static_review
@@ -162,7 +172,7 @@ def review_file(ctx: Context, path: str, mode: str = "standard") -> dict:
 def _review_changes(ctx: Context, cs: change_source.ChangeSet, mode: str, local: bool) -> dict:
     cfg = _config(cs.config_text, lambda c: config_file.of_change(c, cs))
     r = review_change(cs, mode="standard" if mode == "static" else mode, static_only=mode == "static", emit=ctx.emit, cancelled=ctx.cancelled,
-                      custom=cfg.rules, security="scan" if cfg.security_scan else "", cve=cfg.security_cve, slop=cfg.slop_detection, policy=cfg.merge_policy, learned=feedback.learn(feedback.read(cs.own_copy)) if cs.own_copy else None, mute=dismissals.muter(dismissals.for_change(cs)), threshold=cfg.fail_on or None, ignore_patterns=cfg.ignore_patterns, rules_for=cfg.rules_for,
+                      services=cfg.cross_repo, services_reach=cross_repo.local_reach(str(ctx.workdir)), custom=cfg.rules, security="scan" if cfg.security_scan else "", cve=cfg.security_cve, slop=cfg.slop_detection, policy=cfg.merge_policy, learned=feedback.learn(feedback.read(cs.own_copy)) if cs.own_copy else None, mute=dismissals.muter(dismissals.for_change(cs)), threshold=cfg.fail_on or None, ignore_patterns=cfg.ignore_patterns, rules_for=cfg.rules_for,
                       severities=config_file.shown_severities(cfg.severity_threshold))
     # fixes can be written only when the reviewed text is the file in the working folder
     files = [(x, cs.read(x.filename) or "", str(ctx.workdir / x.filename) if local else "") for x in r.reviews]

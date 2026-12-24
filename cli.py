@@ -42,6 +42,7 @@ from app.config import chosen_provider, get_settings
 from core import (
     apply_fixes,
     config_file,
+    cross_repo,
     dismissals,
     feedback,
     gate,
@@ -54,6 +55,7 @@ from core import (
 )
 from core.change_source import DIFF_ARGS, ChangeError, ChangeSet, from_git, from_pull_request, git, safe_read
 from core.code_utils import is_reviewable
+from core.cross_repo import CrossRepo
 from core.graph import Options, run_review, run_static_review
 from core.llm import LLMError
 from core.models import Finding, Review
@@ -101,6 +103,7 @@ class Choices:
     security_scan: bool = False
     cve: bool = False
     triage: TriageConfig = TriageConfig()
+    services: CrossRepo | None = None
     policy: gate.MergePolicy | None = None
     notes: list[str] = field(default_factory=list)
 
@@ -301,7 +304,7 @@ def choose(args: argparse.Namespace, repo_config: str, more: Callable[[config_fi
     cfg = more(config_file.parse(text, args.config or config_file.FILENAME))
     out = Choices(mode=args.mode or cfg.mode or "standard", ignore=cfg.ignore_patterns, rules_for=cfg.rules_for, checks=cfg.checks,
                   builtin_checks=dict(cfg.builtin_checks), slop=cfg.slop_detection, custom=cfg.rules, policy=None if args.fail_on else cfg.merge_policy,
-                  security_scan=cfg.security_scan, cve=cfg.security_cve, triage=cfg.triage,
+                  security_scan=cfg.security_scan, cve=cfg.security_cve, triage=cfg.triage, services=cfg.cross_repo,
                   severities=args.severity or config_file.shown_severities(cfg.severity_threshold))
     if cfg.llm_provider:
         if named or cfg.llm_provider == "ollama":
@@ -562,6 +565,8 @@ def _review_change(args: argparse.Namespace) -> int:
                               rules_for=ch.rules_for, severities=ch.severities, checks=ch.checks, describe=args.describe or args.comment,
                               builtin_checks={**({} if cs.url else {"tests": "off"}), **ch.builtin_checks},
                               security="only" if args.security else "scan" if ch.security_scan else "", cve=args.cve or ch.cve,
+                              services=ch.services, services_reach=cross_repo.local_reach(_top(args, cs) or "."),
+                              services_store=str(Path(cs.root) / ".codereview" / "cross-index") if cs.root and not cs.temp and not cs.url else None,
                               custom=ch.custom, slop=ch.slop, policy=ch.policy, learned=feedback.learn(feedback.read(cs.own_copy)) if cs.own_copy else None, mute=dismissals.muter(dismissals.for_change(cs)), index_store=str(indexer.store_of(cs.root)) if cs.root and not cs.temp and not cs.url else None)
         finally:
             show.close()

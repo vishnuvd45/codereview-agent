@@ -18,6 +18,7 @@
     history: {weekly_summary: true, monthly_report: true}       # added to the comment after a merge (GitHub App)
     security: {scan: true, cve: false}   # secrets and packages in every review of a change; cve: ask osv.dev (sends names and versions of packages)
     triage: {auto_label: true, auto_assign: true, risk_threshold: 70, team_mapping: {auth: [alice, bob]}}      # core/triage.py
+    cross_repo: {type: monorepo, services: [{name: api, path: services/api/, depends_on: [shared]}, ...]}      # core/cross_repo.py
     llm_provider: ollama                 # hosted providers count only in a file named with --config
 
 The file may come from somebody else's repository. So a mistake in it is an error with a clear message, custom rules are data for
@@ -30,6 +31,8 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, fields, replace
 from typing import Any
 
+from core.cross_repo import CrossRepo, ServiceError
+from core.cross_repo import configure as configure_services
 from core.gate import SEVERITIES, THRESHOLDS, MergePolicy
 from core.ignore import IgnoreRules
 from core.pr_checks import BUILT_IN, Check
@@ -68,6 +71,7 @@ class ReviewConfig:
     security_scan: bool = False
     security_cve: bool = False
     triage: TriageConfig = TriageConfig()
+    cross_repo: CrossRepo | None = None
     llm_provider: str = ""
 
     def rules_for(self, path: str) -> tuple[str, ...]:
@@ -218,11 +222,19 @@ def _triage(key: str, value: Any) -> TriageConfig:
     return TriageConfig(**_group(key, value, {"auto_label": _yes_no, "auto_assign": _yes_no, "risk_threshold": _number(1, 100), "team_mapping": _teams, "weights": _weights}))
 
 
+def _cross(key: str, value: Any) -> CrossRepo:
+    given = _group(key, value, {"type": lambda k, v: v, "services": lambda k, v: v})
+    try:
+        return configure_services(given.get("type", "monorepo"), given.get("services", []))
+    except ServiceError as e:
+        raise ConfigError(f"{key}: {e}") from e
+
+
 CHECKS: dict[str, Callable[[str, Any], Any]] = {
     "mode": _choice(MODES), "severity_threshold": _choice(SEVERITIES), "fail_on": _choice(THRESHOLDS),
     "ignore_patterns": _texts(200, 200), "custom_rules": _custom, "llm_provider": _choice(PROVIDERS),
     "path_instructions": _paths, "checks": _own_checks, "builtin_checks": _built_in, "slop_detection": _slop, "merge_policy": _policy,
-    "history": _history, "security": _security, "triage": _triage}
+    "history": _history, "security": _security, "triage": _triage, "cross_repo": _cross}
 GROUPS = {"history", "custom_rules", "security"}                               # a group whose settings are fields of their own
 assert set(CHECKS) - GROUPS == {f.name for f in fields(ReviewConfig)} - {"weekly_summary", "monthly_report", "custom_rules", "rules", "security_scan", "security_cve"}   # nosec B101
 

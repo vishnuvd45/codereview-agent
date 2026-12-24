@@ -26,10 +26,11 @@ from typing import TYPE_CHECKING, Any
 from github import Auth, GithubIntegration
 from github.GithubException import GithubException
 
-from app import pr_state, team_memory
+from app import pr_state, store, team_memory
 from app.config import get_settings
 from app.pr_queue import PullJob, PullQueue
 from core import (
+    auto_fix,
     change_source,
     config_file,
     cross_repo,
@@ -58,6 +59,8 @@ CheckHandle = tuple[str, Any] | None   # ("check", CheckRun) | ("status", sha) |
 
 log = logging.getLogger(__name__)
 TAG = "<!-- codereview-agent -->"
+FIX_TAG = "<!-- codereview-agent-fixes -->"
+CONFLICT_TAG = "<!-- codereview-agent-conflicts -->"
 FP = re.compile(r"<!-- cra-fp:([0-9a-f]{12}) -->")
 RULE = re.compile(r"<!-- cra-rule:([\w:./-]{2,120}) -->")
 CHECK_NAME = "CodeReview Agent"
@@ -538,6 +541,31 @@ def run_triage(repo: Repository, pr: PullRequest, change: ChangeReview, cs: Chan
                              owners=lambda: owners_of(repo, base, paths) if base else {}, known_bugs=len(known))
 
 
+def push_fixes(repo: Repository, pr: PullRequest, token: str, change: ChangeReview, cs: ChangeSet, cfg: config_file.ReviewConfig) -> auto_fix.AutoFix | None:
+    """Pushes verified fixes, when the server and the repository's base branch both allow it. Not to forks, and not on top of its own commit, so that a
+    fix never starts the next one. None when nothing was pushed."""
+    if not (get_settings().allow_auto_fix and cfg.auto_fix.enabled and cs.root and (Path(cs.root) / ".git").exists()):
+        return None
+    source = pr.head.repo
+    if source is None or source.full_name != repo.full_name:
+        return None
+    try:
+        if auto_fix.own_commit(change_source.git(cs.root, "log", "-1", "--format=%B", cs.head)):
+            return None
+        made = auto_fix.make(change, cs, cfg.auto_fix, cfg.tests, allow_local=get_settings().pr_tests_without_docker)
+        if not made.may_push:
+            log.info("%s#%d: no fixes pushed: %s", repo.full_name, pr.number, made.why_not)
+            return None
+        if repo.get_pull(pr.number).head.sha != cs.head:
+            return None                                # somebody was faster; that commit gets its own review
+        auto_fix.push(made, cs.root, cs.head, auto_fix.Target(source.clone_url, pr.head.ref, token))
+        store.audit("github-app", "fix.push", f"{repo.full_name}#{pr.number}", {"commit": made.commit, "fixes": len(made.of("applied"))})
+        return made
+    except Exception:                                  # the review itself is more important
+        log.exception("%s#%d: the fixes could not be pushed", repo.full_name, pr.number)
+        return None
+
+
 def remember_review(repo: Repository, pr: PullRequest, change: ChangeReview, code: dict[str, str], cfg: config_file.ReviewConfig, handle: CheckHandle, errored: bool,
                     labels: list[str] | None = None) -> None:
     """Keeps the review for questions about it, for its check, and for what happens after the merge."""
@@ -605,6 +633,7 @@ def run_pr_review(repo: Repository, pr: PullRequest, token: str, fetch: Callable
                 change.triage = rated.as_dict()
             except Exception:
                 log.exception("%s#%d: no triage", name, pr.number)
+            fixed = push_fixes(repo, pr, token, change, cs, cfg)
     except Cancelled:
         close_check(repo, handle, "cancelled", "Stopped: a newer commit was pushed")
         return {"files": 0, "cancelled": True}
@@ -646,12 +675,14 @@ def run_pr_review(repo: Repository, pr: PullRequest, token: str, fetch: Callable
     earlier = (pr_state.review_of(name, pr.number) or {}).get("policy", {}).get("labels", [])
     set_labels = apply_triage(repo, pr, rated, cfg.triage, earlier) if rated else {"labels": earlier}
     remember_review(repo, pr, change, code, cfg, handle, bool(errors), set_labels["labels"])
+    if fixed:
+        pr.create_issue_comment(f"{auto_fix.comment(fixed)}\n{FIX_TAG}")
     approval = settle_approval(pr, repo, sha, may_approve(change, cfg.merge_policy, errors)) if cfg.merge_policy.auto_approve_if_clean else ""
     log.info("%s#%d: %d new inline comments (%d already posted), summary %s, gate %s", name, pr.number, posted,
              len(inline) - len(new), summary_action, "blocked" if verdict["blocked"] else "passed")
     return {"files": len(reviews), "inline_new": posted, "inline_existing": len(inline) - len(new),
             "summary": summary_action, "gate": verdict, "outside_scope": outside, "errors": errors,
-            "affected": [r.filename for r in change.affected], "check": handle[0] if handle else None, **({"approval": approval} if approval else {})}
+            "affected": [r.filename for r in change.affected], "check": handle[0] if handle else None, **({"approval": approval} if approval else {}), **({"fix_commit": fixed.commit} if fixed else {})}
 
 
 # ---------------- queue ----------------

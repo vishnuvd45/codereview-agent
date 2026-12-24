@@ -76,6 +76,7 @@ class Settings:
     max_pr_files: int          # files of one change that get the AI agents; the rest get static and cross-file checks
     max_pr_reviews: int        # pull requests reviewed at the same time; more wait in a queue
     pr_queue_max: int          # pull requests that may wait
+    allow_auto_fix: bool           # the GitHub App may push verified fixes to pull requests of repositories that switch auto_fix on
     pr_tests_without_docker: bool  # run generated tests for pull requests even without container isolation (SANDBOX_MODE=local)
     webhook_only: bool         # serve only /webhook and the health checks (for an address the internet can reach)
     # Storage
@@ -235,6 +236,7 @@ def get_settings() -> Settings:
         max_pr_files=_bounded("MAX_PR_FILES", 20, 1, 50),
         max_pr_reviews=_bounded("MAX_PR_REVIEWS", 5, 1, 20),
         pr_queue_max=_bounded("PR_QUEUE_MAX", 100, 1, 1000),
+        allow_auto_fix=_flag("ALLOW_AUTO_FIX", False),
         pr_tests_without_docker=_flag("PR_TESTS_WITHOUT_DOCKER", False),
         webhook_only=_flag("WEBHOOK_ONLY", False),
         db_path=_env("DB_PATH", "data/reviews.db"),

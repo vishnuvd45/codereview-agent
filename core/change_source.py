@@ -108,8 +108,8 @@ def safe_read(root: str, path: str) -> str | None:
 
 # ---------------- git ----------------
 
-def git(repo: str, *args: str, env: dict[str, str] | None = None, timeout: int = 180) -> str:
-    """Output of one git command. Raises ChangeError with git's own message."""
+def git(repo: str, *args: str, env: dict[str, str] | None = None, timeout: int = 180, fine: tuple[int, ...] = (0,)) -> str:
+    """Output of one git command. Raises ChangeError with git's own message. `fine`: exit codes that are no failure."""
     try:
         p = subprocess.run(["git", *SAFE_GIT, *args], cwd=repo, capture_output=True, timeout=timeout,  # nosec B603 B607
                            env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0", **(env or {})})
@@ -117,7 +117,7 @@ def git(repo: str, *args: str, env: dict[str, str] | None = None, timeout: int =
         raise ChangeError("git is not installed or not on PATH" if shutil.which("git") is None else f"folder not found: {repo}") from e
     except subprocess.TimeoutExpired as e:
         raise ChangeError(f"git {args[0]} took longer than {timeout}s") from e
-    if p.returncode:
+    if p.returncode not in fine:
         raise ChangeError(f"git {args[0]}: " + (p.stderr.decode("utf-8", "replace").strip()[:300] or f"exit code {p.returncode}"))
     return p.stdout.decode("utf-8", "replace")
 
@@ -286,6 +286,11 @@ def parse_pr_url(url: str) -> tuple[str, str, int]:
     return m["host"].lower(), f"{m['owner']}/{m['repo']}", int(m["number"])
 
 
+def api_of(host: str) -> str:
+    """The address of GitHub's API for a host (GitHub Enterprise has its own)."""
+    return os.getenv("GITHUB_API_URL", "").rstrip("/") or ("https://api.github.com" if host in ("github.com", "www.github.com") else f"https://{host}/api/v3")
+
+
 def github_token() -> str:
     return (os.getenv("GITHUB_TOKEN") or os.getenv("GH_TOKEN") or "").strip()
 
@@ -352,8 +357,7 @@ def from_pull_request(url: str, token: str | None = None) -> ChangeSet:
         return from_merge_request(url, token)
     host, name, number = parse_pr_url(url)
     token = github_token() if token is None else token
-    api = os.getenv("GITHUB_API_URL", "").rstrip("/") or ("https://api.github.com" if host in ("github.com", "www.github.com")
-                                                         else f"https://{host}/api/v3")
+    api = api_of(host)
     pr = _api(f"{api}/repos/{name}/pulls/{number}", token)
     base, head = pr["base"]["sha"], pr["head"]["sha"]
     compared = _api(f"{api}/repos/{name}/compare/{base}...{head}?per_page=1", token)

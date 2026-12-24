@@ -5,7 +5,6 @@ The GitHub App (app/github_bot.py) does more: comments on lines, checks and comm
 """
 from __future__ import annotations
 
-import os
 from typing import Any
 
 import httpx
@@ -15,6 +14,7 @@ from core.change_source import (
     MR_URL,
     ChangeError,
     ChangeSet,
+    api_of,
     github_token,
     gitlab_api,
     gitlab_call,
@@ -42,8 +42,8 @@ def _github(method: str, url: str, token: str, **kw: Any) -> Any:
     return r.json()
 
 
-def upsert(url: str, body: str) -> str:
-    """Creates or updates the comment. Returns "created" or "updated"."""
+def upsert(url: str, body: str, tag: str = TAG) -> str:
+    """Creates or updates the comment that has `tag` in it. Returns "created" or "updated"."""
     if MR_URL.match(url.strip()):
         token = gitlab_token()
         if not token:
@@ -51,7 +51,7 @@ def upsert(url: str, body: str) -> str:
         api, _, number = gitlab_api(url)
         notes = f"{api}/merge_requests/{number}/notes"
         for n in gitlab_call("GET", f"{notes}?per_page=100&order_by=created_at&sort=asc", token):
-            if TAG in (n.get("body") or "") and not n.get("system"):
+            if tag in (n.get("body") or "") and not n.get("system"):
                 gitlab_call("PUT", f"{notes}/{n['id']}", token, json={"body": body})
                 return "updated"
         gitlab_call("POST", notes, token, json={"body": body})
@@ -60,11 +60,11 @@ def upsert(url: str, body: str) -> str:
     token = github_token()
     if not token:
         raise ChangeError("--comment needs GITHUB_TOKEN with write access to pull requests")
-    api = os.getenv("GITHUB_API_URL", "").rstrip("/") or ("https://api.github.com" if host in ("github.com", "www.github.com") else f"https://{host}/api/v3")
+    api = api_of(host)
     for page in range(1, 11):
         found = _github("GET", f"{api}/repos/{name}/issues/{number}/comments?per_page=100&page={page}", token)
         for c in found:
-            if TAG in (c.get("body") or ""):
+            if tag in (c.get("body") or ""):
                 _github("PATCH", f"{api}/repos/{name}/issues/comments/{c['id']}", token, json={"body": body})
                 return "updated"
         if len(found) < 100:

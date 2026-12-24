@@ -175,3 +175,27 @@ It shows the pull requests the GitHub App reviewed. Without `DASHBOARD_PASSWORD`
 `vscode-extension/` ([its README](../vscode-extension/README.md)): review the file you edit, staged changes or your branch; squiggles, a list in the side bar, verified fixes as quick fixes, questions at a finding, review on save.
 It talks to the server on your machine (`/api/editor/*`), which answers only programs on this machine: requests of web pages and of other computers are refused. Not in the marketplaces yet; install the `.vsix` with
 *Extensions: Install from VSIX* (build it with `npm install && npm run package`, or take it from the artifacts of a CI run).
+
+## Fixes on a pull request, and merge conflicts
+
+```powershell
+python cli.py --pr https://github.com/owner/repo/pull/7 --auto-fix            # shows what would be pushed
+python cli.py --pr https://github.com/owner/repo/pull/7 --auto-fix --push     # one commit on the branch (GITHUB_TOKEN)
+python cli.py --pr https://github.com/owner/repo/pull/7 --conflicts           # suggestions for merge conflicts
+python cli.py --conflicts                                                     # the same during a merge in this folder
+```
+
+A fix goes in only when it was verified in the review, the file parses, the analysis tools find nothing new, and **the project's own tests pass** before and after. When all fixes together break a test,
+they are tried one by one and the guilty ones are left out. Security fixes, fixes that need a new environment variable and risky ones are listed for a person, never pushed. At most 10 fixes per run.
+The commit is pushed without force; when somebody pushed in the meantime, nothing happens. Nothing is ever merged.
+
+```yaml
+tests: {command: "python -m pytest -q", setup: "pip install -r requirements.txt", image: "python:3.12"}
+auto_fix: {enabled: false, max_fixes: 10}
+```
+
+The tests run in a container without network and without anything of your machine (`setup` has network, the tests do not). No Docker, no push; `SANDBOX_MODE=local` runs them here, for your own code. The settings come from
+the base branch. The GitHub App pushes only when the server says `ALLOW_AUTO_FIX=true` **and** the repository says `auto_fix: {enabled: true}`; the App then needs write access to contents. It does not push to forks.
+
+Conflicts are calculated without touching a file. Three cases are solved by rules (the same change with other spaces, imports, different functions at the same place); for the others a model says what each side wants and proposes
+lines, which are checked: no markers, the file parses, and lines of either side that are missing are named. In a pull request: `/codereview conflicts`.

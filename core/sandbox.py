@@ -564,8 +564,9 @@ def _run_docker(lang: Lang, steps: list[Step], work: Path, repo_dir, module_name
         cmd += ["-e", f"{k}={v}"]
     if repo_included:
         cmd += ["-e", "REPO_ROOT=/tmp/repo"]  # nosec B108
-    cmd += [lang.image, "sh", "-c", " && ".join(script)]
-    ensure_image(lang.image)   # a first-time pull must not count against the test time limit
+    image = image_of(lang)
+    cmd += [image, "sh", "-c", " && ".join(script)]
+    ensure_image(image)   # a first-time pull must not count against the test time limit
     try:
         p = subprocess.run(cmd, input=payload, capture_output=True, timeout=timeout + 30)
     except subprocess.TimeoutExpired:
@@ -580,6 +581,11 @@ def _run_docker(lang: Lang, steps: list[Step], work: Path, repo_dir, module_name
 
 
 _PULLED: set[str] = set()
+
+
+def image_of(lang: Lang) -> str:
+    """SANDBOX_IMAGE replaces the Python image, for example with one that has the project's packages."""
+    return get_settings().sandbox_image if lang.name == "python" else lang.image
 
 
 def ensure_image(image: str, timeout: int = 900) -> None:

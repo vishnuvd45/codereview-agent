@@ -19,6 +19,8 @@
     security: {scan: true, cve: false}   # secrets and packages in every review of a change; cve: ask osv.dev (sends names and versions of packages)
     triage: {auto_label: true, auto_assign: true, risk_threshold: 70, team_mapping: {auth: [alice, bob]}}      # core/triage.py
     cross_repo: {type: monorepo, services: [{name: api, path: services/api/, depends_on: [shared]}, ...]}      # core/cross_repo.py
+    tests: {command: "python -m pytest -q", setup: "pip install -r requirements.txt", image: "python:3.12"}      # the project's own tests (core/suite.py)
+    auto_fix: {enabled: false, max_fixes: 10}       # the GitHub App may push verified fixes; needs ALLOW_AUTO_FIX=true on the server too
     llm_provider: ollama                 # hosted providers count only in a file named with --config
 
 The file may come from somebody else's repository. So a mistake in it is an error with a clear message, custom rules are data for
@@ -31,6 +33,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, fields, replace
 from typing import Any
 
+from core.auto_fix import AutoFixConfig
 from core.cross_repo import CrossRepo, ServiceError
 from core.cross_repo import configure as configure_services
 from core.gate import SEVERITIES, THRESHOLDS, MergePolicy
@@ -41,6 +44,7 @@ from core.rules_engine import Rule, RuleError
 from core.rules_engine import combine as combine_rules
 from core.rules_engine import make as make_rule
 from core.slop import SlopConfig
+from core.suite import SuiteConfig
 from core.triage import WEIGHTS, TriageConfig
 
 FILENAME = ".codereview.yml"
@@ -72,6 +76,8 @@ class ReviewConfig:
     security_cve: bool = False
     triage: TriageConfig = TriageConfig()
     cross_repo: CrossRepo | None = None
+    tests: SuiteConfig = SuiteConfig()                      # how the project runs its own tests (core/suite.py)
+    auto_fix: AutoFixConfig = AutoFixConfig()               # core/auto_fix.py
     llm_provider: str = ""
 
     def rules_for(self, path: str) -> tuple[str, ...]:
@@ -230,11 +236,32 @@ def _cross(key: str, value: Any) -> CrossRepo:
         raise ConfigError(f"{key}: {e}") from e
 
 
+def _line(size: int) -> Callable[[str, Any], str]:
+    def check(key: str, value: Any) -> str:
+        if not isinstance(value, str) or not value.strip() or len(value) > size or "\n" in value.strip():
+            raise ConfigError(f"{key} must be one line of at most {size} characters")
+        return value.strip()
+    return check
+
+
+def _tests(key: str, value: Any) -> SuiteConfig:
+    given = _group(key, value, {"command": _line(500), "setup": _line(500), "image": _line(200), "timeout": _number(10, 3600)})
+    if given.get("image", "").startswith("-"):
+        raise ConfigError(f"{key}: image is the name of a container image")
+    return SuiteConfig(**given)
+
+
+def _auto_fix(key: str, value: Any) -> AutoFixConfig:
+    if isinstance(value, bool):
+        return AutoFixConfig(enabled=value)
+    return AutoFixConfig(**_group(key, value, {"enabled": _yes_no, "max_fixes": _number(1, 50), "without_tests": _yes_no}))
+
+
 CHECKS: dict[str, Callable[[str, Any], Any]] = {
     "mode": _choice(MODES), "severity_threshold": _choice(SEVERITIES), "fail_on": _choice(THRESHOLDS),
     "ignore_patterns": _texts(200, 200), "custom_rules": _custom, "llm_provider": _choice(PROVIDERS),
     "path_instructions": _paths, "checks": _own_checks, "builtin_checks": _built_in, "slop_detection": _slop, "merge_policy": _policy,
-    "history": _history, "security": _security, "triage": _triage, "cross_repo": _cross}
+    "history": _history, "security": _security, "triage": _triage, "cross_repo": _cross, "tests": _tests, "auto_fix": _auto_fix}
 GROUPS = {"history", "custom_rules", "security"}                               # a group whose settings are fields of their own
 assert set(CHECKS) - GROUPS == {f.name for f in fields(ReviewConfig)} - {"weekly_summary", "monthly_report", "custom_rules", "rules", "security_scan", "security_cve"}   # nosec B101
 

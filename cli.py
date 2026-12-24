@@ -17,6 +17,8 @@ Output and behaviour:
     --format text|json|sarif|github     github = annotations in GitHub Actions
     --severity critical,high            show only these
     --fix                               write VERIFIED fixes into the files (a copy of each file is kept)
+    --pr URL --auto-fix [--push]        verified fixes, checked with the project's tests, on the branch of the pull request
+    --pr URL --conflicts                suggestions for merge conflicts
     --watch                             review again whenever a file changes
     --quiet                             print nothing but errors, for scripts
     --config FILE                       settings; without it .codereview.yml of the repository is used
@@ -41,7 +43,9 @@ from pathlib import Path
 from app.config import chosen_provider, get_settings
 from core import (
     apply_fixes,
+    auto_fix,
     config_file,
+    conflict_resolver,
     cross_repo,
     dismissals,
     feedback,
@@ -53,7 +57,17 @@ from core import (
     triage,
     verify,
 )
-from core.change_source import DIFF_ARGS, ChangeError, ChangeSet, from_git, from_pull_request, git, safe_read
+from core.change_source import (
+    DIFF_ARGS,
+    MR_URL,
+    ChangeError,
+    ChangeSet,
+    from_git,
+    from_pull_request,
+    git,
+    github_token,
+    safe_read,
+)
 from core.code_utils import is_reviewable
 from core.cross_repo import CrossRepo
 from core.graph import Options, run_review, run_static_review
@@ -68,6 +82,7 @@ from core.report import money
 from core.rules_engine import Rule
 from core.rules_engine import describe as describe_rules
 from core.slop import SlopConfig
+from core.suite import SuiteConfig
 from core.triage import TriageConfig
 
 COLOURS = {"critical": "\033[91m", "high": "\033[93m", "medium": "\033[94m", "low": "\033[90m", "info": "\033[90m",
@@ -103,6 +118,8 @@ class Choices:
     security_scan: bool = False
     cve: bool = False
     triage: TriageConfig = TriageConfig()
+    tests: SuiteConfig = field(default_factory=SuiteConfig)
+    auto_fix: auto_fix.AutoFixConfig = field(default_factory=auto_fix.AutoFixConfig)
     services: CrossRepo | None = None
     policy: gate.MergePolicy | None = None
     notes: list[str] = field(default_factory=list)
@@ -304,7 +321,7 @@ def choose(args: argparse.Namespace, repo_config: str, more: Callable[[config_fi
     cfg = more(config_file.parse(text, args.config or config_file.FILENAME))
     out = Choices(mode=args.mode or cfg.mode or "standard", ignore=cfg.ignore_patterns, rules_for=cfg.rules_for, checks=cfg.checks,
                   builtin_checks=dict(cfg.builtin_checks), slop=cfg.slop_detection, custom=cfg.rules, policy=None if args.fail_on else cfg.merge_policy,
-                  security_scan=cfg.security_scan, cve=cfg.security_cve, triage=cfg.triage, services=cfg.cross_repo,
+                  security_scan=cfg.security_scan, cve=cfg.security_cve, triage=cfg.triage, services=cfg.cross_repo, tests=cfg.tests, auto_fix=cfg.auto_fix,
                   severities=args.severity or config_file.shown_severities(cfg.severity_threshold))
     if cfg.llm_provider:
         if named or cfg.llm_provider == "ollama":
@@ -595,6 +612,8 @@ def _review_change(args: argparse.Namespace) -> int:
                 _offer_chat(record)
             else:
                 print("\n".join([f"No changes: {r.label}", *(f"Note: {n}" for n in r.notes)]))
+        if args.auto_fix:
+            _auto_fix(args, r, cs, ch)
         if args.fix:
             _apply([(Path(cs.root or ".") / x.filename, cs.read(x.filename) or "", x) for x in r.reviews if x.fixes])
     failed = [f for f in r.files if f.error]
@@ -604,6 +623,40 @@ def _review_change(args: argparse.Namespace) -> int:
     if failed and (args.quiet or not any(f.review for f in r.files)):
         return 3
     return 1 if r.gate["blocked"] else 0
+
+
+def _auto_fix(args: argparse.Namespace, r: ChangeReview, cs: ChangeSet, ch: Choices) -> None:
+    """Checks the verified fixes on a copy of the pull request and, with --push, puts them on its branch."""
+    config = replace(ch.auto_fix, max_fixes=args.max_fixes or ch.auto_fix.max_fixes)
+    made = auto_fix.make(r, cs, config, ch.tests, say=lambda t: print(t, file=sys.stderr))
+    where = ""
+    if args.push and not args.dry_run and made.may_push:
+        target = auto_fix.target_of(args.pr, cs.head)
+        where = target.branch
+        auto_fix.push(made, cs.root or "", cs.head, target)
+    if args.comment:
+        from app.github_bot import FIX_TAG
+        from app.host_comment import upsert
+        upsert(args.pr, f"{auto_fix.comment(made)}\n{FIX_TAG}", FIX_TAG)
+    out = sys.stdout if args.format == "text" and not args.quiet else sys.stderr
+    if made.diff and not made.commit:
+        print(f"\n{made.diff}", file=out)
+    print("\n" + auto_fix.text(made, where), file=out)
+    if made.may_push and not made.commit:
+        print("Nothing was changed. --push puts these fixes on the branch of the pull request.", file=out)
+
+
+def _conflicts(args: argparse.Namespace) -> int:
+    """Suggestions for merge conflicts; nothing is changed. 1: there are conflicts."""
+    from core.llm import get_client
+    client = None if args.static_only else lambda: get_client("critic", args.mode or "standard")
+    found = conflict_resolver.of_pull_request(args.pr, client) if args.pr else conflict_resolver.in_working_copy(args.repo or ".", client)
+    if args.comment:
+        from app.github_bot import CONFLICT_TAG
+        from app.host_comment import upsert
+        print(f"comment {upsert(args.pr, f'{conflict_resolver.comment(found)}{chr(10)}{CONFLICT_TAG}', CONFLICT_TAG)}: {args.pr}", file=sys.stderr)
+    print(conflict_resolver.text(found))
+    return 1 if found.suggestions or found.notes else 0
 
 
 def _security_scan(args: argparse.Namespace) -> int:
@@ -837,6 +890,11 @@ def _parser() -> argparse.ArgumentParser:
     ap.add_argument("--fail-on", choices=gate.THRESHOLDS, default=None,
                     help="exit 1 when a VERIFIED finding has at least this severity (default: GATE_SEVERITY, high)")
     ap.add_argument("--fix", action="store_true", help="write verified fixes into the reviewed files (a copy of each file is kept)")
+    ap.add_argument("--auto-fix", action="store_true", help="with --pr: check the verified fixes together with the project's own tests and show them; security fixes wait for a person")
+    ap.add_argument("--push", action="store_true", help="with --auto-fix: commit the fixes that passed and push them to the branch of the pull request (needs GITHUB_TOKEN)")
+    ap.add_argument("--dry-run", action="store_true", help="with --auto-fix: never push, only show")
+    ap.add_argument("--max-fixes", type=int, metavar="N", help="with --auto-fix: at most N fixes (default 10, or auto_fix: max_fixes)")
+    ap.add_argument("--conflicts", action="store_true", help="suggest how to solve the merge conflicts of --pr, or of the working copy during a merge; changes nothing")
     ap.add_argument("--chat", metavar="ID", help="ask about a finished review (\"last\" is the newest): explain a finding, another fix, dismiss it; with a question "
                     "after the id one answer, without it a conversation")
     ap.add_argument("--triage", action="store_true", help="with --diff or --pr: risk from 0 to 100, time to review, labels and suggested reviewers")
@@ -863,6 +921,20 @@ def _mistake(args: argparse.Namespace) -> str:
     change = bool(args.pr or args.diff or args.staged)
     if args.pr and (args.diff or args.staged):
         return "use --pr or --diff, not both"
+    if args.conflicts and (args.diff or args.staged or args.files):
+        return "--conflicts works with --pr, or alone in a folder with an unfinished merge"
+    if args.auto_fix and (not args.pr or MR_URL.match(args.pr.strip())):
+        return "--auto-fix works with --pr and the address of a GitHub pull request; for files on disk use --fix"
+    if args.auto_fix and args.static_only:
+        return "--auto-fix needs the agents that make and check fixes: leave --static-only out"
+    if (args.push or args.dry_run or args.max_fixes is not None) and not args.auto_fix:
+        return "--push, --dry-run and --max-fixes work with --auto-fix"
+    if args.max_fixes is not None and not 1 <= args.max_fixes <= 50:
+        return "--max-fixes is a number from 1 to 50"
+    if args.push and not args.dry_run and not github_token():
+        return "--push needs GITHUB_TOKEN with write access to the repository"
+    if args.conflicts:
+        return ""
     if args.triage and not change:
         return "--triage works with --diff or --pr"
     if args.cve and not args.security:
@@ -926,7 +998,7 @@ def main(argv: list[str] | None = None) -> int:
 
     def run() -> int:
         try:
-            code = _review_change(args) if args.pr or args.diff or args.staged else _security_scan(args) if args.security and not args.files else _review_files(args)
+            code = _conflicts(args) if args.conflicts else _review_change(args) if args.pr or args.diff or args.staged else _security_scan(args) if args.security and not args.files else _review_files(args)
         except (ChangeError, config_file.ConfigError) as e:
             print(str(e), file=sys.stderr)
             return 2

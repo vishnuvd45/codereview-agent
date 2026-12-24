@@ -27,12 +27,13 @@ import hashlib
 import logging
 import os
 import re
+import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from app import github_bot, pr_state, store, team_memory
-from core import change_source, feedback, repo_index, review_store
+from core import change_source, conflict_resolver, feedback, repo_index, review_store
 from core.chat import Chat
 from core.dismissals import fingerprint
 from core.models import Finding
@@ -47,7 +48,7 @@ TRUSTED = {"OWNER", "MEMBER", "COLLABORATOR"}
 MARK = "<!-- codereview-agent-reply -->"
 NAMES = {"review": "review", "full review": "full review", "review full": "full review", "review all": "full review", "pause": "pause", "stop": "pause",
          "resume": "resume", "ask": "ask", "explain": "ask", "why": "ask", "tests": "tests", "generate tests": "tests", "generate unit tests": "tests",
-         "ignore rule": "ignore rule", "ignore": "ignore", "remember": "remember", "memory": "memory", "learnings": "memory", "forget": "forget", "good": "good", "helpful": "good", "bad": "bad", "not helpful": "bad", "help": "help"}
+         "ignore rule": "ignore rule", "ignore": "ignore", "remember": "remember", "conflicts": "conflicts", "resolve conflicts": "conflicts", "memory": "memory", "learnings": "memory", "forget": "forget", "good": "good", "helpful": "good", "bad": "bad", "not helpful": "bad", "help": "help"}
 
 
 @dataclass(frozen=True)
@@ -90,6 +91,7 @@ def help_text() -> str:
             ("pause, resume", "stop or restart automatic reviews of this pull request"),
             ("ask <question>", "a question about the change; as a reply to a finding, about that finding"),
             ("tests", "the generated tests that passed, ready to copy"),
+            ("conflicts", "suggestions for solving the conflicts with the target branch; nothing is changed"),
             ("ignore [reason]", "as a reply to a finding: do not report it again"),
             ("ignore rule [reason]", "as a reply to a finding: do not report this rule in this repository again"),
             ("good, bad", "as a reply to a finding: whether it helped (👍 and 👎 on the comment count too)"),
@@ -274,7 +276,17 @@ def collect_reactions(repo: Repository, pr: PullRequest) -> int:
     return n
 
 
-def run(cmd: Command, repo: Repository, pr: PullRequest, comment: Comment, start: Callable[[bool], str], client: Callable[[], Any]) -> str:
+def conflicts(repo: Repository, pr: PullRequest, token: str, client: Callable[[], Any]) -> str:
+    """How the conflicts with the target branch could be solved. The merge is only calculated."""
+    with tempfile.TemporaryDirectory(prefix="cra-merge-", ignore_cleanup_errors=True) as tmp:
+        cs = github_bot.load_change(repo, pr, token, tmp)
+        if not cs.base:
+            return "The merge could not be calculated here."
+        change_source.fetch_more(tmp, pr.base.repo.clone_url, pr.base.sha, token)
+        return conflict_resolver.comment(conflict_resolver.between(tmp, cs.base, pr.base.sha, cs.head, f"{repo.full_name}#{pr.number}", client))
+
+
+def run(cmd: Command, repo: Repository, pr: PullRequest, comment: Comment, start: Callable[[bool], str], client: Callable[[], Any], token: str = "") -> str:
     """Carries out one command and returns the answer, "" when the review itself is the answer. `start(full)` queues a review."""
     name = repo.full_name
     source = comment.url or f"{name}#{pr.number}"
@@ -292,6 +304,8 @@ def run(cmd: Command, repo: Repository, pr: PullRequest, comment: Comment, start
         return answer(repo, pr, cmd.text, comment, client)
     if cmd.name == "tests":
         return passed_tests(name, pr.number)
+    if cmd.name == "conflicts":
+        return conflicts(repo, pr, token, client)
     if cmd.name in ("ignore", "ignore rule"):
         about = _bot_comment(pr, comment)
         if about is None:
@@ -361,7 +375,7 @@ def _model() -> Any:
 
 def handle(installation_id: int, repo_name: str, number: int, cmd: Command, comment: Comment, client: Callable[[], Any] = _model) -> str:
     """Runs a command from a webhook and posts the answer. Returns what was posted."""
-    repo, _token = github_bot._connect(installation_id, repo_name)
+    repo, token = github_bot._connect(installation_id, repo_name)
     pr = repo.get_pull(number)
     if cmd.name == "chat" and not CR_ID.search(cmd.text) and _bot_comment(pr, comment) is None:
         return ""                                  # a conversation between people
@@ -370,7 +384,7 @@ def handle(installation_id: int, repo_name: str, number: int, cmd: Command, comm
     except Exception as e:                             # only a sign that the command was seen
         log.info("no reaction on the comment (%s)", type(e).__name__)
     try:
-        text = run(cmd, repo, pr, comment, lambda full: github_bot.queue_pull_request(installation_id, repo_name, number, full=full), client)
+        text = run(cmd, repo, pr, comment, lambda full: github_bot.queue_pull_request(installation_id, repo_name, number, full=full), client, token)
     except (team_memory.Full, ValueError) as e:
         text = str(e)
     except change_source.ChangeError as e:

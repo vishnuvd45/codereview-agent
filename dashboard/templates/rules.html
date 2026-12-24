@@ -1,0 +1,8 @@
+{% import "parts.html" as p %}
+{{ p.head("Rules", "rules", query) }}
+{% if not d %}{{ p.empty("No finding in this time.") }}{% else %}
+<p class="muted lead">A rule that is dismissed often costs more attention than it gives: change it, narrow its scope, or switch it off. Findings of a model have no rule and are counted by kind.</p>
+{{ p.chart("fired", "The ten rules that report most", "", {"type": "bars", "labels": d[:10] | map(attribute="rule") | list, "values": d[:10] | map(attribute="fired") | list}, 60 + 28 * (d[:10] | length)) }}
+<div class="card scroll"><table><thead><tr><th>Rule</th><th class="n">Reported</th><th class="n">Dismissed</th><th class="n">Not helpful</th><th class="n">Fix rate</th></tr></thead><tbody>
+{% for r in d[:200] %}<tr><td><code>{{ r.rule }}</code><br><span class="muted">{{ r.example }}</span></td><td class="n">{{ r.fired }}</td><td class="n">{{ r.dismissed }}{% if r.dismissed %} <span class="muted">({{ r.dismissed_share | percent }})</span>{% endif %}</td><td class="n">{{ r.not_helpful }}</td><td class="n">{{ p.rate(r.fix_rate, r.decided, few) }}</td></tr>{% endfor %}
+</tbody></table></div>{% endif %}

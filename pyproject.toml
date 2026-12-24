@@ -25,7 +25,7 @@ codereview-mcp = "mcp_server.__main__:main"
 py-modules = ["cli"]
 
 [tool.setuptools.packages.find]
-include = ["app*", "core*", "mcp_server*"]
+include = ["app*", "core*", "dashboard*", "mcp_server*"]
 
 [tool.setuptools.dynamic]
 dependencies = { file = ["requirements.txt"] }

@@ -1,0 +1,8 @@
+{% import "parts.html" as p %}
+{{ p.head("Pull requests", "prs", query) }}
+{% if not d %}{{ p.empty("No pull request was reviewed in this time.") }}{% else %}
+<div class="card scroll"><table><thead><tr><th>Pull request</th><th>Developer</th><th>Status</th><th class="n">Risk</th><th class="n">Findings</th><th class="n">Critical, high</th><th class="n">Fix rate</th><th>Reviewed</th></tr></thead><tbody>
+{% for r in d[:500] %}<tr><td>{% if r.url %}<a href="{{ r.url }}" rel="noreferrer">{{ r.repo }}#{{ r.number }}</a>{% else %}{{ r.repo }}#{{ r.number }}{% endif %}<br><span class="muted">{{ r.title }}</span></td><td>{{ r.developer or "–" }}</td>
+<td>{% if r.blocked %}<span class="state critical">✕ blocked</span>{% elif r.state == "open" %}<span class="state good">✓ passed</span>{% else %}<span class="state">{{ r.state }}</span>{% endif %}</td>
+<td class="n">{{ r.risk if r.risk is not none else "–" }}</td><td class="n">{{ r.findings }}</td><td class="n">{{ r.critical_high }}</td><td class="n">{{ r.fix_rate | percent }}</td><td class="nowrap">{{ r.updated }}</td></tr>{% endfor %}
+</tbody></table></div>{% if d | length > 500 %}<p class="muted">The newest 500 of {{ d | length }}. The downloads have all of them.</p>{% endif %}{% endif %}

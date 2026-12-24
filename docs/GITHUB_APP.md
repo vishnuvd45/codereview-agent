@@ -28,7 +28,7 @@ GitHub → your picture → **Settings** → **Developer settings** → **GitHub
 | Pull requests | Read and write | comments |
 | Checks | Read and write | the check with the result |
 | Commit statuses | Read and write | only when you leave Checks out |
-| Issues | Read-only | commands in the conversation of a pull request (GitHub sends them as "Issue comment") |
+| Issues | Read-only (Read and write for `triage: auto_label`) | commands in the conversation of a pull request (GitHub sends them as "Issue comment"); creating labels |
 
 **Subscribe to events:** Pull request, Issue comment, Pull request review comment (the last two are for the commands). **Where can this App be installed:** Only on this account.
 

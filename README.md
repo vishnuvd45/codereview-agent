@@ -210,6 +210,11 @@ Ollama. This constraint shaped the architecture and is treated as a feature, not
 - **After the review** ([docs/FEATURES.md](docs/FEATURES.md)) — ask about findings (`--chat last`), dismiss them per repository, rate them, rules for what blocks a
   merge, what became of findings after the merge, fix rate and false positive rate.
 - **Slop detector** — comments that repeat the code, copies, wrappers, placeholders, dead branches, with the simpler version.
+- **Semantic diff** — syntax trees of both versions: files that only changed in layout skip the agents, the others are reviewed with a list of what changed in the logic.
+- **Your own rules** — patterns, limits and rules in words, in `.codereview.yml` or `.codereview/rules/`.
+- **Security review** — `--security`: secrets, vulnerable and look-alike packages, OWASP and audit controls, HTML/PDF/SARIF reports.
+- **Triage** — risk, review time, labels and reviewers. **Several services** — what a change breaks in another service or repository.
+- **Reports** — `/dashboard`: trends, fix rate, false positives, rules, team, with CSV and JSON.
 - **Code index** — callers, endpoints, models and tests of the whole repository, updated incrementally.
 - **MCP server** — `review_file`, `review_diff`, `review_pr`, `get_findings`, `apply_fix`, `chat`, `chat_finding`, `rate_finding` for Claude Code, Cursor and others.
 - **Backend** — FastAPI, bounded queue (in-process or Redis + worker), SQLAlchemy + Alembic (SQLite / Postgres),

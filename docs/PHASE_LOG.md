@@ -553,3 +553,15 @@ auto-approval is off by default; ❔ was added to the three outcomes after a mer
 
 Tested with real git repositories, the real database and stand-ins for the model and for GitHub. Not tested: a real model in the chat, and an installed App on github.com.
 Static benchmark unchanged: 46% recall, 80% precision.
+
+## 2026-12-23, night: semantic diff, own rules, security review, triage, several services, dashboard
+
+`docs/FEATURES.md` describes them. Two nodes were added to the graph so far (`slop`, `rules`); agents, critic, verifier, fixes and routing are unchanged. Differences from the request:
+
+- `core/rules_agent.py`, `core/secrets_scanner.py`, `core/security_scan.py` and `core/security_report.py` instead of files in `core/agents/` and `reports/`, for the reason given above.
+- The example pattern `execute(.*SELECT|...` is not a valid regular expression; such a rule is refused with a hint.
+- The lookup at osv.dev is off until it is asked for, because the project promises that nothing leaves the machine without a yes.
+- A rule in words does not block by default. GitHub sign-in for the dashboard comes with the user management.
+- tree-sitter is a normal dependency now. The package used before (`tree-sitter-language-pack`) downloads grammars at run time in its current version and no longer had the function this project called.
+
+Checked: osv.dev only against a stand-in with its documented answers (the host is blocked where this was built); GitHub only against stubs; rules in words and the security agent only with stand-in models.

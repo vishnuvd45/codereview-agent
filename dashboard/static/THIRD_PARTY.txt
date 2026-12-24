@@ -1,0 +1,3 @@
+chart.min.js  Chart.js 4.6.3, MIT license, https://www.chartjs.org (npm package chart.js, dist/chart.umd.min.js)
+htmx.min.js   htmx 2.0.11, Zero-Clause BSD license, https://htmx.org (npm package htmx.org, dist/htmx.min.js)
+Both are served from here, so the dashboard loads nothing from other servers.

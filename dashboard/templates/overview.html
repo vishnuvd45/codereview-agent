@@ -1,0 +1,19 @@
+{% import "parts.html" as p %}
+{{ p.head("Overview", "overview", query) }}
+{% if not d.pull_requests and not d.single_reviews and not d.findings %}
+{{ p.empty("No review in this time. Reviews of pull requests by the GitHub App appear here; single files reviewed on this server are counted too.") }}
+{% else %}
+<dl class="tiles">
+  <div><dt>Pull requests reviewed</dt><dd>{{ d.pull_requests }}</dd><p>{{ d.blocked }} open and blocked{% if d.single_reviews %} · {{ d.single_reviews }} single files{% endif %}</p></div>
+  <div><dt>Findings</dt><dd>{{ d.findings }}</dd><p>{{ d.verified }} with proof</p></div>
+  <div><dt>Fix rate</dt><dd>{{ d.fix_rate | percent }}</dd><p>{% if d.fix_rate is none %}nothing merged yet{% else %}of {{ d.decided }} decided after a merge{% if d.fix_rate_before is not none %} · {{ d.fix_rate_before | percent }} in the time before{% endif %}{% endif %}</p></div>
+  <div><dt>False positive rate</dt><dd>{{ d.false_positive_rate | percent }}</dd><p>{% if d.ratings %}of {{ d.ratings }} rated findings{% else %}no finding was rated{% endif %}</p></div>
+</dl>
+<div class="two">
+{{ p.chart("severity", "Findings by severity", "", {"type": "bars", "labels": severities, "values": d.by_severity.values() | list, "colours": severities}, 220) }}
+{{ p.chart("outcome", "What became of them", "After a merge the findings are compared with the merged code. “Open” ones are in pull requests that are not merged.",
+   {"type": "bars", "labels": ["fixed", "merged as-is", "not decided", "dismissed", "open"], "values": [d.outcomes.fixed + d.outcomes.resolved, d.outcomes.as_is, d.outcomes.unclear, d.outcomes.dismissed, d.outcomes.open]}, 220) }}
+</div>
+{{ p.chart("category", "Most frequent kinds", "", {"type": "bars", "labels": d.by_category | map(attribute=0) | list, "values": d.by_category | map(attribute=1) | list}, 60 + 28 * (d.by_category | length)) }}
+<details><summary>Show as a table</summary><div class="scroll"><table><thead><tr><th>Number</th><th class="n">Value</th></tr></thead><tbody>{% for r in rows %}<tr><td>{{ r.number | replace("_", " ") }}</td><td class="n">{{ (r.value | percent) if "rate" in r.number else r.value }}</td></tr>{% endfor %}</tbody></table></div></details>
+{% endif %}

@@ -84,3 +84,88 @@ updated by every review with `--diff` or `--repo` (only changed files are read a
 who calls a changed function, which new functions no test reaches, which endpoints are gone or need a new parameter, and what nothing uses any more.
 Repositories with 1,000 files or more: only `src/` and `lib/`. Python is read with `ast`; JavaScript, TypeScript, Go and Java with tree-sitter when
 `tree-sitter-language-pack` is installed, else with patterns. `CODE_INDEX=off` switches it off.
+
+# Reviews of a change
+
+## What changed in the logic
+
+Old and new version of a file are compared as syntax trees (Python with `ast`; JavaScript, TypeScript, Go and Java with tree-sitter, installed with the project).
+Every hunk is `semantic`, `cosmetic` or `mixed`. Cosmetic means the program is the same: layout, comments, docstrings, order of imports and functions, names of
+local variables. A file that only changed that way gets the tools and the checks between files, but no AI agent reads it. For the other files the agents are told
+what changed: parameters, return type, branches and loops, error handling, writes to shared state, endpoints and returned keys, calls.
+
+Doubt means "review it": a comment that tools obey (`noqa`, `type: ignore`, `eslint-disable`) counts as logic, and so does everything in a file that cannot be parsed. Checked on
+120 files of Python's standard library: none was called changed after a new layout, and all 449 small changes of the logic were seen. `SEMANTIC_DIFF=off` switches it off.
+
+## Your own rules
+
+`custom_rules` in `.codereview.yml` or files in `.codereview/rules/`. `python cli.py --rules` checks and lists them; a mistake stops the review with its reason.
+
+```yaml
+custom_rules:
+  - Money is stored in cents                       # plain text: a hint for the agents, as before
+  - id: no-raw-sql
+    description: All database queries must use the ORM
+    pattern: 'execute\(.*(SELECT|INSERT|UPDATE|DELETE)'
+    severity: high
+    category: security
+    fix: Use the session's query methods
+  - {id: short-functions, description: Functions have at most 50 lines, check: function_length <= 50, severity: low}
+  - id: handle-errors
+    description: Endpoints answer errors properly
+    scope: "api/**/*.py"
+    check: every function decorated with @app.route has a try/except block
+    enforce: false
+```
+
+| Kind | How | Can block |
+| --- | --- | --- |
+| `pattern` | regular expression on code, without comments and docstrings | yes |
+| `check` with a limit | `function_length`, `class_length`, `file_length`, `parameters`, `complexity` | yes |
+| `check` in words | a model, which must quote the line; claims without a real quote are dropped | only with `enforce: true` |
+
+`scope`, `exclude`, `languages` and `include_comments` narrow or widen a rule. For a pull request the rules of the base commit count.
+
+## Security review
+
+```powershell
+python cli.py --security                                     # the whole repository, no model needed
+python cli.py --security --diff main --report html           # a change, with the security agent
+python cli.py --security --cve --report pdf                  # also look the packages up at osv.dev
+```
+
+Only security findings, each with CWE, OWASP category and the controls of SOC 2, PCI DSS 4.0.1, HIPAA and the GDPR it belongs to. On top of the usual rules: secrets (20 known
+formats, and credentials by name and randomness; a finding never shows the secret), packages with known vulnerabilities, look-alike package names, a second package index, packages from
+branches or over http, install scripts that download something. Critical blocks; high means "within the sprint". Reports: `html`, `pdf`, `json`, `md`, `sarif`.
+
+**Nothing leaves your machine unless you say so.** `--cve`, `security: {cve: true}` or `OSV_LOOKUP=on` sends names and versions of packages (no code) to osv.dev. `OSV_DB=<folder>`
+uses downloaded OSV records without any network. When the lookup is off or fails, the report says that packages were *not* checked. The controls are a pointer for whoever
+prepares an audit, not an audit. `security: {scan: true}` adds secrets and packages to ordinary reviews of a change.
+
+## Triage
+
+`python cli.py --diff main --triage`, and in every review of the GitHub App: a risk from 0 to 100 with its parts, the time a person needs, labels, and who knows the code. The number is a weighted sum of
+measured factors (findings, size, missing tests, critical areas, share of repairs in the history), never a model's guess. A factor that cannot be measured is left out and named.
+
+```yaml
+triage:
+  auto_label: true
+  auto_assign: true
+  risk_threshold: 70
+  team_mapping: {auth: [alice, bob], payments: [charlie]}
+  weights: {findings: 35, size: 20, tests: 15, critical: 15, history: 15}
+```
+
+Labels: `bug-risk:high|medium|low`, `security`, `needs-tests`, `breaking-change`, `docs-needed`, `senior-review`. The App takes away only labels it set itself. Reviewers come from the team mapping and from
+`git blame`; the App has no history on disk and asks GitHub for the commits of a file instead. The weights are a starting point, not fitted to data.
+
+## Several services
+
+`cross_repo` describes the services of a monorepo, or other repositories (`repo:` a folder or an https address). When one changes, everything that depends on it is checked: answers that
+lost a key somebody reads, routes that are gone, shared functions with other parameters, columns that must have a value, environment variables no settings file names. These are rules on names and
+text, for Python and JavaScript/TypeScript; a client that builds its addresses in an unusual way is not recognised. The GitHub App reads other repositories only when they belong to the same owner.
+
+## Dashboard
+
+`/dashboard` on the server, or alone with `docker compose --profile dashboard up -d` on port 8020: overview, trends, pull requests, rules, team; filters by time, repository, severity, category and developer; every view as CSV and JSON.
+It shows the pull requests the GitHub App reviewed. Without `DASHBOARD_PASSWORD` only the same machine may open it. It loads nothing from other servers.

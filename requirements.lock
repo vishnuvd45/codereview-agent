@@ -22,6 +22,7 @@ httpx2==2.18.0            # via langsmith
 httpx2-jsfetch==1.0 ; python_full_version >= '3.12' and sys_platform == 'emscripten'  # via httpx2
 idna==3.21                # via anyio, httpx, httpx2, requests
 iniconfig==2.3.1          # via pytest
+jinja2==3.1.6             # via -r requirements.txt
 jsonpatch==1.48           # via langchain-core
 jsonpointer==3.12         # via jsonpatch, langchain-core
 langchain-core==1.9.2     # via langgraph, langgraph-checkpoint, langgraph-prebuilt, langgraph-sdk
@@ -35,7 +36,7 @@ librt==0.17.0 ; platform_python_implementation != 'PyPy'  # via mypy
 mako==1.4.3               # via alembic
 mando==0.7.1              # via radon
 markdown-it-py==4.3.0     # via rich
-markupsafe==3.0.4         # via mako
+markupsafe==3.0.4         # via jinja2, mako
 mdurl==0.1.2              # via markdown-it-py
 mypy==2.4.1               # via -r requirements.txt
 mypy-extensions==1.2.0    # via librt, mypy

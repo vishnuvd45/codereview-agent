@@ -20,6 +20,7 @@ from app.auth import auth_and_rate_limit
 from app.config import get_settings
 from app.runs import manager
 from core import observability as obs
+from dashboard.app import mount as mount_dashboard
 
 obs.setup_logging()     # LOG_FORMAT=json (default) | text; credentials and code are never logged
 obs.setup_tracing()     # no-op unless OTEL_ENABLED=true and opentelemetry-sdk is installed
@@ -86,6 +87,7 @@ app.mount("/static", StaticFiles(directory=WEB), name="static")
 app.include_router(system_api.router)
 app.include_router(reviews_api.router)
 app.include_router(github_api.router)
+mount_dashboard(app)
 
 
 @app.get("/", include_in_schema=False)

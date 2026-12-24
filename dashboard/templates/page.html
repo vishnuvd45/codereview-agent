@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{{ titles[view] }} · CodeReview dashboard</title>
+<link rel="stylesheet" href="/dashboard/static/style.css">
+<script defer src="/dashboard/static/htmx.min.js"></script>
+<script defer src="/dashboard/static/chart.min.js"></script>
+<script defer src="/dashboard/static/dashboard.js"></script>
+<meta name="htmx-config" content='{"allowEval": false, "includeIndicatorStyles": false}'>
+</head>
+<body>
+<header>
+  <a class="name" href="/dashboard/overview">CodeReview</a>
+  <nav aria-label="Pages">{% for key, title in titles.items() %}<a href="/dashboard/{{ key }}{{ '?' ~ query if query }}"{% if key == view %} aria-current="page"{% endif %}>{{ title }}</a>{% endfor %}</nav>
+</header>
+<main>
+  <form class="filters" action="/dashboard/{{ view }}" method="get" hx-get="/dashboard/{{ view }}" hx-target="#view" hx-trigger="change" hx-push-url="true" aria-label="Filters">
+    <label>Time <select name="days">{% for k, t in ranges.items() %}<option value="{{ k }}"{% if f.days == k %} selected{% endif %}>{{ t }}</option>{% endfor %}</select></label>
+    <label>From <input type="date" name="start" value="{{ f.start }}"></label>
+    <label>To <input type="date" name="end" value="{{ f.end }}"></label>
+    {% for key, title in [("repo", "Repository"), ("severity", "Severity"), ("category", "Category"), ("developer", "Developer")] %}
+    <label>{{ title }} <select name="{{ key }}"><option value="">All</option>{% for o in options[key] %}<option{% if f[key] == o %} selected{% endif %}>{{ o }}</option>{% endfor %}</select></label>
+    {% endfor %}
+    <noscript><button>Apply</button></noscript>
+  </form>
+  <div id="view">{% include view ~ ".html" %}</div>
+</main>
+</body>
+</html>

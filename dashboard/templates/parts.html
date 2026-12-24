@@ -1,0 +1,10 @@
+{% macro head(title, view, query) %}
+<div class="head"><h1>{{ title }}</h1><p class="export">Download <a href="/dashboard/export/{{ view }}.csv{{ '?' ~ query if query }}">CSV</a> <a href="/dashboard/export/{{ view }}.json{{ '?' ~ query if query }}">JSON</a></p></div>
+{% endmacro %}
+{% macro chart(id, title, note, data, height=260) %}
+<section class="card"><h2>{{ title }}</h2>{% if note %}<p class="muted">{{ note }}</p>{% endif %}
+<div class="plot" style="height:{{ height }}px"><canvas id="{{ id }}" data-chart="{{ id }}-data" role="img" aria-label="{{ title }}. The numbers are in the table below."></canvas></div>
+<script type="application/json" id="{{ id }}-data">{{ data | tojson }}</script></section>
+{% endmacro %}
+{% macro rate(value, decided, few) %}{% if value is none %}<span class="muted">–</span>{% else %}{{ value | percent }}{% if decided is not none and decided < few %} <span class="muted" title="Only {{ decided }} decided findings: a rough number">of {{ decided }}</span>{% endif %}{% endif %}{% endmacro %}
+{% macro empty(text) %}<p class="empty">{{ text }}</p>{% endmacro %}

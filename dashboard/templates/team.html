@@ -1,0 +1,7 @@
+{% import "parts.html" as p %}
+{{ p.head("Team", "team", query) }}
+<p class="muted lead">To find topics for a short training, not to compare people: who works on older or riskier code gets more findings. Names are in alphabetical order.</p>
+{% if not d %}{{ p.empty("Nobody opened a reviewed pull request in this time.") }}{% else %}
+<div class="card scroll"><table><thead><tr><th>Developer</th><th class="n">Pull requests</th><th class="n">Findings</th><th class="n">Per pull request</th><th class="n">Fix rate</th><th>Frequent kinds</th></tr></thead><tbody>
+{% for r in d %}<tr><td>{{ r.developer }}</td><td class="n">{{ r.pull_requests }}</td><td class="n">{{ r.findings }}</td><td class="n">{{ r.per_pull_request if r.per_pull_request is not none else "–" }}</td><td class="n">{{ p.rate(r.fix_rate, r.decided, few) }}</td><td>{{ r.often or "–" }}</td></tr>{% endfor %}
+</tbody></table></div>{% endif %}

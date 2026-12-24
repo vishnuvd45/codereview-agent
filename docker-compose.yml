@@ -8,6 +8,7 @@
 #   --profile full         Postgres + Redis + a separate review worker. Use with the full env file:
 #                          docker compose --env-file deploy/full.env --profile full up -d --build
 #   --profile github       GitHub App webhook on http://127.0.0.1:8010 (only /webhook and /health answer; docs/GITHUB_APP.md)
+#   --profile dashboard    the reports on http://127.0.0.1:8020 (the app has them under /dashboard as well)
 #   --profile monitoring   Prometheus + Grafana with a provisioned dashboard (http://127.0.0.1:3000)
 #   --profile ollama-cpu   Ollama in a container, CPU only (slow; 1.5B/3B only within 4 GB). Set OLLAMA_BASE_URL=http://ollama:11434
 #   --profile ollama-gpu   Ollama in a container with the NVIDIA GPU (needs the NVIDIA container toolkit / Docker Desktop GPU support)
@@ -53,6 +54,33 @@ services:
     depends_on:
       postgres: { condition: service_healthy, required: false }
       redis: { condition: service_healthy, required: false }
+
+  # ---------------------------------------------------------------- profile: dashboard
+  # The reports alone, on a port of their own (http://127.0.0.1:8020). The app serves the same pages under /dashboard, so this is for a
+  # server where reviews and reports are separate. For the GitHub App's data set DASHBOARD_DB_PATH=data/github.db.
+  dashboard:
+    profiles: ["dashboard"]
+    build: .
+    image: codereview-agent:local
+    command: ["python", "-m", "uvicorn", "dashboard.app:app", "--host", "0.0.0.0", "--port", "8000"]
+    ports:
+      - "127.0.0.1:${DASHBOARD_PORT:-8020}:8000"
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-}
+      DB_PATH: ${DASHBOARD_DB_PATH:-data/reviews.db}
+      DASHBOARD_USER: ${DASHBOARD_USER:-admin}
+      DASHBOARD_PASSWORD: ${DASHBOARD_PASSWORD:-}
+      DASHBOARD_OPEN: ${DASHBOARD_OPEN:-true}      # without a password: the port above is only reachable from this machine
+    volumes:
+      - ./data:/app/data
+    mem_limit: 512m
+    pids_limit: 128
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/healthz', timeout=4)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    restart: unless-stopped
 
   # ---------------------------------------------------------------- profile: github
   # A second instance that serves only /webhook and /health, so this port may be put behind a public address without exposing

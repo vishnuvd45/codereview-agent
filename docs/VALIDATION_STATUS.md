@@ -19,6 +19,7 @@ Last updated: 2026-12-22.
 | DeepSeek-R1 14B tier | choice of the model, request, `<think>` removal, way back to 7B, all on a stub of Ollama | the real model: that it runs on this laptop, its time, and whether its reviews are better. No accuracy gain is claimed |
 | `--fix`, `--watch`, `--quiet`, formats, `.codereview.yml` | tests; the progress line in a Linux terminal | a Windows terminal |
 | Chat, slop detector, merge rules, ratings, history, code index | 104 tests; a whole pull request from the first push to the merge with signed webhooks, real git and the real database; the slop rules on 372,000 lines of five libraries | answers of a real model; the model part of the slop detector; an installed App on github.com |
+| Semantic diff, own rules, security review, triage, several services, dashboard | tests; semantic diff on 120 files of the standard library; the secret scanner on 1,060 library files (6 false alarms after tuning on them, 9 before); PDF, HTML and dashboard looked at in a browser | osv.dev itself; labels and review requests on github.com; rules in words with a real model |
 
 ## At a glance
 

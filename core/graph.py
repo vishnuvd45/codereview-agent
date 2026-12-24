@@ -86,6 +86,7 @@ class Options:
     use_static: bool = True  # deterministic tools + code quality agent (benchmark ablation: False)
     slop: SlopConfig | None = None  # the slop detector (core/slop.py); None = off, as in the benchmark
     rules: tuple[str, ...] = ()  # the project's own rules in words (.codereview.yml), told to the bug, security and critic agents
+    feedback: tuple[str, ...] = ()  # how earlier findings were rated, for the critic (core/feedback.py)
     use_verifier: bool = True  # evidence checks, restore and protect (benchmark ablation: False = raw AI findings)
 
 
@@ -623,7 +624,7 @@ def _critique(state: State, config: RunnableConfig, cl: LLMClient, raw: list[Fin
 
     def prompt(some: Sequence[Finding], tools: Sequence[Finding], listing: str | None) -> str:
         return prompts.critic_prompt(state["filename"], state["language"], code, some, tests, "", state.get("sandbox_mode", "off"),
-                                     tools, rt.options.rules, listing, [ids[id(f)] for f in some])
+                                     tools, rt.options.rules, listing, [ids[id(f)] for f in some], rt.options.feedback)
     whole = prompt(raw, facts, None)
     if windows.tokens(whole) <= limit and len(raw) <= 2 * CRITIC_BATCH:
         return cl.generate(whole, CriticResult), [_stats(cl)], [], []

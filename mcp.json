@@ -3,7 +3,7 @@
   "description": "Code review with proof: static tools, AI agents, sandboxed tests and verified fixes. Local with Ollama.",
   "version": "2.0.0",
   "transports": ["stdio", "streamable-http", "sse"],
-  "tools": ["review_file", "review_diff", "review_pr", "get_findings", "apply_fix", "chat", "chat_finding"],
+  "tools": ["review_file", "review_diff", "review_pr", "get_findings", "apply_fix", "chat", "chat_finding", "rate_finding"],
   "mcpServers": {
     "codereview-agent": {
       "command": "python",

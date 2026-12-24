@@ -7,6 +7,9 @@
 | `review_pr` | `pr_url`, `mode` | reviews a GitHub pull request; nothing is posted |
 | `get_findings` | `review_id` | the findings of an earlier review |
 | `apply_fix` | `review_id`, `finding_id` | writes one **verified** fix into the file |
+| `chat` | `review_id`, `message` | answers a question about a review; "ignore #2, it is intentional" dismisses a finding |
+| `chat_finding` | `review_id`, `finding_id`, `question` | the same for one finding |
+| `rate_finding` | `review_id`, `finding_id`, `rating` | `helpful` or `not_helpful`, kept on this machine |
 
 `mode`: `static` (seconds, no model), `fast`, `standard` (default), `deep`. Every result has `verified: true` only for findings
 with proof. The tools call the same code as the command line; there is no second implementation.
@@ -60,6 +63,7 @@ know the older transport, which the MCP specification has deprecated. Use HTTPS 
 
 - Files are read and written only below the folder the server was started in (`--root`), or in `MCP_ALLOWED_DIRS`.
 - `.env` files, keys and credentials are refused.
+- `chat`, `chat_finding` and `rate_finding` are marked as writing tools too, because they can store a decision; over HTTP they only answer unless `MCP_ALLOW_APPLY=true`.
 - `apply_fix` is marked as a writing tool, so clients ask before they run it. It writes only fixes that passed their checks, only while
   the file is still the text that was reviewed, and keeps a copy of the old file in `data/cache/backups`. Over HTTP it is off unless
   `MCP_ALLOW_APPLY=true`.

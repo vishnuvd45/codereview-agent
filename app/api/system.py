@@ -4,12 +4,12 @@ import os
 from fastapi import APIRouter, Query, Request
 from fastapi.responses import JSONResponse
 
-from app import db, store
+from app import db, pr_state, store
 from app.auth import actor
 from app.config import get_settings
 from app.runs import manager
+from core import feedback, resources, routing, sandbox, static
 from core import observability as obs
-from core import resources, routing, sandbox, static
 from core.llm import check_ollama, model_for, providers_status
 
 router = APIRouter(tags=["system"])
@@ -121,3 +121,10 @@ def purge(request: Request, days: int = Query(..., ge=1, le=3650)) -> dict:
     n = store.purge_older_than(days)
     store.audit(actor(request), "retention.purge", detail={"days": days, "deleted": n})
     return {"deleted": n, "days": days}
+
+
+@router.get("/api/stats/{repo:path}", summary="What became of the findings of a repository: fix rate per severity, category, developer and week, and ratings")
+def repo_stats(repo: str) -> dict:
+    ratings = pr_state.ratings(repo)
+    return {**pr_state.stats(repo), "ratings": {"count": len(ratings), "false_positive_rate": feedback.false_positive_rate(ratings), "by_category": feedback.by_category(ratings),
+                                                "month": feedback.monthly(ratings)}}

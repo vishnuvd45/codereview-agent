@@ -164,7 +164,7 @@ def test_command_line_review_chat_dismiss_review(repo, capsys, monkeypatch):
             assert cli.main(["--chat", rid, f"ignore #{n}, only for a test"]) == 0
     capsys.readouterr()
     assert cli.main([file, "--static-only"]) == 0                       # nothing blocks any more
-    assert "dismissed finding(s) are not shown" in capsys.readouterr().out
+    assert "because they were dismissed" in capsys.readouterr().out
     monkeypatch.chdir(repo)
     assert cli.main(["users.py", "--static-only", "--quiet"]) == 0          # the same file under another name
     typed = iter(["explain #1", "exit"])

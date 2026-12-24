@@ -43,6 +43,15 @@ async def webhook(request: Request, background: BackgroundTasks) -> dict:
         store.audit(f"github:{comment.actor}", f"command.{cmd.name.replace(' ', '_')}", f"{repo}#{number}", {"text": cmd.text[:300], "comment": comment.url})
         background.add_task(_safe_command, installation, repo, number, cmd, comment)
         return {"msg": f"command {cmd.name}"}
+    if event == "pull_request" and payload.get("action") == "closed":
+        installation = (payload.get("installation") or {}).get("id")
+        if not installation:
+            return {"msg": "no installation"}
+        pr = payload["pull_request"]
+        repo, merged = payload["repository"]["full_name"], bool(pr.get("merged"))
+        store.audit("github", "webhook.pull_request", f"{repo}#{pr['number']}", {"action": "merged" if merged else "closed", "delivery": delivery})
+        background.add_task(_safe_closed, installation, repo, pr["number"], merged)
+        return {"msg": "merged: findings are compared" if merged else "closed"}
     if event == "pull_request" and payload.get("action") in PR_ACTIONS:
         pr = payload["pull_request"]
         if pr.get("draft"):
@@ -70,6 +79,14 @@ def _safe_command(installation_id: int, repo: str, number: int, cmd: Any, commen
         handle(installation_id, repo, number, cmd, comment)
     except Exception:
         log.exception("command on %s#%d could not be answered", repo, number)
+
+
+def _safe_closed(installation_id: int, repo: str, number: int, merged: bool) -> None:
+    from app.after_merge import handle
+    try:
+        handle(installation_id, repo, number, merged)
+    except Exception:
+        log.exception("%s#%d: the findings could not be compared after the merge", repo, number)
 
 
 def _safe_pr_review(installation_id: int, repo: str, number: int) -> None:

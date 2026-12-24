@@ -1,11 +1,11 @@
 # GitHub App: automatic pull request reviews
 
 What you get: every opened or updated pull request is reviewed, findings appear as inline comments on the changed lines, one
-summary comment is kept up to date, and a check shows queued → in progress → passed or failed. The bot only comments. It
-never approves, merges or pushes.
+summary comment is kept up to date, and a check shows queued → in progress → passed or failed. After the merge a comment says which
+findings were fixed, merged as-is or dismissed. The bot never merges or pushes, and approves only when a repository asks for it.
 
 **State of testing.** The webhook, queue, git fetch, comments and checks are covered by automated tests with a stub in place
-of GitHub (`tests/test_github_app.py`, `tests/test_github_ci.py`). The bot has not yet run as an installed App against
+of GitHub (`tests/test_github_app.py`, `tests/test_github_ci.py`, `tests/test_merge_flow.py`: one pull request from the first push to the merge). The bot has not yet run as an installed App against
 github.com: that needs your GitHub account. Follow the steps below on a small test repository first.
 
 ## 1. Create the App
@@ -88,6 +88,16 @@ Agent** shows "queued"; the result follows when the review is done.
 | 400 No installation | the webhook was added to a repository instead of the App |
 | Comments but no check | the App lacks Checks: write; accept the new permission in the installation |
 | "review could not run" | the server's log has the reason |
+
+## Questions and dismissals
+
+Reply to a finding in your own words: "why is this a problem?", "show me another way to fix it", "ignore it, the names come from our own list". No command is
+needed there; anywhere else in the conversation name the finding by its id (`CR-1A2B3C`, shown on the check's page). When a finding is dismissed, the check is
+worked out again at once, without a new review. The bot stays out of threads between people, and out of replies that start with `@somebody`.
+👍 and 👎 on a comment are ratings; GitHub sends no event for them, so they are read before the next review and after the merge.
+`PR_CHAT=off` answers commands only. What blocks, ratings and history: [FEATURES.md](FEATURES.md).
+
+A maintainer can always merge anyway: that is decided by GitHub's branch protection ("do not allow bypassing"), not by this App.
 
 ## Commands
 

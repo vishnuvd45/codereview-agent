@@ -215,9 +215,10 @@ def test_pr_review_goes_through_the_job_queue(monkeypatch, fake):
     assert rows and rows[0]["status"] == "done" and rows[0]["filename"] == "app/run.py"
 
 
-def test_bot_source_never_merges_or_approves():
+def test_bot_source_never_merges_and_approves_only_on_request():
     src = (ROOT / "app" / "github_bot.py").read_text()
-    assert ".merge(" not in src and '"APPROVE"' not in src and "REQUEST_CHANGES" not in src
+    assert ".merge(" not in src and "REQUEST_CHANGES" not in src
+    assert src.count('"APPROVE"') == 1 and src.count("settle_approval(") == 2 and "if cfg.merge_policy.auto_approve_if_clean else" in src
 
 
 # ---------------- webhook dedup ----------------

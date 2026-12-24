@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from core import dismissals, policy, prompts, repo_index, review_store, verify, windows
+from core import dismissals, feedback, policy, prompts, repo_index, review_store, verify, windows
 from core.llm import LLMError
 from core.models import Finding, SpecialistResult
 from core.providers.base import TextAnswer
@@ -186,7 +186,7 @@ class Chat:
         return self.record["files"][name].get("path") or name
 
     def _rate_here(self, path: str, f: Finding, line: str, good: bool) -> None:
-        raise LookupError("Ratings are not available here.")
+        feedback.add(self._root(), self._path(path), f, line, good, self.actor)
 
     def _rated(self, sign: str, rest: str) -> Reply:
         if not self.may_change:

@@ -544,3 +544,12 @@ Tested with stand-in models and mocked servers only (`tests/test_long_files.py`)
 The pipeline is the same; its parts were repaired: verifier (names, kinds, quotes), critic (proof rule), specialists (complete scope, questions about
 lines from `core/leads.py`, entry-point table), merging of double findings, answers with small slips, false alarms of ruff, tsc, bandit, semgrep, go vet and the
 built-in rules on framework code. New: suite `realistic-dev` (22 practice files, 81 problems). Causes, numbers and limits: `docs/BENCHMARK_BASELINE.md`.
+
+## 2026-12-23, night: chat, slop detector, merge rules, ratings, history, code index
+
+Six features on top of the pipeline (`docs/FEATURES.md`). The agents, the critic, the verifier, the fix step and the model routing are as before; one node was added to
+the graph (`slop`). Differences from the request: the slop agent is `core/slop.py`, because `core/agents.py` is a module and `core/agents/` would hide it;
+auto-approval is off by default; ❔ was added to the three outcomes after a merge; weekly and monthly texts come with a merge, not from a timer.
+
+Tested with real git repositories, the real database and stand-ins for the model and for GitHub. Not tested: a real model in the chat, and an installed App on github.com.
+Static benchmark unchanged: 46% recall, 80% precision.

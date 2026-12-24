@@ -76,10 +76,10 @@ def test_safe_defaults(env, monkeypatch):
     assert re.search(r"^MAX_CONCURRENT_MODELS=auto\b", example, re.M) and re.search(r"^SANDBOX_MODE=docker\b", example, re.M)
 
 
-def test_github_bot_only_comments_never_approves_or_merges():
+def test_github_bot_comments_never_merges_and_approves_only_on_request():
     src = (ROOT / "app/github_bot.py").read_text()
     events = re.findall(r'event="(\w+)"', src)
-    assert events and set(events) == {"COMMENT"}
+    assert sorted(events) == ["APPROVE", "COMMENT"]                     # APPROVE: only with merge_policy.auto_approve_if_clean
     assert not re.search(r"\.merge\(|\.create_git_commit|\.update_file|\.create_file|git\", \"push", src)
 
 

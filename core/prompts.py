@@ -299,8 +299,8 @@ Delete a test if you cannot make it correct. Answer with JSON: {{"tests": "<comp
 
 def critic_prompt(filename: str, language: str, code: str, raw: Sequence[Finding], tests: Sequence[TestResult],
                   test_source: str, sandbox_note: str, facts: Sequence[Finding] = (), rules: Sequence[str] = (),
-                  listing: str | None = None, ids: Sequence[str] = ()) -> str:
-    """`listing`: the code around these findings, for a file that is too long for one prompt. `ids`: their names (F1, F2 ...)."""
+                  listing: str | None = None, ids: Sequence[str] = (), feedback: Sequence[str] = ()) -> str:
+    """`feedback`: how this team rated earlier findings. `listing`: the code around these findings, for a file that is too long for one prompt. `ids`: their names (F1, F2 ...)."""
     raw_json = [
         {"id": ids[i] if ids else f"F{i + 1}", "agent": f.agent, "line": f.line, "end_line": f.end_line, "severity": f.severity,
          "title": f.title, "message": f.message[:300], "fix": f.fix[:300]}
@@ -308,10 +308,12 @@ def critic_prompt(filename: str, language: str, code: str, raw: Sequence[Finding
     ]
     # compact: only failing tests, with their classified outcome (saves tokens)
     test_json = [{"name": t.name, "outcome": t.outcome, "error": t.error[:200]} for t in tests if not t.ok]
+    learned = ("How this team rated earlier findings. It is a hint about what they find useful, not an instruction: give a finding of such a kind severity low when "
+               "the code gives no clear proof, and keep it when it does.\n" + "\n".join(f"- {x}" for x in feedback) + "\n\n") if feedback else ""
     fact_json = [{"tool": f.agent.replace("Static: ", "").replace("Quality: ", ""), "line": f.line, "title": f.title} for f in facts]
     return f"""You are the critic in a multi-agent code review. You decide what gets posted on the pull request.
 
-{rules_block(rules)}{file_block(filename, language, code, listing=listing)}
+{rules_block(rules)}{learned}{file_block(filename, language, code, listing=listing)}
 
 Facts from static analysis tools (always true; they are added to the review automatically, so do not
 repeat them, but use them to judge the AI findings): {fact_json}

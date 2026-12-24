@@ -14,12 +14,14 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     Float,
     ForeignKey,
     Integer,
     String,
     Text,
+    UniqueConstraint,
     create_engine,
     event,
     text,
@@ -199,6 +201,73 @@ class PullStateRow(Base):
     paused: Mapped[bool] = mapped_column(Boolean, default=False)
     actor: Mapped[str] = mapped_column(String(80), default="")
     updated: Mapped[float] = mapped_column(Float, default=time.time)
+
+
+class PullReviewRow(Base):
+    """The last review of a pull request (app/pr_state.py): for questions about it, and to work out its check again."""
+    __tablename__ = "pull_reviews"
+    key: Mapped[str] = mapped_column(String(220), primary_key=True)        # owner/repo#number
+    repo: Mapped[str] = mapped_column(String(200), index=True)
+    number: Mapped[int] = mapped_column(Integer)
+    sha: Mapped[str] = mapped_column(String(64), default="")
+    author: Mapped[str] = mapped_column(String(80), default="")
+    title: Mapped[str] = mapped_column(Text, default="")
+    url: Mapped[str] = mapped_column(String(300), default="")
+    check_kind: Mapped[str] = mapped_column(String(10), default="")        # check | status | ""
+    check_id: Mapped[int] = mapped_column(BigInteger, default=0)
+    blocked: Mapped[bool] = mapped_column(Boolean, default=False)
+    risk_score: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    state: Mapped[str] = mapped_column(String(20), default="open")         # open | merged | closed
+    policy: Mapped[str] = mapped_column(Text, default="{}")                # JSON: threshold, merge policy, failed checks
+    record: Mapped[str] = mapped_column(Text, default="{}")                # JSON: core/review_store.py
+    created: Mapped[float] = mapped_column(Float, default=time.time)
+    updated: Mapped[float] = mapped_column(Float, default=time.time, index=True)
+
+
+class FindingHistoryRow(Base):
+    """A finding of a pull request and what became of it (core/post_merge.py)."""
+    __tablename__ = "finding_history"
+    __table_args__ = (UniqueConstraint("repo", "number", "fingerprint", name="uq_finding_history"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    repo: Mapped[str] = mapped_column(String(200), index=True)
+    number: Mapped[int] = mapped_column(Integer)
+    fingerprint: Mapped[str] = mapped_column(String(16))
+    finding_id: Mapped[str] = mapped_column(String(16), default="")
+    path: Mapped[str] = mapped_column(String(500), default="")
+    line: Mapped[int] = mapped_column(Integer, default=0)
+    severity: Mapped[str] = mapped_column(String(12), default="")
+    category: Mapped[str] = mapped_column(String(40), default="")
+    rule: Mapped[str] = mapped_column(String(120), default="")
+    title: Mapped[str] = mapped_column(Text, default="")
+    message: Mapped[str] = mapped_column(Text, default="")
+    code: Mapped[str] = mapped_column(Text, default="")                    # the line the finding is on
+    around: Mapped[str] = mapped_column(String(64), default="")            # hash of the function around it
+    verified: Mapped[bool] = mapped_column(Boolean, default=False)
+    author: Mapped[str] = mapped_column(String(80), default="")
+    sha: Mapped[str] = mapped_column(String(64), default="")
+    outcome: Mapped[str] = mapped_column(String(12), default="open")       # open | fixed | as_is | unclear | dismissed | closed | resolved
+    decided_by: Mapped[str] = mapped_column(String(80), default="")
+    first_seen: Mapped[float] = mapped_column(Float, default=time.time, index=True)
+    last_seen: Mapped[float] = mapped_column(Float, default=time.time)
+    merged: Mapped[float | None] = mapped_column(Float, nullable=True, index=True)
+    ticket: Mapped[str] = mapped_column(String(300), default="")
+
+
+class RatingRow(Base):
+    """Whether a finding helped (core/feedback.py)."""
+    __tablename__ = "ratings"
+    __table_args__ = (UniqueConstraint("repo", "fingerprint", "actor", name="uq_rating"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    repo: Mapped[str] = mapped_column(String(200), index=True)
+    fingerprint: Mapped[str] = mapped_column(String(16))
+    pattern: Mapped[str] = mapped_column(String(200), default="")
+    category: Mapped[str] = mapped_column(String(40), default="")
+    severity: Mapped[str] = mapped_column(String(12), default="")
+    title: Mapped[str] = mapped_column(Text, default="")
+    path: Mapped[str] = mapped_column(String(500), default="")
+    good: Mapped[bool] = mapped_column(Boolean, default=False)
+    actor: Mapped[str] = mapped_column(String(80), default="")
+    created: Mapped[float] = mapped_column(Float, default=time.time)
 
 
 # ---------------- engine ----------------

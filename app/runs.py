@@ -39,6 +39,7 @@ class Run:
     change: ChangeContext | None = None   # reviews of a pull request; kept in memory only (not known to a separate worker process)
     use_tests: bool = True
     slop: SlopConfig | None = NORMAL_SLOP
+    feedback: tuple[str, ...] = ()
     rules: tuple[str, ...] = ()           # the project's own rules (.codereview.yml)
     events: list[dict] = field(default_factory=list)
     status: str = "queued"  # queued | running | done | error | cancelled
@@ -72,9 +73,10 @@ class RunManager:
 
     def start(self, filename: str, code: str, repo_dir: str | None = None, mode: str = "standard",
               source: str = "web", change: ChangeContext | None = None, use_tests: bool = True,
-              rules: tuple[str, ...] = (), slop: SlopConfig | None = NORMAL_SLOP) -> Run:
+              rules: tuple[str, ...] = (), slop: SlopConfig | None = NORMAL_SLOP,
+              feedback: tuple[str, ...] = ()) -> Run:
         run = Run(id=uuid.uuid4().hex[:12], filename=filename, code=code, repo_dir=repo_dir, mode=mode, source=source,
-                  change=change, use_tests=use_tests, rules=rules, slop=slop)
+                  change=change, use_tests=use_tests, rules=rules, slop=slop, feedback=feedback)
         if self._local_workers():
             with self.lock:
                 self.runs[run.id] = run
@@ -195,7 +197,7 @@ class RunManager:
         store.set_status(run.id, "running", queue_seconds=queued)
         try:
             review = run_review(run.filename, run.code, repo_dir=run.repo_dir, emit=emit,
-                                cancelled=lambda: self._cancelled(run), options=Options(mode=run.mode, use_tests=run.use_tests, rules=run.rules, slop=run.slop),
+                                cancelled=lambda: self._cancelled(run), options=Options(mode=run.mode, use_tests=run.use_tests, rules=run.rules, slop=run.slop, feedback=run.feedback),
                                 change=run.change)
             review.queue_seconds = queued
             run.review = review.model_dump()

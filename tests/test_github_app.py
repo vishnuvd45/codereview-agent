@@ -186,7 +186,7 @@ def test_webhook_refuses_bad_requests(app, remote):
     assert post(app, event(remote), secret="wrong").status_code == 401
     assert post(app, None, raw=b"{not json", delivery="x1").status_code == 400
     assert post(app, event(remote, installation=None), delivery="x2").status_code == 400
-    assert post(app, event(remote, action="closed"), delivery="x3").json() == {"msg": "ignored event pull_request"}
+    assert post(app, event(remote, action="labeled"), delivery="x3").json() == {"msg": "ignored event pull_request"}
     assert post(app, {}, event="ping").json() == {"msg": "pong"}
 
 

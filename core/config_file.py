@@ -13,6 +13,8 @@
       - {name: Changelog, instructions: "A new option must be described in CHANGELOG.md", mode: warning}
     builtin_checks: {title: warning, description: warning, tests: warning, size: off}
     slop_detection: {enabled: true, min_severity: medium, ignore_patterns: ["test_*.py"]}      # code that says or does nothing
+    merge_policy: {block_on: [critical, high], require_all_dismissed: false, auto_approve_if_clean: false}     # what blocks a merge
+    history: {weekly_summary: true, monthly_report: true}       # added to the comment after a merge (GitHub App)
     llm_provider: ollama                 # hosted providers count only in a file named with --config
 
 The file may come from somebody else's repository. So a mistake in it is an error with a clear message, custom rules are data for
@@ -25,7 +27,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, fields
 from typing import Any
 
-from core.gate import SEVERITIES, THRESHOLDS
+from core.gate import SEVERITIES, THRESHOLDS, MergePolicy
 from core.ignore import IgnoreRules
 from core.pr_checks import BUILT_IN, Check
 from core.providers import NAMES
@@ -52,6 +54,9 @@ class ReviewConfig:
     checks: tuple[Check, ...] = ()
     builtin_checks: tuple[tuple[str, str], ...] = ()        # (name, mode)
     slop_detection: SlopConfig = SlopConfig()
+    merge_policy: MergePolicy = MergePolicy()
+    weekly_summary: bool = False
+    monthly_report: bool = False
     llm_provider: str = ""
 
     def rules_for(self, path: str) -> tuple[str, ...]:
@@ -141,11 +146,28 @@ def _slop(key: str, value: Any) -> SlopConfig:
     return SlopConfig(**_group(key, value, {"enabled": _yes_no, "min_severity": _choice(("medium", "low", "info")), "ignore_patterns": _texts(200, 200)}))
 
 
+def _severity_list(key: str, value: Any) -> tuple[str, ...]:
+    chosen = [value] if isinstance(value, str) else value
+    if not isinstance(chosen, list) or any(x not in SEVERITIES for x in chosen):
+        raise ConfigError(f"{key} must be a list of {', '.join(SEVERITIES)}")
+    return tuple(s for s in SEVERITIES if s in chosen)
+
+
+def _policy(key: str, value: Any) -> MergePolicy:
+    return MergePolicy(**_group(key, value, {"block_on": _severity_list, "require_all_dismissed": _yes_no, "auto_approve_if_clean": _yes_no}))
+
+
+def _history(key: str, value: Any) -> dict[str, bool]:
+    return _group(key, value, {"weekly_summary": _yes_no, "monthly_report": _yes_no})
+
+
 CHECKS: dict[str, Callable[[str, Any], Any]] = {
     "mode": _choice(MODES), "severity_threshold": _choice(SEVERITIES), "fail_on": _choice(THRESHOLDS),
     "ignore_patterns": _texts(200, 200), "custom_rules": _texts(MAX_RULES, MAX_RULE_CHARS), "llm_provider": _choice(PROVIDERS),
-    "path_instructions": _paths, "checks": _own_checks, "builtin_checks": _built_in, "slop_detection": _slop}
-assert set(CHECKS) == {f.name for f in fields(ReviewConfig)}   # nosec B101
+    "path_instructions": _paths, "checks": _own_checks, "builtin_checks": _built_in, "slop_detection": _slop, "merge_policy": _policy,
+    "history": _history}
+GROUPS = {"history"}                               # a group whose settings are fields of their own
+assert set(CHECKS) - GROUPS == {f.name for f in fields(ReviewConfig)} - {"weekly_summary", "monthly_report"}   # nosec B101
 
 
 def parse(text: str, name: str = FILENAME) -> ReviewConfig:
@@ -165,7 +187,10 @@ def parse(text: str, name: str = FILENAME) -> ReviewConfig:
     if unknown:
         raise ConfigError(f"{name}: unknown setting {', '.join(unknown)} (known: {', '.join(CHECKS)})")
     try:
-        return ReviewConfig(**{k: CHECKS[k](k, v) for k, v in data.items() if v is not None})
+        read = {k: CHECKS[k](k, v) for k, v in data.items() if v is not None}
+        for group in GROUPS & set(read):
+            read.update(read.pop(group))
+        return ReviewConfig(**read)
     except ConfigError as e:
         raise ConfigError(f"{name}: {e}") from e
 

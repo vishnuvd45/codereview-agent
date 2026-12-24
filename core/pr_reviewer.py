@@ -27,7 +27,7 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 from app.config import get_settings
-from core import cache, cross_file, gate, ignore, indexer, policy, pr_checks, repo_index, routing, verify
+from core import cache, cross_file, feedback, gate, ignore, indexer, policy, pr_checks, repo_index, routing, verify
 from core import walkthrough as walk
 from core.change_source import ChangeSet, safe_read
 from core.code_utils import REVIEWABLE, language_of
@@ -97,6 +97,7 @@ class FileJob(BaseModel):
     static_only: bool = False
     slop: SlopConfig | None = None                 # the slop detector, None = off
     rules: tuple[str, ...] = ()                    # the project's own rules (.codereview.yml)
+    feedback: tuple[str, ...] = ()                 # how earlier findings were rated, for the critic
     partial: bool = False                          # only the part of the file that the diff shows is known
 
 
@@ -108,7 +109,7 @@ def review_here(job: FileJob, emit: Emit, cancelled: Callable[[], bool] | None =
     if job.static_only:
         return run_static_review(job.path, job.code, job.slop)
     # half a file cannot be linted, tested or patched: the tools would report the missing half
-    options = Options(mode=job.mode, rules=job.rules, slop=job.slop)
+    options = Options(mode=job.mode, rules=job.rules, slop=job.slop, feedback=job.feedback)
     if job.partial:
         options.use_static = options.use_tests = options.use_fixes = options.use_rag = False
     return run_review(job.path, job.code, repo_dir=job.repo_dir, emit=emit, cancelled=cancelled, options=options, change=job.change)
@@ -351,7 +352,7 @@ def _reuse_key(job: FileJob, uses: set[str], cs: ChangeSet) -> str:
     """Same file, same change to it, same content of the files it uses, same rules, models and tools: the review is still valid.
     Other files of the repository may differ, so a push to a large pull request only costs what it touched."""
     parts = cache.review_identity(job.path, job.code, job.mode, routing.routing_table(job.mode, routing.risk_of(job.code)), None,
-                                  {"static": job.static_only, "partial": job.partial, "rules": list(job.rules), "slop": repr(job.slop)})
+                                  {"static": job.static_only, "partial": job.partial, "rules": list(job.rules), "slop": repr(job.slop), "feedback": list(job.feedback)})
     near = {p: cache.key(cs.read(p) or "") for p in sorted(uses)}
     return cache.key(json.dumps({**parts, "uses": near, "change": job.change.digest() if job.change else ""}, sort_keys=True, default=str))
 
@@ -368,7 +369,8 @@ def review_change(cs: ChangeSet, *, mode: str = "standard", static_only: bool = 
                   rules_for: Callable[[str], Sequence[str]] | None = None, checks: Sequence[pr_checks.Check] = (),
                   builtin_checks: dict[str, str] | None = None, describe: bool = False, reuse: bool = False,
                   client: Callable[[], Any] | None = None, mute: Callable[[str, Finding, str], str] | None = None,
-                  index_store: str | None = None, slop: SlopConfig | None = None) -> ChangeReview:
+                  index_store: str | None = None, slop: SlopConfig | None = None, policy: gate.MergePolicy | None = None,
+                  learned: feedback.Learned | None = None) -> ChangeReview:
     """Reviews every changed file and the effects between files.
 
     `review_file`: how one file is reviewed (default: here; the GitHub App uses the job queue). `max_files`: files that get
@@ -378,7 +380,8 @@ def review_change(cs: ChangeSet, *, mode: str = "standard", static_only: bool = 
     `describe`: also say what the change does (core/walkthrough.py). `reuse`: take over the review of a file that is the same
     as in an earlier review. `client`: the model for the summary and the checks in words (default: the critic's model).
     `mute`: (path, finding, its code line) -> why a finding is not to be shown, "" when it is. `index_store`: folder of the code
-    index of a working copy (core/indexer.py); without it the index is only in memory."""
+    index of a working copy (core/indexer.py); without it the index is only in memory. `policy`: what blocks, instead of the
+    threshold. `learned`: ratings of earlier findings."""
     s = get_settings()
     start = time.perf_counter()
     emit = emit or (lambda e: None)
@@ -396,6 +399,7 @@ def review_change(cs: ChangeSet, *, mode: str = "standard", static_only: bool = 
         out.notes.append(f"Large repository: cross-file checks and context use the first {repo_index.MAX_FILES} source files.")
     notes = cross_file.describe_changes(cs.files, cs.read, cs.before)
 
+    told = feedback.critic_notes(learned)
     jobs: list[tuple[FileResult, FileJob]] = []
     depends: dict[str, set[str]] = {}
     for c in cs.files:
@@ -419,7 +423,7 @@ def review_change(cs: ChangeSet, *, mode: str = "standard", static_only: bool = 
             fi = index.files.get(c.path)
             uses |= {m for i in (fi.imports if fi else []) if (m := index.module_file(i["module"], c.path, i.get("level", 0)))}
         elsewhere = "\n".join(f"- {p}: {t}" for p, t in notes.items() if p != c.path and (p in uses or p not in (index.files if index else {})))
-        jobs.append((res, FileJob(path=c.path, code=code, repo_dir=cs.root, mode=mode, static_only=static_only, partial=partial, slop=slop if slop and slop.applies(c.path) else None, rules=tuple(rules_for(c.path) if rules_for else rules),
+        jobs.append((res, FileJob(path=c.path, code=code, repo_dir=cs.root, mode=mode, static_only=static_only, partial=partial, slop=slop if slop and slop.applies(c.path) else None, feedback=told, rules=tuple(rules_for(c.path) if rules_for else rules),
                                   change=context_for(c, code, elsewhere[:1200], whole_file))))
         depends[c.path] = uses
         if partial:
@@ -490,6 +494,9 @@ def review_change(cs: ChangeSet, *, mode: str = "standard", static_only: bool = 
         for r in out.reviews:
             out.dismissed += apply_mute(r, mute, cs.read(r.filename) or "")
         out.affected = [r for r in out.affected if r.findings]
+    if learned:
+        for r in out.reviews:
+            out.dismissed += learned.apply(r)
     hidden = 0
     for holder in out.files:
         if holder.review:
@@ -499,8 +506,8 @@ def review_change(cs: ChangeSet, *, mode: str = "standard", static_only: bool = 
     out.affected, hidden = [r for r, _ in affected if r.findings], hidden + sum(n for _, n in affected)
     if hidden:
         out.notes.append(f"{hidden} finding(s) of other severities are not shown.")
-    verdicts = [gate.evaluate(r.findings, threshold, path=r.filename) for r in out.reviews]
-    out.gate = gate.combine(verdicts) if verdicts else gate.evaluate([], threshold)
+    verdicts = [gate.evaluate(r.findings, threshold, path=r.filename, policy=policy) for r in out.reviews]
+    out.gate = gate.combine(verdicts) if verdicts else gate.evaluate([], threshold, policy=policy)
     asked: list[Any] = []
 
     def ask() -> Any:

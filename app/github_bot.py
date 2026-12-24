@@ -8,7 +8,7 @@ post only inline comments that are not already on the PR (fingerprint marker in 
 summary comment -> complete the check / status with the quality gate (blocks only on verified findings at GATE_SEVERITY
 or above).
 
-The bot never approves, merges or pushes. Suggested patches are GitHub "suggestion" blocks a human may apply; only
+The bot never merges or pushes, and approves only when a repository asks for it (merge_policy: auto_approve_if_clean). Suggested patches are GitHub "suggestion" blocks a human may apply; only
 verified patches become suggestions. Generated tests run for a pull request only in a Docker sandbox: the code comes from
 whoever opened it. git is started with fixed argument lists and no shell (core/change_source.py).
 """
@@ -26,10 +26,10 @@ from typing import TYPE_CHECKING, Any
 from github import Auth, GithubIntegration
 from github.GithubException import GithubException
 
-from app import team_memory
+from app import pr_state, team_memory
 from app.config import get_settings
 from app.pr_queue import PullJob, PullQueue
-from core import change_source, config_file, gate, pr_checks, sandbox, walkthrough
+from core import change_source, config_file, dismissals, feedback, gate, pr_checks, sandbox, walkthrough
 from core.change_source import ChangeError, ChangeSet
 from core.diff_parser import FileChange, parse_diff
 from core.diff_utils import added_lines, commentable_lines
@@ -194,7 +194,7 @@ def summary_body(reviews: list[Review], other: list[tuple[str, Finding]], inline
     tokens = sum(r.tokens for r in reviews)
     cost = f" · {tokens} tokens · cost {money(change.cost_usd)}" if change and tokens else ""
     lines.append(f"<sub>Static analysis → specialists → tests (sandbox) → critic → verifier → cross-file checks · {models} · {secs:.0f}s{cost} · "
-                 "this comment is updated on every push; the bot never approves or merges · commands: `/codereview help`</sub>")
+                 "this comment is updated on every push; the bot never merges · commands: `/codereview help`</sub>")
     return "\n".join(lines)[:65000]
 
 
@@ -252,20 +252,121 @@ def close_check(repo: Repository, handle: CheckHandle, conclusion: str, title: s
         log.warning("could not close the check (%s)", e.status)
 
 
-def finish_check(repo: Repository, handle: CheckHandle, verdict: dict, summary: str, errored: bool) -> None:
+def to_fix(verdict: dict) -> str:
+    """What stands between this pull request and a successful check, for the top of the check's page."""
+    if not verdict["blocked"]:
+        return ""
+    rows = [f"- `{b['path']}:{b['line']}` {ICON[b['severity']]} **{b['title']}** ({b['severity']}, {b['status']}, {b['id']})" for b in verdict["blocking"][:50]]
+    if len(verdict["blocking"]) > 50:
+        rows.append(f"- and {len(verdict['blocking']) - 50} more")
+    rows += [f"- the check **{name}** failed" for name in verdict.get("checks", [])]
+    return "\n".join(["### What has to be fixed before this can be merged", "", *rows, "", "A finding that is not a problem here: reply to its comment with \"ignore, because ...\". "
+                      "The check is then worked out again without a new review.", "", ""])
+
+
+def annotations(reviews: list[Review], verdict: dict) -> list[dict]:
+    """The findings at their lines, for the Checks API (at most 50 in one request): what blocks first, then by severity."""
+    blocking = {(b["path"], b["id"]) for b in verdict["blocking"]}
+    found = sorted(((r.filename, f) for r in reviews for f in r.findings), key=lambda x: ((x[0], x[1].id) not in blocking, gate.SEVERITIES.index(x[1].severity)))
+    out = []
+    for path, f in found[:50]:
+        proven = f.status in gate.VERIFIED
+        level = "failure" if (path, f.id) in blocking else "warning" if proven and f.severity in ("critical", "high", "medium") else "notice"
+        out.append({"path": path, "start_line": f.line, "end_line": f.end_line, "annotation_level": level, "title": f"[{f.severity}] {f.title}{'' if proven else ' (not proven)'}"[:255],
+                    "message": (f.message + (f"\nEvidence: {f.evidence}" if f.evidence else ""))[:4000] or f.title})
+    return out
+
+
+def finish_check(repo: Repository, handle: CheckHandle, verdict: dict, summary: str, errored: bool, notes: list[dict] | None = None) -> None:
+    """The result of a review: success, failure when something blocks, neutral when a file could not be reviewed. `notes`: annotations."""
     if handle is None:
         return
-    title = gate.describe(verdict)
+    title, summary = gate.describe(verdict), to_fix(verdict) + summary
     try:
         if handle[0] == "check":
             conclusion = "failure" if verdict["blocked"] else ("neutral" if errored else "success")
-            handle[1].edit(status="completed", conclusion=conclusion,
-                           output={"title": title[:250], "summary": summary[:60000]})
+            output = {"title": title[:250], "summary": summary[:60000]}
+            try:
+                handle[1].edit(status="completed", conclusion=conclusion, output={**output, "annotations": notes} if notes else output)
+            except GithubException as e:
+                if not notes:
+                    raise
+                log.info("check without annotations (%s)", e.status)        # one bad line number must not leave the check open
+                handle[1].edit(status="completed", conclusion=conclusion, output=output)
         else:
             state = "failure" if verdict["blocked"] else ("error" if errored else "success")
             repo.get_commit(handle[1]).create_status(state=state, description=title[:140], context=STATUS_CONTEXT)
     except GithubException as e:
         log.warning("could not complete the check (%s)", e.status)
+
+
+def recheck(repo: Repository, number: int) -> dict | None:
+    """Works out the check of a pull request again after somebody dismissed a finding (or brought one back), without a new review.
+    Returns the new verdict; None when there is no stored review of the current commit."""
+    from core import review_store
+    known = pr_state.review_of(repo.full_name, number)
+    if known is None or known["state"] != "open":
+        return None
+    pr = repo.get_pull(number)
+    if pr.head.sha != known["sha"]:
+        return None                                # a newer commit is being reviewed; it reads the decisions itself
+    record, policy = known["record"], known["policy"]
+    mute = team_memory.muter(repo.full_name, fingerprint)
+    left: dict[str, list[Finding]] = {}
+    for _, path, f in review_store.findings(record):
+        if not mute(path, f, review_store.line_of(record, path, f)):
+            left.setdefault(path, []).append(f)
+    merge = gate.MergePolicy(tuple(policy["block_on"]) if policy.get("block_on") is not None else None, bool(policy.get("require_all_dismissed")))
+    verdict = gate.combine([gate.evaluate(fs, policy.get("threshold", "high"), path=p, policy=merge) for p, fs in left.items()] or
+                           [gate.evaluate([], policy.get("threshold", "high"), policy=merge)])
+    gate.add_checks(verdict, policy.get("checks", []))
+    handle: CheckHandle = None
+    try:
+        if known["check_kind"] == "check" and known["check_id"]:
+            handle = ("check", repo.get_check_run(known["check_id"]))
+        elif known["check_kind"] == "status":
+            handle = ("status", known["sha"])
+    except GithubException as e:
+        log.info("the check of %s#%d cannot be read (%s); a new one is made", repo.full_name, number, e.status)
+    handle = handle or start_check(repo, known["sha"])
+    reviews = [Review.model_validate({**record["files"][p]["review"], "findings": fs}) for p, fs in left.items()]
+    gone = len(record["order"]) - sum(map(len, left.values()))
+    finish_check(repo, handle, verdict, f"{gone} finding(s) were dismissed by the team. {sum(map(len, left.values()))} are open.", bool(policy.get("errored")), annotations(reviews, verdict))
+    pr_state.set_fields(repo.full_name, number, blocked=verdict["blocked"])
+    try:                                           # the summary comment shows the same result
+        for c in pr.get_issue_comments():
+            if TAG in (c.body or ""):
+                c.edit(re.sub(r"(?m)^\*\*Quality gate:\*\* .*$", lambda _m: f"**Quality gate:** {gate.describe(verdict)} ({gone} dismissed)", c.body, count=1))
+                break
+    except GithubException as e:
+        log.info("summary not updated (%s)", e.status)
+    return verdict
+
+
+def may_approve(change: ChangeReview, policy: gate.MergePolicy, errors: list[str]) -> bool:
+    """Whether the App approves: the repository asked for it, every changed source file was really reviewed, and nothing was found."""
+    harmless = re.compile(r"^(renamed without changes|no content change|deleted)")
+    unread = [f for f in change.files if f.skipped and not harmless.match(f.skipped) and not re.search(r"(?i)\.(md|rst|txt|png|jpe?g|gif|svg)$", f.path)]
+    full = all(f.review.mode not in ("static", "cross-file") for f in change.files if f.review)
+    return (policy.auto_approve_if_clean and not errors and not unread and full and bool(change.reviews) and not change.findings and not change.dismissed
+            and not change.gate["blocked"] and not any(t.outcome == "source_bug" for r in change.reviews for t in r.tests))
+
+
+def settle_approval(pr: PullRequest, repo: Repository, sha: str, approve: bool) -> str:
+    """Approves a clean pull request once per commit, and takes an earlier approval of the App back when a new commit is not clean."""
+    try:
+        mine = [r for r in pr.get_reviews() if TAG in (r.body or "") and r.state == "APPROVED"]
+        if approve:
+            if any(r.commit_id == sha for r in mine):
+                return "approved before"
+            pr.create_review(commit=repo.get_commit(sha), event="APPROVE", body=f"{TAG}\nNo findings in `{sha[:7]}`. Approved because `auto_approve_if_clean` is on in .codereview.yml.")
+            return "approved"
+        for r in mine:
+            r.dismiss("A newer commit has findings.")
+        return "approval taken back" if mine else ""
+    except GithubException as e:
+        log.warning("approval not changed (%s)", e.status)
+        return ""
 
 
 # ---------------- review ----------------
@@ -342,6 +443,32 @@ def _queue_review(job: FileJob, source: str, cancelled: Callable[[], bool]) -> t
             return "timeout", None
 
 
+def _reactions(repo: Repository, pr: PullRequest) -> None:
+    """Ratings by 👍 and 👎; a review does not fail because of them."""
+    from app import pr_commands
+    try:
+        if n := pr_commands.collect_reactions(repo, pr):
+            log.info("%s#%d: %d reaction(s) read", repo.full_name, pr.number, n)
+    except Exception as e:
+        log.info("reactions of %s#%d not read (%s)", repo.full_name, pr.number, type(e).__name__)
+
+
+def remember_review(repo: Repository, pr: PullRequest, change: ChangeReview, code: dict[str, str], cfg: config_file.ReviewConfig, handle: CheckHandle, errored: bool) -> None:
+    """Keeps the review for questions about it, for its check, and for what happens after the merge."""
+    from core import review_store
+    author = getattr(getattr(pr, "user", None), "login", "") or ""
+    record = review_store.make([(r, code.get(r.filename, "")) for r in change.reviews], label=change.label, mode=change.mode, url=change.url)
+    merge = cfg.merge_policy
+    policy = {"threshold": change.gate["threshold"], "block_on": merge.block_on, "require_all_dismissed": merge.require_all_dismissed,
+              "checks": change.gate.get("checks", []), "errored": errored, "weekly_summary": cfg.weekly_summary, "monthly_report": cfg.monthly_report}
+    try:
+        pr_state.save_review(repo.full_name, pr.number, sha=pr.head.sha, record=record, policy=policy, blocked=change.gate["blocked"], author=author, title=change.title,
+                             url=change.url, check=handle)
+        pr_state.note_findings(repo.full_name, pr.number, [pr_state.entry_of(record, path, f) for _, path, f in review_store.findings(record)], author=author, sha=pr.head.sha)
+    except Exception:                              # the review is posted already; only later questions miss it
+        log.exception("the review of %s#%d could not be kept", repo.full_name, pr.number)
+
+
 def run_pr_review(repo: Repository, pr: PullRequest, token: str, fetch: Callable[[str, str, str, str], None] = _fetch_commit,
                   review_file: Callable[[str, str, str, str], tuple[str, Review | None]] | None = None,
                   check: CheckHandle = None, cancelled: Callable[[], bool] = lambda: False, full: bool = False,
@@ -372,15 +499,17 @@ def run_pr_review(repo: Repository, pr: PullRequest, token: str, fetch: Callable
             log.info("Reviewing %s#%d @%s (%d files)", name, pr.number, sha[:7], len(cs.files))
             cfg, problem = repo_settings(cs)
             remembered = team_memory.instructions(name)
+            _reactions(repo, pr)
+            learned = feedback.learn(pr_state.ratings(name))
             change = review_change(cs, mode=cfg.mode or s.review_mode, review_file=one, cancelled=cancelled, threshold=cfg.fail_on or s.gate_severity,
-                                   ignore_patterns=cfg.ignore_patterns, rules_for=lambda path: (*cfg.rules_for(path), *remembered), mute=team_memory.muter(name, fingerprint), checks=cfg.checks,
+                                   ignore_patterns=cfg.ignore_patterns, rules_for=lambda path: (*cfg.rules_for(path), *remembered), mute=dismissals.both(team_memory.muter(name, fingerprint), dismissals.muter(dismissals.for_change(cs))), checks=cfg.checks,
                                    builtin_checks=dict(cfg.builtin_checks), describe=True, reuse=not full,
-                                   severities=config_file.shown_severities(cfg.severity_threshold), client=client, slop=cfg.slop_detection)
+                                   severities=config_file.shown_severities(cfg.severity_threshold), client=client, slop=cfg.slop_detection, policy=cfg.merge_policy, learned=learned)
             change.notes += problem
             if change.reused:
                 change.notes.append(f"{change.reused} of {len(change.files)} file(s) are the same as in an earlier review; their results were taken over. "
                                     "`/codereview full review` reviews everything again.")
-            code = {f.path: cs.read(f.path) or "" for f in change.files if f.review}
+            code = {r.filename: cs.read(r.filename) or "" for r in change.reviews}
     except Cancelled:
         close_check(repo, handle, "cancelled", "Stopped: a newer commit was pushed")
         return {"files": 0, "cancelled": True}
@@ -418,12 +547,14 @@ def run_pr_review(repo: Repository, pr: PullRequest, token: str, fetch: Callable
                                                        "of a pull request does not run without one.",)
     body = summary_body(reviews, other, len(inline), 0, verdict, sha, outside, s.pr_review_scope, errors, change, notes)
     summary_action = upsert_summary(pr, body)
-    finish_check(repo, handle, verdict, body, errored=bool(errors))
+    finish_check(repo, handle, verdict, body, bool(errors), annotations(change.reviews, verdict))
+    remember_review(repo, pr, change, code, cfg, handle, bool(errors))
+    approval = settle_approval(pr, repo, sha, may_approve(change, cfg.merge_policy, errors)) if cfg.merge_policy.auto_approve_if_clean else ""
     log.info("%s#%d: %d new inline comments (%d already posted), summary %s, gate %s", name, pr.number, posted,
              len(inline) - len(new), summary_action, "blocked" if verdict["blocked"] else "passed")
     return {"files": len(reviews), "inline_new": posted, "inline_existing": len(inline) - len(new),
             "summary": summary_action, "gate": verdict, "outside_scope": outside, "errors": errors,
-            "affected": [r.filename for r in change.affected], "check": handle[0] if handle else None}
+            "affected": [r.filename for r in change.affected], "check": handle[0] if handle else None, **({"approval": approval} if approval else {})}
 
 
 # ---------------- queue ----------------

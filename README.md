@@ -207,12 +207,16 @@ Ollama. This constraint shaped the architecture and is treated as a feature, not
   OpenRouter, Groq, Together, DeepSeek, Mistral, xAI and others, or `LLM_PROVIDER=auto`; fallback provider,
   bounded retries, `Retry-After`, timeouts, key redaction, tokens and estimated cost per review. Code leaves the machine only when
   `LLM_PROVIDER` says so.
-- **MCP server** — `review_file`, `review_diff`, `review_pr`, `get_findings`, `apply_fix` for Claude Code, Cursor and others.
+- **After the review** ([docs/FEATURES.md](docs/FEATURES.md)) — ask about findings (`--chat last`), dismiss them per repository, rate them, rules for what blocks a
+  merge, what became of findings after the merge, fix rate and false positive rate.
+- **Slop detector** — comments that repeat the code, copies, wrappers, placeholders, dead branches, with the simpler version.
+- **Code index** — callers, endpoints, models and tests of the whole repository, updated incrementally.
+- **MCP server** — `review_file`, `review_diff`, `review_pr`, `get_findings`, `apply_fix`, `chat`, `chat_finding`, `rate_finding` for Claude Code, Cursor and others.
 - **Backend** — FastAPI, bounded queue (in-process or Redis + worker), SQLAlchemy + Alembic (SQLite / Postgres),
   optional API keys (localhost exempt), rate limits, audit log, retention.
 - **GitHub** — queued → in progress → completed check, five pull requests at a time, a newer push stops the review of the old
   commit; changed-lines review through the same queue, fingerprinted inline comments (never duplicated), one
-  summary comment edited in place, check run → commit-status fallback, COMMENT reviews only (never approves/merges).
+  summary comment edited in place, check run → commit-status fallback, findings as annotations, questions answered in the thread; never merges, approves only when the repository asks for it.
 - **CI** — ruff, bandit, pip-audit, tests with Postgres + Redis, Docker build + probe, static benchmark thresholds,
   PR quality gate (blocks only on *verified* findings ≥ `GATE_SEVERITY`).
 - **Dashboard** — Overview, Code Review, Security Center, Test Center, Fix Center, Agent Monitoring, History
@@ -474,7 +478,7 @@ That gap is what the model agents are for, and what the per-model benchmark will
 - **Repository content is untrusted:** prompts label code and retrieved context as data; prompt-injection cases are
   in the benchmark (0/5 followed in static-only); secret files (`.env`, keys, private-key blocks) are never indexed.
 - **No autonomous changes:** fixes are applied only to an in-memory copy; approval records a decision; the GitHub bot
-  posts COMMENT reviews only and never approves, merges or pushes.
+  never merges or pushes, and approves only with `auto_approve_if_clean: true` in the settings of the base branch.
 - **Secrets:** only in `.env` (git-ignored); sent in headers; redacted from logs and errors; `/api/health` reports
   booleans only; code goes to a hosted provider only when `LLM_PROVIDER` names one (or `auto`); `ALLOW_HOSTED_CODE=false` forbids it.
 - **API:** optional API keys, per-client rate limits, input size limits, audit log; webhook HMAC + delivery dedup.

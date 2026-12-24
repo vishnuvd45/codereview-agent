@@ -31,6 +31,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import sys
 import time
 from collections.abc import Callable
@@ -38,8 +39,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from app.config import chosen_provider, get_settings
-from core import apply_fixes, config_file, dismissals, gate, indexer, review_store
-from core.change_source import DIFF_ARGS, ChangeError, ChangeSet, from_git, from_pull_request, git
+from core import apply_fixes, config_file, dismissals, feedback, gate, indexer, post_merge, review_store
+from core.change_source import DIFF_ARGS, ChangeError, ChangeSet, from_git, from_pull_request, git, safe_read
 from core.code_utils import is_reviewable
 from core.graph import Options, run_review, run_static_review
 from core.llm import LLMError
@@ -81,6 +82,7 @@ class Choices:
     checks: tuple[Check, ...] = ()
     builtin_checks: dict[str, str] = field(default_factory=dict)
     slop: SlopConfig = SlopConfig()
+    policy: gate.MergePolicy | None = None
     notes: list[str] = field(default_factory=list)
 
 
@@ -177,7 +179,7 @@ def _print_change(r: ChangeReview, numbers: dict[str, dict[str, int]] | None = N
         print(f"{C['dim']}Not reviewed: " + ", ".join(f"{f.path} ({f.skipped})" for f in skipped[:12])
               + (f" and {len(skipped) - 12} more" if len(skipped) > 12 else "") + C["x"])
     if r.dismissed:
-        print(f"{C['dim']}{r.dismissed} dismissed finding(s) are not shown ({dismissals.FILENAME}).{C['x']}")
+        print(f"{C['dim']}{r.dismissed} finding(s) are not shown, because they were dismissed or rated as not helpful.{C['x']}")
     for line in r.impact:
         print(f"{C['dim']}Reach: {line.replace('`', '')}{C['x']}")
     for note in r.notes:
@@ -275,7 +277,7 @@ def choose(args: argparse.Namespace, repo_config: str) -> Choices:
         text = repo_config
     cfg = config_file.parse(text, args.config or config_file.FILENAME)
     out = Choices(mode=args.mode or cfg.mode or "standard", ignore=cfg.ignore_patterns, rules_for=cfg.rules_for, checks=cfg.checks,
-                  builtin_checks=dict(cfg.builtin_checks), slop=cfg.slop_detection,
+                  builtin_checks=dict(cfg.builtin_checks), slop=cfg.slop_detection, policy=None if args.fail_on else cfg.merge_policy,
                   severities=args.severity or config_file.shown_severities(cfg.severity_threshold))
     if cfg.llm_provider:
         if named or cfg.llm_provider == "ollama":
@@ -304,6 +306,75 @@ def _offer_chat(record: dict) -> None:
     """Keeps the review and says how to ask about it."""
     if record["order"] and (review_id := review_store.keep(record)):
         print(f"{C['dim']}Questions about a finding, or dismiss one: python cli.py --chat {review_id}{C['x']}")
+        _ask_ratings(record)
+
+
+def _ask_ratings(record: dict) -> None:
+    """One question after a review on a terminal; Enter skips it. ASK_RATINGS=off never asks."""
+    if not record["root"] or not (sys.stdin.isatty() and sys.stdout.isatty()) or dismissals.in_ci() or os.getenv("ASK_RATINGS", "on").lower() in ("off", "false", "0", "no"):
+        return
+    try:
+        text = input("Which findings helped? For example +1 -3 (Enter skips): ")
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return
+    _rate(record, text)
+
+
+def _rate(record: dict, text: str) -> None:
+    """`+1 -3`: finding 1 helped, finding 3 did not."""
+    from core.chat import Chat
+    chat = Chat(record, actor=os.getenv("USER") or os.getenv("USERNAME") or "")
+    for sign, number in re.findall(r"([+-])\s*#?(\d{1,3})\b", text):
+        try:
+            print(chat.ask(f"{'👍' if sign == '+' else '👎'} {number}").text)
+        except (LookupError, OSError) as e:
+            print(str(e), file=sys.stderr)
+
+
+def _stats(root: str) -> int:
+    """--stats: what became of findings, and how they were rated."""
+    rows = post_merge.history(root)
+    s = post_merge.stats(rows)
+    print(post_merge.line_of(rows) + (f" · fix rate {s['fix_rate']:.0%}" if s["fix_rate"] is not None else "") if rows else
+          "No merged review yet: python cli.py --after-merge <review id>, once the reviewed change is merged.")
+    if s["last_week"]:
+        print(s["last_week"])
+    for name in ("by_severity", "by_category"):
+        for k, v in s[name].items():
+            print(f"  {k:<12} {v['findings']:>4} findings · fix rate {'-' if v['fix_rate'] is None else format(v['fix_rate'], '.0%')}")
+    ratings = feedback.read(root)
+    print(feedback.monthly(ratings))
+    for k, v in feedback.by_category(ratings).items():
+        print(f"  {k:<12} {v['good'] + v['bad']:>4} ratings  · {v['false_positive_rate']:.0%} not helpful")
+    return 0
+
+
+def _after_merge(review_id: str) -> int:
+    """--after-merge: compares the files as they are now with the findings of a stored review."""
+    try:
+        record = review_store.load(review_id)
+    except LookupError as e:
+        print(str(e), file=sys.stderr)
+        return 2
+    root = record["root"]
+    if not root or not Path(root).is_dir():
+        print("The repository of this review is not on this machine.", file=sys.stderr)
+        return 2
+    chosen = set(record["dismissed"])
+    mute = dismissals.muter(dismissals.read(root))
+    entries, gone = [], set()
+    for _, path, f in review_store.findings(record):
+        inside = record["files"][path].get("path") or path
+        entries.append(post_merge.entry(inside, f, record["files"][path]["code"]))
+        if f"{path}|{f.id}" in chosen or mute and mute(inside, f, review_store.line_of(record, path, f)):
+            gone.add(entries[-1]["fingerprint"])
+    rows = post_merge.compare(entries, lambda p: safe_read(root, p), lambda e: e["fingerprint"] in gone)
+    post_merge.store(root, record["review_id"], rows, os.getenv("USER") or os.getenv("USERNAME") or "")
+    print(post_merge.line_of(rows))
+    for r in rows:
+        print(f"  {post_merge.ICON[r['outcome']]} {r['path']}:{r['line']} {r['severity']}: {r['title']} ({post_merge.WORD[r['outcome']]})")
+    return 0
 
 
 def _home_of(path: Path, repo: str | None) -> Path:
@@ -451,7 +522,7 @@ def _review_change(args: argparse.Namespace) -> int:
             r = review_change(cs, mode=ch.mode, static_only=args.static_only, emit=show.emit, threshold=ch.threshold, ignore_patterns=ch.ignore,
                               rules_for=ch.rules_for, severities=ch.severities, checks=ch.checks, describe=args.describe or args.comment,
                               builtin_checks={**({} if cs.url else {"tests": "off"}), **ch.builtin_checks},
-                              slop=ch.slop, mute=dismissals.muter(dismissals.for_change(cs)), index_store=str(indexer.store_of(cs.root)) if cs.root and not cs.temp and not cs.url else None)
+                              slop=ch.slop, policy=ch.policy, learned=feedback.learn(feedback.read(cs.own_copy)) if cs.own_copy else None, mute=dismissals.muter(dismissals.for_change(cs)), index_store=str(indexer.store_of(cs.root)) if cs.root and not cs.temp and not cs.url else None)
         finally:
             show.close()
         r.notes += ch.notes
@@ -539,9 +610,11 @@ def _review_files(args: argparse.Namespace) -> int:
         code = path.read_text(encoding="utf-8", errors="replace")
         name = _name(path, args.repo)
         show = _Watcher(args, ch.mode)
+        home = _home_of(path, args.repo)
+        learned = feedback.learn(feedback.read(str(home)))
         try:
             review = run_static_review(name, code, ch.slop) if args.static_only else \
-                run_review(name, code, repo_dir=args.repo, emit=show.emit, options=Options(mode=ch.mode, rules=ch.rules_for(name), slop=ch.slop))
+                run_review(name, code, repo_dir=args.repo, emit=show.emit, options=Options(mode=ch.mode, rules=ch.rules_for(name), slop=ch.slop, feedback=feedback.critic_notes(learned)))
         except LLMError as e:
             show.close()
             print(f"LLM error: {e}", file=sys.stderr)
@@ -550,14 +623,15 @@ def _review_files(args: argparse.Namespace) -> int:
             show.close()
         if not args.static_only and not review.cached:
             remember(ch.mode, review.seconds)
-        home = _home_of(path, args.repo)
         homes.add(str(home))
         inside[name] = path.resolve().relative_to(home).as_posix() if path.resolve().is_relative_to(home) else path.name
         if mute := dismissals.muter(dismissals.read(str(home))):
             gone += apply_mute(review, mute, code, inside[name])
+        if learned:
+            gone += learned.apply(review)
         review, hidden = only_severities(review, ch.severities)
         done.append((path, code, review))
-        results.append(gate.evaluate(review.findings, ch.threshold, path=name))
+        results.append(gate.evaluate(review.findings, ch.threshold, path=name, policy=ch.policy))
         if args.format == "text" and not args.quiet:
             record = review_store.make([(r, c) for _, c, r in done], label=", ".join(r.filename for _, _, r in done)[:200], mode=ch.mode,
                                        root=homes.copy().pop() if len(homes) == 1 else "", paths=inside)
@@ -566,7 +640,7 @@ def _review_files(args: argparse.Namespace) -> int:
                 print(f"{C['dim']}{hidden} finding(s) of other severities are not shown.{C['x']}")
 
     reviews = [r for _, _, r in done]
-    verdict = gate.combine(results) if results else gate.evaluate([], ch.threshold)
+    verdict = gate.combine(results) if results else gate.evaluate([], ch.threshold, policy=ch.policy)
     if args.report:
         _write_report(args, reviews)
     if args.format != "text":
@@ -574,7 +648,7 @@ def _review_files(args: argparse.Namespace) -> int:
         _print_machine(args, reviews, data[0] if len(data) == 1 and len(args.files) == 1 else {"reviews": data, "gate": verdict})
     elif not args.quiet:
         if gone:
-            print(f"{C['dim']}{gone} dismissed finding(s) are not shown ({dismissals.FILENAME}).{C['x']}")
+            print(f"{C['dim']}{gone} finding(s) are not shown, because they were dismissed or rated as not helpful.{C['x']}")
         _print_verdict(verdict)
         if record:
             _offer_chat(record)
@@ -648,6 +722,9 @@ def _parser() -> argparse.ArgumentParser:
     ap.add_argument("--fix", action="store_true", help="write verified fixes into the reviewed files (a copy of each file is kept)")
     ap.add_argument("--chat", metavar="ID", help="ask about a finished review (\"last\" is the newest): explain a finding, another fix, dismiss it; with a question "
                     "after the id one answer, without it a conversation")
+    ap.add_argument("--rate", nargs="+", metavar=("ID", "SIGN"), help="say which findings helped, for example: --rate last +1 -3 (after a review on a terminal you are asked)")
+    ap.add_argument("--after-merge", metavar="ID", help="compare the files as they are now with the findings of a review: fixed, merged as-is or dismissed")
+    ap.add_argument("--stats", action="store_true", help="fix rate and false positive rate of the repository (--repo, default: this folder)")
     ap.add_argument("--index", action="store_true", help="build the code index of --repo (default: this folder) again and stop; reviews keep it up to date by themselves")
     ap.add_argument("--describe", action="store_true", help="with --diff or --pr: also say what the change does, file by file")
     ap.add_argument("--watch", action="store_true", help="review again whenever a reviewed file changes; Ctrl+C stops")
@@ -692,6 +769,17 @@ def main(argv: list[str] | None = None) -> int:
         return _print_models(args.models)
     if args.chat:
         return _chat(args)
+    if args.rate:
+        try:
+            _rate(review_store.load(args.rate[0]), " ".join(args.rate[1:]))
+        except LookupError as e:
+            print(str(e), file=sys.stderr)
+            return 2
+        return 0
+    if args.after_merge:
+        return _after_merge(args.after_merge)
+    if args.stats:
+        return _stats(args.repo or ".")
     if args.index:
         return _index(args.repo or ".")
     if (why := _mistake(args)):

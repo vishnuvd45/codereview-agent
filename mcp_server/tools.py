@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from app.config import get_settings
-from core import apply_fixes, change_source, config_file, dismissals, gate, repo_index, review_store
+from core import apply_fixes, change_source, config_file, dismissals, feedback, gate, repo_index, review_store
 from core.change_source import ChangeError
 from core.code_utils import is_reviewable
 from core.graph import Options, run_review, run_static_review
@@ -147,19 +147,22 @@ def review_file(ctx: Context, path: str, mode: str = "standard") -> dict:
     name = p.relative_to(ctx.workdir).as_posix() if p.is_relative_to(ctx.workdir) else p.name
     repo = str(ctx.workdir) if p.is_relative_to(ctx.workdir) else str(p.parent)
     cfg = _config(change_source.safe_read(str(ctx.workdir), config_file.FILENAME) or "")
+    learned = feedback.learn(feedback.read(repo))
     review = run_static_review(name, code, cfg.slop_detection) if mode == "static" else \
-        run_review(name, code, repo_dir=repo, emit=ctx.emit, cancelled=ctx.cancelled, options=Options(mode=mode, rules=cfg.rules_for(name), slop=cfg.slop_detection))
+        run_review(name, code, repo_dir=repo, emit=ctx.emit, cancelled=ctx.cancelled, options=Options(mode=mode, rules=cfg.rules_for(name), slop=cfg.slop_detection, feedback=feedback.critic_notes(learned)))
     if mute := dismissals.muter(dismissals.read(repo)):
         apply_mute(review, mute, code)
+    if learned:
+        learned.apply(review)
     review, _ = only_severities(review, config_file.shown_severities(cfg.severity_threshold))
-    verdict = gate.evaluate(review.findings, cfg.fail_on or get_settings().gate_severity, path=name)
+    verdict = gate.evaluate(review.findings, cfg.fail_on or get_settings().gate_severity, path=name, policy=cfg.merge_policy)
     return _result("file", name, mode, [(review, code, str(p))], verdict, repo, errors=review.errors)
 
 
 def _review_changes(ctx: Context, cs: change_source.ChangeSet, mode: str, local: bool) -> dict:
     cfg = _config(cs.config_text)
     r = review_change(cs, mode="standard" if mode == "static" else mode, static_only=mode == "static", emit=ctx.emit, cancelled=ctx.cancelled,
-                      slop=cfg.slop_detection, mute=dismissals.muter(dismissals.for_change(cs)), threshold=cfg.fail_on or None, ignore_patterns=cfg.ignore_patterns, rules_for=cfg.rules_for,
+                      slop=cfg.slop_detection, policy=cfg.merge_policy, learned=feedback.learn(feedback.read(cs.own_copy)) if cs.own_copy else None, mute=dismissals.muter(dismissals.for_change(cs)), threshold=cfg.fail_on or None, ignore_patterns=cfg.ignore_patterns, rules_for=cfg.rules_for,
                       severities=config_file.shown_severities(cfg.severity_threshold))
     # fixes can be written only when the reviewed text is the file in the working folder
     files = [(x, cs.read(x.filename) or "", str(ctx.workdir / x.filename) if local else "") for x in r.reviews]
@@ -228,6 +231,14 @@ def chat_finding(ctx: Context, review_id: str, finding_id: str, question: str) -
     return chat(ctx, review_id, f"{finding_id}: {question}")
 
 
+def rate_finding(ctx: Context, review_id: str, finding_id: str, rating: str) -> dict:
+    if rating not in ("helpful", "not_helpful"):
+        raise ToolError("rating must be helpful or not_helpful")
+    if not re.fullmatch(r"CR-[0-9A-F]{6}", finding_id):
+        raise ToolError("finding_id must be the id of a finding, for example CR-1A2B3C")
+    return chat(ctx, review_id, f"{'👍' if rating == 'helpful' else '👎'} {finding_id}")
+
+
 _MODE = {"type": "string", "enum": list(MODES), "default": "standard",
          "description": "fast: one model pass. standard: all agents, tests and fixes (minutes on a laptop). deep: larger models. "
                         "static: rules and tools only, no model, seconds."}
@@ -267,6 +278,11 @@ TOOLS: dict[str, dict] = {t["spec"]["name"]: t for t in (
     _tool(chat_finding, "Ask about one finding", "The same as chat, for one finding given by its id.",
           {"review_id": {"type": "string"}, "finding_id": {"type": "string", "description": "For example CR-1A2B3C"}, "question": {"type": "string"}},
           ["review_id", "finding_id", "question"], writes=True),
+    _tool(rate_finding, "Rate a finding",
+          "Stores whether the user found a finding helpful. Kinds of findings that are often not helpful are shown with a lower severity or not at all; security findings "
+          "never change. Only with the user's own opinion, never your own guess. Stays on this machine.",
+          {"review_id": {"type": "string"}, "finding_id": {"type": "string"}, "rating": {"type": "string", "enum": ["helpful", "not_helpful"]}},
+          ["review_id", "finding_id", "rating"], writes=True),
 )}
 
 

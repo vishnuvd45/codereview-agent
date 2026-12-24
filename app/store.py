@@ -22,6 +22,7 @@ from app.db import (
     FeedbackRow,
     FindingRow,
     PatchRow,
+    PullReviewRow,
     ReviewRow,
     TestResultRow,
 )
@@ -211,6 +212,7 @@ def purge_older_than(days: int) -> int:
             _delete_children(s, ids)
             s.execute(delete(ReviewRow).where(ReviewRow.id.in_(ids)))
         s.execute(delete(DeliveryRow).where(DeliveryRow.created < cutoff))
+        s.execute(delete(PullReviewRow).where(PullReviewRow.updated < cutoff))       # it holds code; the history of findings stays
         return len(ids)
 
 

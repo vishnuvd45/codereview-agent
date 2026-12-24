@@ -38,7 +38,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from app.config import chosen_provider, get_settings
-from core import apply_fixes, config_file, gate
+from core import apply_fixes, config_file, gate, indexer
 from core.change_source import DIFF_ARGS, ChangeError, ChangeSet, from_git, from_pull_request, git
 from core.code_utils import is_reviewable
 from core.graph import Options, run_review, run_static_review
@@ -171,6 +171,8 @@ def _print_change(r: ChangeReview) -> None:
     if skipped:
         print(f"{C['dim']}Not reviewed: " + ", ".join(f"{f.path} ({f.skipped})" for f in skipped[:12])
               + (f" and {len(skipped) - 12} more" if len(skipped) > 12 else "") + C["x"])
+    for line in r.impact:
+        print(f"{C['dim']}Reach: {line.replace('`', '')}{C['x']}")
     for note in r.notes:
         print(f"{C['dim']}Note: {note}{C['x']}")
     for c in r.checks:
@@ -386,7 +388,8 @@ def _review_change(args: argparse.Namespace) -> int:
         try:
             r = review_change(cs, mode=ch.mode, static_only=args.static_only, emit=show.emit, threshold=ch.threshold, ignore_patterns=ch.ignore,
                               rules_for=ch.rules_for, severities=ch.severities, checks=ch.checks, describe=args.describe or args.comment,
-                              builtin_checks={**({} if cs.url else {"tests": "off"}), **ch.builtin_checks})
+                              builtin_checks={**({} if cs.url else {"tests": "off"}), **ch.builtin_checks},
+                              index_store=str(indexer.store_of(cs.root)) if cs.root and not cs.temp and not cs.url else None)
         finally:
             show.close()
         r.notes += ch.notes
@@ -415,6 +418,16 @@ def _review_change(args: argparse.Namespace) -> int:
     if failed and (args.quiet or not any(f.review for f in r.files)):
         return 3
     return 1 if r.gate["blocked"] else 0
+
+
+def _index(root: str) -> int:
+    """--index: reads the whole repository again."""
+    if not Path(root).is_dir():
+        print(f"not a folder: {root}", file=sys.stderr)
+        return 2
+    store = indexer.store_of(root)
+    print(indexer.summary(indexer.refresh(root, store, force=True)) + f"\nwritten to {store}")
+    return 0
 
 
 def _files_to_review(args: argparse.Namespace) -> list[Path] | None:
@@ -451,6 +464,8 @@ def _review_files(args: argparse.Namespace) -> int:
     ch = choose(args, own.read_text(encoding="utf-8", errors="replace") if args.config is None and own.is_file() else "")
     for note in ch.notes:
         print(f"Note: {note}", file=sys.stderr)
+    if args.repo and get_settings().code_index:
+        indexer.refresh(args.repo, indexer.store_of(args.repo))
     done: list[tuple[Path, str, Review]] = []
     results = []
     for path in paths:
@@ -553,6 +568,7 @@ def _parser() -> argparse.ArgumentParser:
     ap.add_argument("--fail-on", choices=gate.THRESHOLDS, default=None,
                     help="exit 1 when a VERIFIED finding has at least this severity (default: GATE_SEVERITY, high)")
     ap.add_argument("--fix", action="store_true", help="write verified fixes into the reviewed files (a copy of each file is kept)")
+    ap.add_argument("--index", action="store_true", help="build the code index of --repo (default: this folder) again and stop; reviews keep it up to date by themselves")
     ap.add_argument("--describe", action="store_true", help="with --diff or --pr: also say what the change does, file by file")
     ap.add_argument("--watch", action="store_true", help="review again whenever a reviewed file changes; Ctrl+C stops")
     ap.add_argument("--quiet", action="store_true", help="print only errors; exit code 0 = clean, 1 = findings, 2 = error")
@@ -594,6 +610,8 @@ def main(argv: list[str] | None = None) -> int:
         _use_model(args.model)
     if args.models is not None:
         return _print_models(args.models)
+    if args.index:
+        return _index(args.repo or ".")
     if (why := _mistake(args)):
         print(why, file=sys.stderr)
         return 2

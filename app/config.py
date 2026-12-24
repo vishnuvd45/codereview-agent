@@ -95,6 +95,7 @@ class Settings:
     # Quality gate (Phase 7)
     gate_severity: str         # block when a VERIFIED finding has at least this severity (none = never block)
     github_check_runs: bool    # create a check run / commit status when the App has permission
+    code_index: bool           # callers, tests and endpoints of the whole repository for reviews of a change (core/indexer.py)
     pr_review_scope: str       # changed (default: findings on added/changed lines only) | file
     pr_review_timeout: int     # seconds to wait for the queued reviews of one pull request
 
@@ -249,6 +250,7 @@ def get_settings() -> Settings:
         retention_days=max(0, int(_env("RETENTION_DAYS", "0"))),
         gate_severity=_env("GATE_SEVERITY", "high").lower(),
         github_check_runs=_flag("GITHUB_CHECK_RUNS", True),
+        code_index=_env("CODE_INDEX", "true").lower() not in ("false", "0", "no", "off"),
         pr_review_scope="file" if _env("PR_REVIEW_SCOPE", "changed").lower() == "file" else "changed",
         pr_review_timeout=max(60, int(_env("PR_REVIEW_TIMEOUT", "3600"))),
     )

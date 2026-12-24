@@ -15,6 +15,7 @@ from collections.abc import Iterable
 
 FILENAME = ".codereviewignore"
 DEFAULTS = """
+.codereview/
 node_modules/
 vendor/
 third_party/

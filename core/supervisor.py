@@ -79,7 +79,8 @@ class Plan:
     estimate_seconds: str = ""
 
 
-def plan(code: str, language: str, mode: str = "standard") -> Plan:
+def plan(code: str, language: str, mode: str = "standard", place: str = "") -> Plan:
+    """`place`: what the codebase index says about the file (core/indexer.py `brief`)."""
     mode = mode if mode in MODES else "standard"
     lines = line_count(code)
     functions = len(re.findall(r"(?m)^\s*(def |function |func |fn |public |private |protected |static )", code))
@@ -95,9 +96,11 @@ def plan(code: str, language: str, mode: str = "standard") -> Plan:
     else:
         p.agents = ["bug"]
         p.reasons["bug"] = "always runs"
-        if mode == "deep" or SECURITY_SIGNALS.search(code):
+        entry = "HTTP endpoints:" in place
+        if mode == "deep" or entry or SECURITY_SIGNALS.search(code):
             p.agents.append("security")
-            p.reasons["security"] = "deep mode" if mode == "deep" else "code touches data, input, files, network or secrets"
+            p.reasons["security"] = "deep mode" if mode == "deep" else "code touches data, input, files, network or secrets" if SECURITY_SIGNALS.search(code) \
+                else "the file answers HTTP requests"
         else:
             p.reasons["security"] = "skipped: no SQL, shell, files, network, crypto or auth code"
         perf = performance_reason(code) if PERFORMANCE_SIGNALS.search(code) else ""

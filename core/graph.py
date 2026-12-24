@@ -27,6 +27,7 @@ from app.config import get_settings
 from core import (
     cache,
     fixes,
+    indexer,
     leads,
     policy,
     prompts,
@@ -106,6 +107,7 @@ class State(TypedDict, total=False):
     change: ChangeContext | None     # the diff of this file, when a change is reviewed and not just a file
     context: list[ContextChunk]
     repo: dict
+    place: str                       # the file in its repository, in words (core/indexer.py)
     plan: Plan | None
     findings: Annotated[list[Finding], operator.add]
     static_findings: list[Finding]
@@ -290,7 +292,8 @@ def retrieve_node(state: State, config: RunnableConfig) -> dict:
         _log(config, "rag", f"using {len(found)} chunks ({sum(len(c.text) for c in found)}/{s.repo_context_chars} chars): "
              + ", ".join(f"{c.path}:{c.start} ({c.reason})" for c in found))
         stats = {**st, "callees": len(index.callees_of(rel)), "callers": len(index.callers_of(rel))}
-        return {"context": found, "repo": stats, "_count": f"{len(found)} chunks"}
+        place = indexer.brief(indexer.of_repo_index(index), rel)
+        return {"context": found, "repo": stats, "place": place, "_count": f"{len(found)} chunks"}
     return _run(config, "retrieve", work)
 
 
@@ -340,7 +343,7 @@ def planner_node(state: State, config: RunnableConfig) -> dict:
     """Supervisor: chooses the agents for this review; in deep mode also asks the planner model for a brief."""
     def work():
         rt = _rt(config)
-        sp = supervisor.plan(state["code"], state["language"], rt.options.mode)
+        sp = supervisor.plan(state["code"], state["language"], rt.options.mode, state.get("place", ""))
         if not rt.options.use_tests:
             sp.agents = [a for a in sp.agents if a not in ("tests", "judge")]
         if not rt.options.use_critic:
@@ -357,7 +360,7 @@ def planner_node(state: State, config: RunnableConfig) -> dict:
                 code, chunks = state["code"], _context_for(config, "planner", cl, state.get("context"))
 
                 def prompt(part: windows.Part) -> str:
-                    return prompts.planner_prompt(state["filename"], state["language"], code, chunks, part)
+                    return prompts.planner_prompt(state["filename"], state["language"], code, chunks, part, state.get("place", ""))
                 got, stats, errors = _answers(config, "planner", cl, code, windows.in_parts(code, cl, prompt), prompt, Plan)
                 out["plan"] = _one_plan(got)
                 if errors:

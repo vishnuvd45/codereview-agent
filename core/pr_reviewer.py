@@ -27,7 +27,7 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 from app.config import get_settings
-from core import cache, cross_file, gate, ignore, policy, pr_checks, repo_index, routing, verify
+from core import cache, cross_file, gate, ignore, indexer, policy, pr_checks, repo_index, routing, verify
 from core import walkthrough as walk
 from core.change_source import ChangeSet, safe_read
 from core.code_utils import REVIEWABLE, language_of
@@ -65,6 +65,7 @@ class ChangeReview(BaseModel):
     files: list[FileResult] = Field(default_factory=list)
     affected: list[Review] = Field(default_factory=list)   # files outside the change that it breaks
     notes: list[str] = Field(default_factory=list)
+    impact: list[str] = Field(default_factory=list)        # what the change means for the rest of the repository (core/indexer.py)
     gate: dict = Field(default_factory=dict)
     walkthrough: walk.Walkthrough | None = None     # what the change does (only when asked for)
     checks: list[pr_checks.CheckResult] = Field(default_factory=list)
@@ -360,7 +361,8 @@ def review_change(cs: ChangeSet, *, mode: str = "standard", static_only: bool = 
                   rules: Sequence[str] = (), severities: Sequence[str] = gate.SEVERITIES,
                   rules_for: Callable[[str], Sequence[str]] | None = None, checks: Sequence[pr_checks.Check] = (),
                   builtin_checks: dict[str, str] | None = None, describe: bool = False, reuse: bool = False,
-                  client: Callable[[], Any] | None = None, mute: Callable[[str, Finding, str], str] | None = None) -> ChangeReview:
+                  client: Callable[[], Any] | None = None, mute: Callable[[str, Finding, str], str] | None = None,
+                  index_store: str | None = None) -> ChangeReview:
     """Reviews every changed file and the effects between files.
 
     `review_file`: how one file is reviewed (default: here; the GitHub App uses the job queue). `max_files`: files that get
@@ -369,7 +371,8 @@ def review_change(cs: ChangeSet, *, mode: str = "standard", static_only: bool = 
     `rules_for`: the rules for one path, instead of `rules`. `checks`, `builtin_checks`: see core/pr_checks.py (None: no checks).
     `describe`: also say what the change does (core/walkthrough.py). `reuse`: take over the review of a file that is the same
     as in an earlier review. `client`: the model for the summary and the checks in words (default: the critic's model).
-    `mute`: (path, finding, its code line) -> why a finding is not to be shown, "" when it is."""
+    `mute`: (path, finding, its code line) -> why a finding is not to be shown, "" when it is. `index_store`: folder of the code
+    index of a working copy (core/indexer.py); without it the index is only in memory."""
     s = get_settings()
     start = time.perf_counter()
     emit = emit or (lambda e: None)
@@ -470,6 +473,11 @@ def review_change(cs: ChangeSet, *, mode: str = "standard", static_only: bool = 
 
     located = cross_file.check(cs.files, cs.read, cs.before, index, dependency_files(cs.root) if cs.root else {})
     settle_across_files(out.files, located, index, notes)
+    if index and s.code_index:
+        effect = indexer.impact(indexer.refresh(cs.root or "", index_store), cs.files, cs.read, cs.before)
+        asked_for = " ".join(x.finding.title for x in located if x.finding.rule_id == "crossfile:removed-route")
+        located += [x for x in effect.located if not any(f"`{word}`" in asked_for for word in x.finding.title.split())]
+        out.impact = effect.lines()
     out.affected = add_located(out.files, located, changes, skip)
     emit({"type": "log", "tag": "cross-file", "level": "info", "msg": f"{len(located)} problem(s) between files"})
     if mute:

@@ -16,6 +16,7 @@
     slop_detection: {enabled: true, min_severity: medium, ignore_patterns: ["test_*.py"]}      # code that says or does nothing
     merge_policy: {block_on: [critical, high], require_all_dismissed: false, auto_approve_if_clean: false}     # what blocks a merge
     history: {weekly_summary: true, monthly_report: true}       # added to the comment after a merge (GitHub App)
+    security: {scan: true, cve: false}   # secrets and packages in every review of a change; cve: ask osv.dev (sends names and versions of packages)
     llm_provider: ollama                 # hosted providers count only in a file named with --config
 
 The file may come from somebody else's repository. So a mistake in it is an error with a clear message, custom rules are data for
@@ -62,6 +63,8 @@ class ReviewConfig:
     merge_policy: MergePolicy = MergePolicy()
     weekly_summary: bool = False
     monthly_report: bool = False
+    security_scan: bool = False
+    security_cve: bool = False
     llm_provider: str = ""
 
     def rules_for(self, path: str) -> tuple[str, ...]:
@@ -177,13 +180,17 @@ def _history(key: str, value: Any) -> dict[str, bool]:
     return _group(key, value, {"weekly_summary": _yes_no, "monthly_report": _yes_no})
 
 
+def _security(key: str, value: Any) -> dict[str, bool]:
+    return {f"security_{k}": v for k, v in _group(key, value, {"scan": _yes_no, "cve": _yes_no}).items()}
+
+
 CHECKS: dict[str, Callable[[str, Any], Any]] = {
     "mode": _choice(MODES), "severity_threshold": _choice(SEVERITIES), "fail_on": _choice(THRESHOLDS),
     "ignore_patterns": _texts(200, 200), "custom_rules": _custom, "llm_provider": _choice(PROVIDERS),
     "path_instructions": _paths, "checks": _own_checks, "builtin_checks": _built_in, "slop_detection": _slop, "merge_policy": _policy,
-    "history": _history}
-GROUPS = {"history", "custom_rules"}                               # a group whose settings are fields of their own
-assert set(CHECKS) - GROUPS == {f.name for f in fields(ReviewConfig)} - {"weekly_summary", "monthly_report", "custom_rules", "rules"}   # nosec B101
+    "history": _history, "security": _security}
+GROUPS = {"history", "custom_rules", "security"}                               # a group whose settings are fields of their own
+assert set(CHECKS) - GROUPS == {f.name for f in fields(ReviewConfig)} - {"weekly_summary", "monthly_report", "custom_rules", "rules", "security_scan", "security_cve"}   # nosec B101
 
 
 def parse(text: str, name: str = FILENAME) -> ReviewConfig:

@@ -39,7 +39,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from app.config import chosen_provider, get_settings
-from core import apply_fixes, config_file, dismissals, feedback, gate, indexer, post_merge, review_store
+from core import apply_fixes, config_file, dismissals, feedback, gate, indexer, policy, post_merge, review_store, verify
 from core.change_source import DIFF_ARGS, ChangeError, ChangeSet, from_git, from_pull_request, git, safe_read
 from core.code_utils import is_reviewable
 from core.graph import Options, run_review, run_static_review
@@ -85,6 +85,8 @@ class Choices:
     builtin_checks: dict[str, str] = field(default_factory=dict)
     slop: SlopConfig = SlopConfig()
     custom: tuple[Rule, ...] = ()
+    security_scan: bool = False
+    cve: bool = False
     policy: gate.MergePolicy | None = None
     notes: list[str] = field(default_factory=list)
 
@@ -185,6 +187,8 @@ def _print_change(r: ChangeReview, numbers: dict[str, dict[str, int]] | None = N
               + (f" and {len(skipped) - 12} more" if len(skipped) > 12 else "") + C["x"])
     if r.dismissed:
         print(f"{C['dim']}{r.dismissed} finding(s) are not shown, because they were dismissed or rated as not helpful.{C['x']}")
+    for name, state in r.security.items():
+        print(f"{C['dim']}Security scan, {name}: {state}{C['x']}")
     for line in r.impact:
         print(f"{C['dim']}Reach: {line.replace('`', '')}{C['x']}")
     for note in r.notes:
@@ -283,6 +287,7 @@ def choose(args: argparse.Namespace, repo_config: str, more: Callable[[config_fi
     cfg = more(config_file.parse(text, args.config or config_file.FILENAME))
     out = Choices(mode=args.mode or cfg.mode or "standard", ignore=cfg.ignore_patterns, rules_for=cfg.rules_for, checks=cfg.checks,
                   builtin_checks=dict(cfg.builtin_checks), slop=cfg.slop_detection, custom=cfg.rules, policy=None if args.fail_on else cfg.merge_policy,
+                  security_scan=cfg.security_scan, cve=cfg.security_cve,
                   severities=args.severity or config_file.shown_severities(cfg.severity_threshold))
     if cfg.llm_provider:
         if named or cfg.llm_provider == "ollama":
@@ -291,7 +296,7 @@ def choose(args: argparse.Namespace, repo_config: str, more: Callable[[config_fi
             out.notes.append(f"{config_file.FILENAME} asks for llm_provider: {cfg.llm_provider}. That is ignored, because it could send code away: "
                              f"use --config {config_file.FILENAME} or set LLM_PROVIDER to allow it.")
     filtered = bool(args.severity or cfg.severity_threshold)
-    out.threshold = args.fail_on or cfg.fail_on or (out.severities[-1] if args.quiet and filtered else get_settings().gate_severity)
+    out.threshold = args.fail_on or cfg.fail_on or ("critical" if args.security else None) or (out.severities[-1] if args.quiet and filtered else get_settings().gate_severity)
     if out.threshold not in gate.THRESHOLDS:
         out.threshold = "high"
     return out
@@ -437,9 +442,14 @@ def github_annotation(path: str, f: Finding) -> str:
             + data(f.message + (f"\nEvidence: {f.evidence}" if f.evidence else "")))
 
 
-def _write_report(args: argparse.Namespace, reviews: list[Review], change: str = "") -> None:
+def _write_report(args: argparse.Namespace, reviews: list[Review], change: str = "", checks: dict[str, str] | None = None) -> None:
     from core import report
-    out = Path(args.output or f"codereview-report.{args.report}")
+    out = Path(args.output or f"{'security' if args.security else 'codereview'}-report.{args.report}")
+    if args.security:
+        from core import security_report
+        out.write_bytes(security_report.render(args.report, change or ", ".join(r.filename for r in reviews[:3]) or "no findings", reviews, checks or {}))
+        print(f"security report written: {out}", file=sys.stderr)
+        return
     out.write_bytes(report.render(args.report, [report.build(r, source="cli", change=change) for r in reviews]))
     print(f"report written: {out}", file=sys.stderr)
 
@@ -527,6 +537,7 @@ def _review_change(args: argparse.Namespace) -> int:
             r = review_change(cs, mode=ch.mode, static_only=args.static_only, emit=show.emit, threshold=ch.threshold, ignore_patterns=ch.ignore,
                               rules_for=ch.rules_for, severities=ch.severities, checks=ch.checks, describe=args.describe or args.comment,
                               builtin_checks={**({} if cs.url else {"tests": "off"}), **ch.builtin_checks},
+                              security="only" if args.security else "scan" if ch.security_scan else "", cve=args.cve or ch.cve,
                               custom=ch.custom, slop=ch.slop, policy=ch.policy, learned=feedback.learn(feedback.read(cs.own_copy)) if cs.own_copy else None, mute=dismissals.muter(dismissals.for_change(cs)), index_store=str(indexer.store_of(cs.root)) if cs.root and not cs.temp and not cs.url else None)
         finally:
             show.close()
@@ -538,7 +549,7 @@ def _review_change(args: argparse.Namespace) -> int:
             from app.host_comment import body_of, upsert
             print(f"comment {upsert(args.pr, body_of(r, cs))}: {cs.url}", file=sys.stderr)
         if args.report:
-            _write_report(args, r.reviews, change=r.label)
+            _write_report(args, r.reviews, change=r.label, checks=r.security)
         if args.format != "text":
             _print_machine(args, r.reviews, r.model_dump(), r.label)
         elif not args.quiet:
@@ -558,6 +569,46 @@ def _review_change(args: argparse.Namespace) -> int:
     if failed and (args.quiet or not any(f.review for f in r.files)):
         return 3
     return 1 if r.gate["blocked"] else 0
+
+
+def _security_scan(args: argparse.Namespace) -> int:
+    """--security without files: the whole repository, without a model."""
+    from core import ignore, security_scan
+    root = args.repo or "."
+    if not Path(root).is_dir():
+        print(f"not a folder: {root}", file=sys.stderr)
+        return 2
+    own, skip = Path(root) / config_file.FILENAME, Path(root) / ignore.FILENAME
+    ch = choose(args, own.read_text(encoding="utf-8", errors="replace") if args.config is None and own.is_file() else "")
+    rules = ignore.IgnoreRules(skip.read_text(encoding="utf-8", errors="replace") if skip.is_file() else "", ch.ignore)
+    live = sys.stderr.isatty() and not args.quiet
+
+    def progress(i: int, n: int) -> None:
+        if live and i % 20 == 0:
+            print(f"\r{i} of {n} files", end="", file=sys.stderr)
+    reviews, status = security_scan.scan_repo(root, args.cve or ch.cve, lambda p: "" if security_scan.cve_checker.MANIFEST.search(p) else rules.match(p), progress)
+    if live:
+        print("\r" + " " * 30 + "\r", end="", file=sys.stderr)
+    mute = dismissals.muter(dismissals.read(root))
+    gone = sum(apply_mute(r, mute, safe_read(root, r.filename) or "") for r in reviews) if mute else 0
+    reviews = [x for r in reviews if (x := only_severities(r, ch.severities)[0]).findings]
+    verdict = gate.combine([gate.evaluate(r.findings, ch.threshold, path=r.filename, policy=ch.policy) for r in reviews] or [gate.evaluate([], ch.threshold, policy=ch.policy)])
+    if args.report:
+        _write_report(args, reviews, change=Path(root).resolve().name, checks=status)
+    if args.format != "text":
+        _print_machine(args, reviews, {"reviews": [r.model_dump() for r in reviews], "gate": verdict, "checks": status})
+    elif not args.quiet:
+        record = review_store.make([(r, safe_read(root, r.filename) or "") for r in reviews], label=f"security scan of {Path(root).resolve().name}", mode="security", root=str(Path(root).resolve()))
+        numbers = _numbers(record)
+        for r in reviews:
+            _print(r, "", numbers.get(r.filename))
+        if gone:
+            print(f"{C['dim']}{gone} dismissed finding(s) are not shown.{C['x']}")
+        for name, state in status.items():
+            print(f"{C['dim']}{name}: {state}{C['x']}")
+        _print_verdict(verdict)
+        _offer_chat(record)
+    return 1 if verdict["blocked"] else 0
 
 
 def _index(root: str) -> int:
@@ -639,7 +690,7 @@ def _review_files(args: argparse.Namespace) -> int:
         try:
             review = run_static_review(name, code, ch.slop, _rules_of(ch.custom, path, args.repo, name)) if args.static_only else \
                 run_review(name, code, repo_dir=args.repo, emit=show.emit, options=Options(mode=ch.mode, rules=ch.rules_for(name), slop=ch.slop, feedback=feedback.critic_notes(learned),
-                                                                                              custom=_rules_of(ch.custom, path, args.repo, name)))
+                                                                                              custom=_rules_of(ch.custom, path, args.repo, name), security_only=args.security))
         except LLMError as e:
             show.close()
             print(f"LLM error: {e}", file=sys.stderr)
@@ -648,6 +699,12 @@ def _review_files(args: argparse.Namespace) -> int:
             show.close()
         if not args.static_only and not review.cached:
             remember(ch.mode, review.seconds)
+        if args.security:
+            from core import security_scan
+            review = security_scan.only_security(review)
+            have = {f.line for f in review.findings if f.category == "secret"}
+            review.findings += policy.apply([f for f in security_scan.scan_text(name, code) if f.line not in have or f.category != "secret"], name, code)
+            review.risk, review.summary = policy.overall_risk(review.findings), verify.summarize(review.findings, 0, review.tests)
         homes.add(str(home))
         inside[name] = path.resolve().relative_to(home).as_posix() if path.resolve().is_relative_to(home) else path.name
         if mute := dismissals.muter(dismissals.read(str(home))):
@@ -747,6 +804,9 @@ def _parser() -> argparse.ArgumentParser:
     ap.add_argument("--fix", action="store_true", help="write verified fixes into the reviewed files (a copy of each file is kept)")
     ap.add_argument("--chat", metavar="ID", help="ask about a finished review (\"last\" is the newest): explain a finding, another fix, dismiss it; with a question "
                     "after the id one answer, without it a conversation")
+    ap.add_argument("--security", action="store_true", help="security review: only security findings, plus secrets, packages and the controls of SOC 2, PCI DSS, HIPAA and GDPR; without "
+                    "files or --diff the whole repository, without a model")
+    ap.add_argument("--cve", action="store_true", help="with --security: look the packages up at osv.dev (sends their names and versions, no code)")
     ap.add_argument("--rate", nargs="+", metavar=("ID", "SIGN"), help="say which findings helped, for example: --rate last +1 -3 (after a review on a terminal you are asked)")
     ap.add_argument("--after-merge", metavar="ID", help="compare the files as they are now with the findings of a review: fixed, merged as-is or dismissed")
     ap.add_argument("--rules", action="store_true", help="check the project's own rules (custom_rules and .codereview/rules/) and list them")
@@ -767,7 +827,11 @@ def _mistake(args: argparse.Namespace) -> str:
     change = bool(args.pr or args.diff or args.staged)
     if args.pr and (args.diff or args.staged):
         return "use --pr or --diff, not both"
-    if not args.files and not change:
+    if args.cve and not args.security:
+        return "--cve works with --security"
+    if args.security and (args.fix or args.watch):
+        return "--security does not work with --fix or --watch"
+    if not args.files and not change and not args.security:
         return "Nothing to review. Usage: python cli.py path/to/file.py, or python cli.py --diff"
     if args.comment and not args.pr:
         return "--comment works with --pr"
@@ -813,7 +877,8 @@ def main(argv: list[str] | None = None) -> int:
     if (why := _mistake(args)):
         print(why, file=sys.stderr)
         return 2
-    if not args.static_only and chosen_provider() in PRESETS:
+    whole = args.security and not (args.files or args.pr or args.diff or args.staged)      # needs no model
+    if not args.static_only and not whole and chosen_provider() in PRESETS:
         try:
             if missing := get_provider().configured():
                 raise LLMError(missing)
@@ -823,7 +888,7 @@ def main(argv: list[str] | None = None) -> int:
 
     def run() -> int:
         try:
-            code = _review_change(args) if args.pr or args.diff or args.staged else _review_files(args)
+            code = _review_change(args) if args.pr or args.diff or args.staged else _security_scan(args) if args.security and not args.files else _review_files(args)
         except (ChangeError, config_file.ConfigError) as e:
             print(str(e), file=sys.stderr)
             return 2

@@ -179,6 +179,8 @@ def summary_body(reviews: list[Review], other: list[tuple[str, Finding]], inline
         lines += [f"<details><summary>{len(hidden)} finding(s) hidden by decisions of the team</summary>", "", *hidden[:50], "", "</details>", ""]
     if change and any(f.logic for f in change.files):
         lines += ["<details><summary>What changed in the logic</summary>", "", *[f"- `{f.path}` {x}" for f in change.files for x in f.logic[:8]][:60], "", "</details>", ""]
+    if change and change.security:
+        lines += ["<details><summary>Security scan</summary>", "", *(f"- {k}: {v}" for k, v in change.security.items()), "", "</details>", ""]
     if change and change.impact:
         lines += ["<details><summary>Where the changed code is used</summary>", "", *(f"- {x}" for x in change.impact), "", "</details>", ""]
     if scope == "changed" and outside:
@@ -506,7 +508,8 @@ def run_pr_review(repo: Repository, pr: PullRequest, token: str, fetch: Callable
             change = review_change(cs, mode=cfg.mode or s.review_mode, review_file=one, cancelled=cancelled, threshold=cfg.fail_on or s.gate_severity,
                                    ignore_patterns=cfg.ignore_patterns, rules_for=lambda path: (*cfg.rules_for(path), *remembered), mute=dismissals.both(team_memory.muter(name, fingerprint), dismissals.muter(dismissals.for_change(cs))), checks=cfg.checks,
                                    builtin_checks=dict(cfg.builtin_checks), describe=True, reuse=not full,
-                                   severities=config_file.shown_severities(cfg.severity_threshold), client=client, slop=cfg.slop_detection, policy=cfg.merge_policy, learned=learned, custom=cfg.rules)
+                                   severities=config_file.shown_severities(cfg.severity_threshold), client=client, slop=cfg.slop_detection, policy=cfg.merge_policy, learned=learned, custom=cfg.rules,
+                                   security="scan" if cfg.security_scan else "", cve=cfg.security_cve)
             change.notes += problem
             if change.reused:
                 change.notes.append(f"{change.reused} of {len(change.files)} file(s) are the same as in an earlier review; their results were taken over. "

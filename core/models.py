@@ -167,6 +167,7 @@ class Finding(BaseModel):
     rule_id: str = ""
     cwe: str = ""
     owasp: str = ""
+    controls: list[str] = Field(default_factory=list)    # controls of SOC 2, PCI DSS, HIPAA and GDPR it touches (core/compliance.py, --security)
     quote: str = ""
     # only in reviews of a change (core/pr_reviewer.py)
     diff: str = ""                                       # the change around the finding: lines with "-", "+" or " " in front

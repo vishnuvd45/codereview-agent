@@ -284,6 +284,6 @@ def test_pull_request_settings_come_from_the_base_and_mistakes_are_told(tmp_path
     from types import SimpleNamespace
 
     from app.github_bot import repo_settings
-    assert repo_settings(SimpleNamespace(config_text=GOOD))[0].mode == "deep"
+    assert repo_settings(SimpleNamespace(config_text=GOOD, own_copy="", rule_files=(), before=lambda p: None))[0].mode == "deep"
     cfg, notes = repo_settings(SimpleNamespace(config_text="mode: turbo"))
     assert cfg == config_file.ReviewConfig() and "were not used" in notes[0]

@@ -27,12 +27,13 @@ from app.db import (
     TestResultRow,
 )
 from core.models import Review
+from core.policy import SECURITY
 
 _lock = threading.Lock()   # SQLite allows one writer at a time; serialise writes in this process
 VERIFIED = ("confirmed", "supported")
 SEVERITIES = ("critical", "high", "medium", "low", "info")
 # policy categories that are security weaknesses (core/policy.py); "process" is a review hint, not a weakness
-SECURITY_CATEGORIES = ("sql", "command", "eval", "xss", "path", "deserialize", "secret", "hash", "sensitive")
+SECURITY_CATEGORIES = tuple(sorted(SECURITY))
 
 
 def _write():

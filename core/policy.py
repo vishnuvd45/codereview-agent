@@ -68,6 +68,8 @@ POLICY: dict[str, tuple[str, str, str, str]] = {
     # starting a process WITHOUT a shell (argument list): a review hint, not an injection by itself
     "process": ("CWE-78", "A03:2021 Injection", "info", "low"),
 }
+# kinds of findings that are about security; everything with an OWASP category, and a few that have only a CWE
+SECURITY = {k for k, (_cwe, owasp, _lo, _hi) in POLICY.items() if owasp} - {"process"} | {"cachekey", "redos", "cve", "supplychain", "security"}
 # bandit rules that only ask a human to look (no shell, fixed or partial executable path)
 ADVISORY_RULES = {"bandit:B603", "bandit:B607", "bandit:B606"}
 

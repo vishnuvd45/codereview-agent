@@ -24,13 +24,13 @@ from pathlib import Path
 
 from core.dismissals import fingerprint
 from core.models import Finding, RemovedFinding, Review
+from core.policy import SECURITY
 
 FILENAME = ".codereview/feedback.json"
 LOWER, HIDE, RAISE = (3, 0.75), (5, 0.8), (3, 0.75)      # (ratings of that kind, share of all ratings)
 LEVELS = ("critical", "high", "medium", "low", "info")
 CONFIDENCE = ("low", "medium", "high")
 VERIFIED = ("confirmed", "supported")
-SECURITY = {"sql", "command", "path", "secret", "hash", "sensitive", "xss", "eval", "deserialize", "access", "ssrf", "csrf", "auth", "crypto", "redirect", "security", "cve", "supplychain"}
 MONTH = 30 * 86400
 
 

@@ -12,12 +12,12 @@ import json
 import time
 
 from core.models import Review
+from core.policy import SECURITY
 
 VERSION = "2.0.0"
 TOOL_URI = "https://github.com/vishnuvd45/codereview-agent"
 SEVERITIES = ("critical", "high", "medium", "low", "info")
 VERIFIED = ("confirmed", "supported")
-SECURITY = {"sql", "command", "eval", "xss", "path", "deserialize", "secret", "hash", "sensitive"}
 PERFORMANCE = {"quadratic", "strbuild", "resource"}
 QUALITY = {"complexity", "deadcode", "unused", "typehint", "process"}
 AREAS = ("Security", "Bugs and correctness", "Performance", "Code quality")
@@ -350,7 +350,7 @@ def to_sarif(reports: list[dict]) -> str:
         for f in [x for fs in rep["verified_by_area"].values() for x in fs] + rep["unverified"]:
             rid = f.get("rule_id") or f"ai/{f['category']}"
             if rid not in rules:
-                tags = [t for t in (f["area"].lower(), f.get("cwe"), (f.get("owasp") or "").split(" ")[0]) if t]
+                tags = [t for t in (f["area"].lower(), f.get("cwe"), (f.get("owasp") or "").split(" ")[0], *(f.get("controls") or [])) if t]
                 props = {"tags": tags}
                 if f["area"] == "Security":
                     props["security-severity"] = SECURITY_SEVERITY[f["severity"]]
@@ -366,7 +366,7 @@ def to_sarif(reports: list[dict]) -> str:
                 "partialFingerprints": {"codereviewFindingId": f["id"] or f"{uri}:{f['line']}:{rid}"},
                 "properties": {"severity": f["severity"], "confidence": f["confidence"], "status": f["status"],
                                "verified": f["verified"], "agent": f["agent"], "area": f["area"],
-                               "cwe": f.get("cwe", ""), "owasp": f.get("owasp", ""), "evidence": f.get("evidence", "")},
+                               "cwe": f.get("cwe", ""), "owasp": f.get("owasp", ""), "controls": f.get("controls") or [], "evidence": f.get("evidence", "")},
             }
             if f.get("quote"):
                 res["locations"][0]["physicalLocation"]["region"]["snippet"] = {"text": f["quote"]}

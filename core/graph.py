@@ -87,6 +87,7 @@ class Options:
     use_critic: bool = True
     use_fixes: bool = True   # standard/deep: patch verified findings and validate the patch (core/fixes.py)
     use_static: bool = True  # deterministic tools + code quality agent (benchmark ablation: False)
+    security_only: bool = False  # the security review (core/security_scan.py): of the agents that search, only the security reviewer
     custom: tuple[Rule, ...] = ()  # the project's rules with an id (core/rules_engine.py)
     slop: SlopConfig | None = None  # the slop detector (core/slop.py); None = off, as in the benchmark
     rules: tuple[str, ...] = ()  # the project's own rules in words (.codereview.yml), told to the bug, security and critic agents
@@ -419,6 +420,8 @@ def planner_node(state: State, config: RunnableConfig) -> dict:
     def work():
         rt = _rt(config)
         sp = supervisor.plan(state["code"], state["language"], rt.options.mode, state.get("place", ""))
+        if rt.options.security_only:
+            sp.agents = ["security", "critic", "fix"] + (["planner"] if "planner" in sp.agents else [])
         if not rt.options.use_tests:
             sp.agents = [a for a in sp.agents if a not in ("tests", "judge")]
         if not rt.options.use_critic:

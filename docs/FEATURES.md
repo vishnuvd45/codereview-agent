@@ -74,8 +74,8 @@ slop_detection: {enabled: true, min_severity: medium, ignore_patterns: ["test_*.
 ```
 
 The checks are rules and run in standard and deep mode and with `--static-only`. A model looks as well in deep mode, and in standard mode when the
-rules found two signs or more. Tried on fastapi, httpx, sqlalchemy, pydantic and langgraph (372,000 lines): 196 findings of severity medium, nearly all real
-copies of functions. The benchmark runs without it, so its numbers stay comparable.
+rules found two signs or more. Tried on fastapi, httpx, sqlalchemy, pydantic and langgraph (372,000 lines): 162 findings of severity medium, 129 of them copied
+functions. Only their titles were looked through, not every place; the 27 placeholders in sqlalchemy are mostly hooks that other files fill in, so false alarms. The benchmark runs without it, so its numbers stay comparable.
 
 ## Code index
 

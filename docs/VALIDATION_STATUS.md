@@ -18,7 +18,7 @@ Last updated: 2026-12-22.
 | MCP server | official Python SDK 1.29 as the client over stdio, HTTP and SSE | inside Claude Code or Cursor; with a long review in a real client |
 | DeepSeek-R1 14B tier | choice of the model, request, `<think>` removal, way back to 7B, all on a stub of Ollama | the real model: that it runs on this laptop, its time, and whether its reviews are better. No accuracy gain is claimed |
 | `--fix`, `--watch`, `--quiet`, formats, `.codereview.yml` | tests; the progress line in a Linux terminal | a Windows terminal |
-| Chat, slop detector, merge rules, ratings, history, code index | 160 tests; a whole pull request from the first push to the merge with signed webhooks, real git and the real database; the slop rules on 372,000 lines of five libraries | answers of a real model; the model part of the slop detector; an installed App on github.com |
+| Chat, slop detector, merge rules, ratings, history, code index | 104 tests; a whole pull request from the first push to the merge with signed webhooks, real git and the real database; the slop rules on 372,000 lines of five libraries | answers of a real model; the model part of the slop detector; an installed App on github.com |
 
 ## At a glance
 

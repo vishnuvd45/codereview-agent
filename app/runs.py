@@ -19,6 +19,7 @@ from core import observability as obs
 from core.diff_parser import ChangeContext
 from core.graph import Cancelled, Options, run_review
 from core.llm import LLMError
+from core.rules_engine import Rule
 from core.slop import SlopConfig
 
 log = logging.getLogger(__name__)
@@ -40,6 +41,7 @@ class Run:
     use_tests: bool = True
     slop: SlopConfig | None = NORMAL_SLOP
     feedback: tuple[str, ...] = ()
+    custom: tuple[Rule, ...] = ()
     rules: tuple[str, ...] = ()           # the project's own rules (.codereview.yml)
     events: list[dict] = field(default_factory=list)
     status: str = "queued"  # queued | running | done | error | cancelled
@@ -74,9 +76,9 @@ class RunManager:
     def start(self, filename: str, code: str, repo_dir: str | None = None, mode: str = "standard",
               source: str = "web", change: ChangeContext | None = None, use_tests: bool = True,
               rules: tuple[str, ...] = (), slop: SlopConfig | None = NORMAL_SLOP,
-              feedback: tuple[str, ...] = ()) -> Run:
+              feedback: tuple[str, ...] = (), custom: tuple[Rule, ...] = ()) -> Run:
         run = Run(id=uuid.uuid4().hex[:12], filename=filename, code=code, repo_dir=repo_dir, mode=mode, source=source,
-                  change=change, use_tests=use_tests, rules=rules, slop=slop, feedback=feedback)
+                  change=change, use_tests=use_tests, rules=rules, slop=slop, feedback=feedback, custom=custom)
         if self._local_workers():
             with self.lock:
                 self.runs[run.id] = run
@@ -197,7 +199,7 @@ class RunManager:
         store.set_status(run.id, "running", queue_seconds=queued)
         try:
             review = run_review(run.filename, run.code, repo_dir=run.repo_dir, emit=emit,
-                                cancelled=lambda: self._cancelled(run), options=Options(mode=run.mode, use_tests=run.use_tests, rules=run.rules, slop=run.slop, feedback=run.feedback),
+                                cancelled=lambda: self._cancelled(run), options=Options(mode=run.mode, use_tests=run.use_tests, rules=run.rules, slop=run.slop, feedback=run.feedback, custom=run.custom),
                                 change=run.change)
             review.queue_seconds = queued
             run.review = review.model_dump()

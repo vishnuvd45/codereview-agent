@@ -416,7 +416,7 @@ def repo_settings(cs: ChangeSet) -> tuple[config_file.ReviewConfig, list[str]]:
     """.codereview.yml from the base commit (a pull request cannot loosen the rules it is reviewed by), and what is wrong with
     it. `llm_provider` is not followed: where code is sent is decided by whoever runs the server."""
     try:
-        return config_file.parse(cs.config_text), []
+        return config_file.of_change(config_file.parse(cs.config_text), cs), []
     except config_file.ConfigError as e:
         return config_file.ReviewConfig(), [f"The settings of this repository were not used: {e}"]
 
@@ -431,7 +431,7 @@ def _queue_review(job: FileJob, source: str, cancelled: Callable[[], bool]) -> t
     from app.runs import manager
     s = get_settings()
     run = manager.start(job.path, job.code, job.repo_dir, job.mode, source=source, change=job.change, use_tests=tests_allowed(),
-                        rules=job.rules, slop=job.slop)
+                        rules=job.rules, slop=job.slop, feedback=job.feedback, custom=job.custom)
     end = time.time() + s.pr_review_timeout
     while True:
         status, data = manager.wait(run.id, timeout=min(1.0, max(0.0, end - time.time())))
@@ -485,7 +485,7 @@ def run_pr_review(repo: Repository, pr: PullRequest, token: str, fetch: Callable
 
     def one(job: FileJob, _emit: Callable[[dict], None]) -> Review:
         if job.static_only:
-            return run_static_review(job.path, job.code, job.slop)
+            return run_static_review(job.path, job.code, job.slop, job.custom)
         if job.partial:
             raise RuntimeError("file content not available")
         status, review = review_file(job.path, job.code, job.repo_dir or "", source) if review_file else _queue_review(job, source, cancelled)
@@ -506,7 +506,7 @@ def run_pr_review(repo: Repository, pr: PullRequest, token: str, fetch: Callable
             change = review_change(cs, mode=cfg.mode or s.review_mode, review_file=one, cancelled=cancelled, threshold=cfg.fail_on or s.gate_severity,
                                    ignore_patterns=cfg.ignore_patterns, rules_for=lambda path: (*cfg.rules_for(path), *remembered), mute=dismissals.both(team_memory.muter(name, fingerprint), dismissals.muter(dismissals.for_change(cs))), checks=cfg.checks,
                                    builtin_checks=dict(cfg.builtin_checks), describe=True, reuse=not full,
-                                   severities=config_file.shown_severities(cfg.severity_threshold), client=client, slop=cfg.slop_detection, policy=cfg.merge_policy, learned=learned)
+                                   severities=config_file.shown_severities(cfg.severity_threshold), client=client, slop=cfg.slop_detection, policy=cfg.merge_policy, learned=learned, custom=cfg.rules)
             change.notes += problem
             if change.reused:
                 change.notes.append(f"{change.reused} of {len(change.files)} file(s) are the same as in an earlier review; their results were taken over. "

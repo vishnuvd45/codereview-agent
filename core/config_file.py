@@ -6,6 +6,7 @@
     ignore_patterns: ["*.test.*", "migrations/", "vendor/"]     # like .codereviewignore
     custom_rules:                        # told to the agents; what they report is checked like every other claim
       - All database queries must use parameterized statements
+      - {id: no-print, description: Use logging, pattern: '\\bprint\\(', severity: low}       # a rule with an id: core/rules_engine.py
     path_instructions:                   # what to look for in some files only (patterns as in .gitignore)
       - path: "api/**"
         instructions: Every endpoint must check the user's permission
@@ -23,14 +24,17 @@ away without the user's decision.
 """
 from __future__ import annotations
 
-from collections.abc import Callable
-from dataclasses import dataclass, fields
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass, fields, replace
 from typing import Any
 
 from core.gate import SEVERITIES, THRESHOLDS, MergePolicy
 from core.ignore import IgnoreRules
 from core.pr_checks import BUILT_IN, Check
 from core.providers import NAMES
+from core.rules_engine import Rule, RuleError
+from core.rules_engine import combine as combine_rules
+from core.rules_engine import make as make_rule
 from core.slop import SlopConfig
 
 FILENAME = ".codereview.yml"
@@ -49,7 +53,8 @@ class ReviewConfig:
     severity_threshold: str = ""
     fail_on: str = ""
     ignore_patterns: tuple[str, ...] = ()
-    custom_rules: tuple[str, ...] = ()
+    custom_rules: tuple[str, ...] = ()                     # rules in words without an id: hints for the agents
+    rules: tuple[Rule, ...] = ()                           # rules with an id (core/rules_engine.py), also from .codereview/rules/
     path_instructions: tuple[tuple[str, str], ...] = ()     # (pattern, instructions)
     checks: tuple[Check, ...] = ()
     builtin_checks: tuple[tuple[str, str], ...] = ()        # (name, mode)
@@ -134,6 +139,17 @@ def _group(key: str, value: Any, known: dict[str, Callable[[str, Any], Any]]) ->
     return {k: known[k](f"{key}: {k}", v) for k, v in value.items() if v is not None}
 
 
+def _custom(key: str, value: Any) -> dict[str, tuple]:
+    """Plain texts stay hints for the agents; entries with settings are rules of their own."""
+    if not isinstance(value, list):
+        raise ConfigError(f"{key} must be a list of texts or rules")
+    texts, rules = [x for x in value if not isinstance(x, dict)], [x for x in value if isinstance(x, dict)]
+    try:
+        return {"custom_rules": _texts(MAX_RULES, MAX_RULE_CHARS)(key, texts), "rules": combine_rules([[make_rule(x) for x in rules]])}
+    except RuleError as e:
+        raise ConfigError(str(e)) from e
+
+
 def _yes_no(key: str, value: Any) -> bool:
     if not isinstance(value, bool):
         raise ConfigError(f"{key} must be true or false, not {value!r}")
@@ -163,11 +179,11 @@ def _history(key: str, value: Any) -> dict[str, bool]:
 
 CHECKS: dict[str, Callable[[str, Any], Any]] = {
     "mode": _choice(MODES), "severity_threshold": _choice(SEVERITIES), "fail_on": _choice(THRESHOLDS),
-    "ignore_patterns": _texts(200, 200), "custom_rules": _texts(MAX_RULES, MAX_RULE_CHARS), "llm_provider": _choice(PROVIDERS),
+    "ignore_patterns": _texts(200, 200), "custom_rules": _custom, "llm_provider": _choice(PROVIDERS),
     "path_instructions": _paths, "checks": _own_checks, "builtin_checks": _built_in, "slop_detection": _slop, "merge_policy": _policy,
     "history": _history}
-GROUPS = {"history"}                               # a group whose settings are fields of their own
-assert set(CHECKS) - GROUPS == {f.name for f in fields(ReviewConfig)} - {"weekly_summary", "monthly_report"}   # nosec B101
+GROUPS = {"history", "custom_rules"}                               # a group whose settings are fields of their own
+assert set(CHECKS) - GROUPS == {f.name for f in fields(ReviewConfig)} - {"weekly_summary", "monthly_report", "custom_rules", "rules"}   # nosec B101
 
 
 def parse(text: str, name: str = FILENAME) -> ReviewConfig:
@@ -193,6 +209,29 @@ def parse(text: str, name: str = FILENAME) -> ReviewConfig:
         return ReviewConfig(**read)
     except ConfigError as e:
         raise ConfigError(f"{name}: {e}") from e
+
+
+def with_rule_files(cfg: ReviewConfig, names: Iterable[str], read: Callable[[str], str | None]) -> ReviewConfig:
+    """The settings together with the rules in .codereview/rules/."""
+    from core.rules_engine import load
+    names = list(names)
+    try:
+        return replace(cfg, rules=load(names, read, cfg.rules)) if names else cfg
+    except RuleError as e:
+        raise ConfigError(str(e)) from e
+
+
+def of_folder(cfg: ReviewConfig, root: str) -> ReviewConfig:
+    """`with_rule_files` for a working copy."""
+    from core.change_source import safe_read
+    from core.rules_engine import files_of
+    return with_rule_files(cfg, files_of(root), lambda n: safe_read(root, n))
+
+
+def of_change(cfg: ReviewConfig, cs: Any) -> ReviewConfig:
+    """`with_rule_files` for a change: from your working copy, and for commits and pull requests from the base commit."""
+    from core.dismissals import in_ci
+    return of_folder(cfg, cs.own_copy) if cs.own_copy and not in_ci() else with_rule_files(cfg, cs.rule_files, cs.before)
 
 
 def shown_severities(threshold: str) -> tuple[str, ...]:

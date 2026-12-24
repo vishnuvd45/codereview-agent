@@ -57,6 +57,7 @@ class ChangeSet:
     description: str = ""                          # the text the author wrote for the pull request
     ignore_text: str = ""                          # .codereviewignore as it was before the change
     own_copy: str = ""                             # the working copy on this machine whose .codereview/ folder counts, "" for commits and remote changes
+    rule_files: tuple[str, ...] = ()               # .codereview/rules/*.yml in the base commit
     config_text: str = ""                          # .codereview.yml as it was before the change
     notes: list[str] = field(default_factory=list)
     before: Callable[[str], str | None] = lambda path: None   # content of a path before the change
@@ -199,8 +200,16 @@ def from_git(repo: str = ".", ref: str = "HEAD", staged: bool = False) -> Change
     return ChangeSet(label=label, files=parse_diff(diff), root=root, base=base, head=head, notes=notes, temp=temp,
                      ignore_text=_show(top, f"{base}:{ignore.FILENAME}") or _new_file(top, ignore.FILENAME),
                      config_text=_show(top, f"{base}:.codereview.yml") or _new_file(top, ".codereview.yml"),
-                     own_copy="" if ".." in ref else top,
+                     own_copy="" if ".." in ref else top, rule_files=_rule_files(top, base),
                      before=lambda path: _show(top, f"{base}:{path}"))
+
+
+def _rule_files(repo: str, base: str) -> tuple[str, ...]:
+    try:
+        found = git(repo, "ls-tree", "-r", "--name-only", base, "--", ".codereview/rules")
+    except ChangeError:
+        return ()
+    return tuple(p for p in found.split("\n") if p.endswith((".yml", ".yaml")))
 
 
 def _new_file(top: str, name: str) -> str:
@@ -330,7 +339,7 @@ def from_commits(repo_dir: str, base: str, head: str, label: str, temp: str | No
     diff = git(repo_dir, *DIFF_ARGS, base, head, "--")
     return ChangeSet(label=label, files=parse_diff(diff), root=repo_dir, base=base, head=head, temp=temp,
                      ignore_text=_show(repo_dir, f"{base}:{ignore.FILENAME}") or "",
-                     config_text=_show(repo_dir, f"{base}:.codereview.yml") or "",
+                     config_text=_show(repo_dir, f"{base}:.codereview.yml") or "", rule_files=_rule_files(repo_dir, base),
                      before=lambda path: _show(repo_dir, f"{base}:{path}"), **kw)
 
 

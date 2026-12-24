@@ -36,6 +36,8 @@ from core import (
     repo_index,
     resources,
     routing,
+    rules_agent,
+    rules_engine,
     sandbox,
     slop,
     static,
@@ -66,6 +68,7 @@ from core.models import (
     TestSuite,
 )
 from core.policy import SEV_ORDER
+from core.rules_engine import Rule
 from core.slop import SlopConfig
 
 log = logging.getLogger(__name__)
@@ -84,6 +87,7 @@ class Options:
     use_critic: bool = True
     use_fixes: bool = True   # standard/deep: patch verified findings and validate the patch (core/fixes.py)
     use_static: bool = True  # deterministic tools + code quality agent (benchmark ablation: False)
+    custom: tuple[Rule, ...] = ()  # the project's rules with an id (core/rules_engine.py)
     slop: SlopConfig | None = None  # the slop detector (core/slop.py); None = off, as in the benchmark
     rules: tuple[str, ...] = ()  # the project's own rules in words (.codereview.yml), told to the bug, security and critic agents
     feedback: tuple[str, ...] = ()  # how earlier findings were rated, for the critic (core/feedback.py)
@@ -117,6 +121,7 @@ class State(TypedDict, total=False):
     static_findings: list[Finding]
     static_tools: list[str]
     quality_findings: list[Finding]
+    rule_findings: list[Finding]     # violations of the project's own rules
     slop_findings: list[Finding]     # deterministic ones; what the model part claims goes into `findings`
     tool_status: Annotated[dict, _merge]
     test_source: str
@@ -371,6 +376,41 @@ def slop_node(state: State, config: RunnableConfig) -> dict:
         return {**out, "findings": claims, "_count": f"{len(shown) + len(claims)} finding(s)", "_profile": _sum_stats(stats), **({"errors": errors} if errors else {})}
     out = _run(config, "slop", work)
     out.setdefault("slop_findings", [])
+    return out
+
+
+def rules_node(state: State, config: RunnableConfig) -> dict:
+    """The project's own rules: patterns and limits without a model, rules in words with one (core/rules_engine.py, core/rules_agent.py)."""
+    def work():
+        rt = _rt(config)
+        path, code, mine = state["filename"], state["code"], [r for r in rt.options.custom if r.applies(state["filename"])]
+        if not mine:
+            return {"rule_findings": [], "_status": "skip", "_note": "no rule for this file"}
+        found = rules_engine.check(path, code, mine)
+        words = rules_engine.in_words(path, mine)
+        out: dict = {"_note": f"{len(mine)} rule(s)"}
+        if words:
+            cl, stats, errors = rt.client("rules"), [], []
+
+            def generate(prompt: Callable[[windows.Part], str]) -> list:
+                got, more, bad = _answers(config, "rules", cl, code, windows.in_parts(code, cl, prompt, state.get("change")), prompt, rules_agent.Verdict)
+                stats.extend(more)
+                errors.extend(bad)
+                return [a for _, a in got]
+            try:
+                claims, dropped = rules_agent.ask(path, state["language"], code, words, generate)
+                found = found + claims
+                if dropped:
+                    _log(config, "rules", f"{dropped} claim(s) dropped: no line of the file was quoted", "warn")
+            except Cancelled:
+                raise
+            except Exception as e:                 # what the patterns found stays
+                errors.append(f"rules: {len(words)} rule(s) in words were not checked: {str(e)[:200]}")
+            out.update(_profile=_sum_stats(stats), **({"errors": errors} if errors else {}))
+        _log(config, "rules", " · ".join(f"L{f.line} {f.rule_id[7:]}" for f in found) or "every rule is followed")
+        return {**out, "rule_findings": found, "_count": f"{len(found)} violation{'s' if len(found) != 1 else ''}"}
+    out = _run(config, "rules", work)
+    out.setdefault("rule_findings", [])
     return out
 
 
@@ -754,13 +794,14 @@ def critic_node(state: State, config: RunnableConfig) -> dict:
         final, unproven = verify.settle_unproven(verify.dedupe(policy.apply(final, filename, code)), tests,
                                                  state.get("test_source", ""), code)
         rejected.extend(unproven)
+        final = sorted(final + policy.apply([f.model_copy() for f in state.get("rule_findings", [])], filename, code), key=lambda f: (SEV_ORDER[f.severity], f.line))
         limit = max_comments(code)
         if len(final) > limit:
             _log(config, "critic", f"{len(final) - limit} of {len(final)} findings left out: a file of this length gets at most {limit}", "warn")
         return final[:limit]
 
     def before(final: list[Finding]) -> int:
-        return len(raw) + len(facts) + sum(f.rule_id == "sandbox-test" for f in final)
+        return len(raw) + len(facts) + len(state.get("rule_findings", [])) + sum(f.rule_id == "sandbox-test" for f in final)
 
     def work():
         rt = _rt(config)
@@ -823,7 +864,7 @@ def critic_node(state: State, config: RunnableConfig) -> dict:
     # a failing test that proves a bug nobody reported is a finding of its own, so it belongs to the "before" side too:
     # the final number can never be higher than the raw one
     total_raw = before(kept)
-    from_tests = total_raw - len(raw) - len(facts)
+    from_tests = total_raw - len(raw) - len(facts) - len(state.get("rule_findings", []))
     counts = {
         "static": len(facts), "ai_raw": len(raw), "from_tests": from_tests, "total_raw": total_raw,
         "rejected_by_verifier": len(rejected), "removed_by_critic": len(removed), "restored": len(restored),
@@ -861,7 +902,7 @@ def fix_node(state: State, config: RunnableConfig) -> dict:
             return {"_status": "skip", "_note": "not run in this mode"}
         s = get_settings()
         change = state.get("change")               # a review of a change does not spend fix time on code it did not touch
-        wanted = [f for f in review.findings if f.category != "slop" and (change is None or change.in_scope(f.line, f.end_line))]
+        wanted = [f for f in review.findings if f.category != "slop" and not f.rule_id.startswith("custom:") and (change is None or change.in_scope(f.line, f.end_line))]
         todo = fixes.candidates(wanted, review.tests, s.fix_max_findings, state["code"], state["filename"],
                                 state["language"], state.get("repo_dir"))
         if not todo:
@@ -907,6 +948,7 @@ def build_graph() -> CompiledStateGraph:
     g.add_node("critic", critic_node)
     g.add_node("quality", quality_node)
     g.add_node("slop", slop_node)
+    g.add_node("rules", rules_node)
     g.add_node("fix", fix_node)
     g.add_edge(START, "retrieve")
     g.add_edge("retrieve", "planner")
@@ -916,7 +958,8 @@ def build_graph() -> CompiledStateGraph:
         g.add_edge("planner", branch)
     g.add_edge("test_writer", "sandbox")
     g.add_edge("planner", "slop")
-    g.add_edge(["bug", "security", "performance", "slop", "sandbox", "static", "quality"], "critic")
+    g.add_edge("planner", "rules")
+    g.add_edge(["bug", "security", "performance", "slop", "rules", "sandbox", "static", "quality"], "critic")
     g.add_edge("critic", "fix")
     g.add_edge("fix", END)
     return g.compile()
@@ -1062,7 +1105,7 @@ def phases_of(profile: dict, timings: dict, loaded_at_start: list | None, models
             **{f"{n}_s": round((timings.get(n) or 0) / 1000, 1) for n in TOOL_NODES}}
 
 
-def run_static_review(filename: str, code: str, slop_config: SlopConfig | None = None) -> Review:
+def run_static_review(filename: str, code: str, slop_config: SlopConfig | None = None, custom: Sequence[Rule] = ()) -> Review:
     """Deterministic review without any model: static tools + code quality + severity policy, and the slop checks when asked for.
     Used by CI quality gates (`cli.py --static-only`) where no model server is available."""
     code = code.replace("\r\n", "\n").rstrip() + "\n"
@@ -1072,6 +1115,9 @@ def run_static_review(filename: str, code: str, slop_config: SlopConfig | None =
     qfound, qstatus = quality.analyze(code, language)
     if slop_config is not None and slop_config.applies(filename):
         qfound = qfound + [f for f in slop.structural(filename, code, language) if slop_config.shown(f.severity)]
+    qfound = qfound + rules_engine.check(filename, code, custom)
+    if words := rules_engine.in_words(filename, custom):
+        qstatus["rules in words"] = f"not run ({len(words)} need a model)"
     findings = policy.apply(found + qfound, filename, code)
     return Review(filename=filename, language=language, risk=policy.overall_risk(findings),
                   summary=verify.summarize(findings, 0, []), findings=findings, raw_count=len(findings),

@@ -87,6 +87,9 @@ def apply(findings: list[Finding], filename: str, code: str) -> list[Finding]:
     from core.verify import category  # local import: verify imports models only
     lines = code.split("\n")
     for f in findings:
+        if f.rule_id.startswith("custom:"):        # severity and category are the team's own
+            f.id = finding_id(filename, f)
+            continue
         f.category = "process" if f.rule_id in ADVISORY_RULES else category(f)
         cwe, owasp, low, high = POLICY.get(f.category, ("", "", "info", "critical"))
         if f.category == "hash" and re.search(r"(?i)passw", "\n".join(lines[f.line - 1:f.end_line]) + f.message):

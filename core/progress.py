@@ -14,7 +14,7 @@ from typing import TextIO
 
 from app.config import get_settings
 
-STEPS = ("retrieve", "planner", "static", "quality", "bug", "security", "performance", "slop", "test_writer", "sandbox", "critic", "fix")
+STEPS = ("retrieve", "planner", "static", "quality", "bug", "security", "performance", "slop", "rules", "test_writer", "sandbox", "critic", "fix")
 NAMES = {"retrieve": "context", "bug": "bug hunter", "test_writer": "test writer", "sandbox": "tests", "fix": "fixes"}
 
 

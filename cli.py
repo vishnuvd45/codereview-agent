@@ -35,7 +35,7 @@ import re
 import sys
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from app.config import chosen_provider, get_settings
@@ -51,6 +51,8 @@ from core.progress import Progress, remember
 from core.providers import NAMES, PRESETS, get_provider, presets
 from core.providers.openai_provider import list_models
 from core.report import money
+from core.rules_engine import Rule
+from core.rules_engine import describe as describe_rules
 from core.slop import SlopConfig
 
 COLOURS = {"critical": "\033[91m", "high": "\033[93m", "medium": "\033[94m", "low": "\033[90m", "info": "\033[90m",
@@ -82,6 +84,7 @@ class Choices:
     checks: tuple[Check, ...] = ()
     builtin_checks: dict[str, str] = field(default_factory=dict)
     slop: SlopConfig = SlopConfig()
+    custom: tuple[Rule, ...] = ()
     policy: gate.MergePolicy | None = None
     notes: list[str] = field(default_factory=list)
 
@@ -266,9 +269,9 @@ def _print_models(provider: str) -> int:
     return 0
 
 
-def choose(args: argparse.Namespace, repo_config: str) -> Choices:
+def choose(args: argparse.Namespace, repo_config: str, more: Callable[[config_file.ReviewConfig], config_file.ReviewConfig] = lambda c: c) -> Choices:
     """Command line first, then the config file, then the settings. `repo_config`: the text of the repository's own
-    .codereview.yml, used when --config names no other file."""
+    .codereview.yml, used when --config names no other file. `more` adds the rules of .codereview/rules/."""
     named = args.config is not None
     if named:
         try:
@@ -277,9 +280,9 @@ def choose(args: argparse.Namespace, repo_config: str) -> Choices:
             raise config_file.ConfigError(f"cannot read {args.config}: {e}") from e
     else:
         text = repo_config
-    cfg = config_file.parse(text, args.config or config_file.FILENAME)
+    cfg = more(config_file.parse(text, args.config or config_file.FILENAME))
     out = Choices(mode=args.mode or cfg.mode or "standard", ignore=cfg.ignore_patterns, rules_for=cfg.rules_for, checks=cfg.checks,
-                  builtin_checks=dict(cfg.builtin_checks), slop=cfg.slop_detection, policy=None if args.fail_on else cfg.merge_policy,
+                  builtin_checks=dict(cfg.builtin_checks), slop=cfg.slop_detection, custom=cfg.rules, policy=None if args.fail_on else cfg.merge_policy,
                   severities=args.severity or config_file.shown_severities(cfg.severity_threshold))
     if cfg.llm_provider:
         if named or cfg.llm_provider == "ollama":
@@ -518,13 +521,13 @@ def _change_source(args: argparse.Namespace) -> ChangeSet:
 
 def _review_change(args: argparse.Namespace) -> int:
     with _change_source(args) as cs:
-        ch = choose(args, cs.config_text)
+        ch = choose(args, cs.config_text, lambda c: config_file.of_change(c, cs))
         show = _Watcher(args, ch.mode)
         try:
             r = review_change(cs, mode=ch.mode, static_only=args.static_only, emit=show.emit, threshold=ch.threshold, ignore_patterns=ch.ignore,
                               rules_for=ch.rules_for, severities=ch.severities, checks=ch.checks, describe=args.describe or args.comment,
                               builtin_checks={**({} if cs.url else {"tests": "off"}), **ch.builtin_checks},
-                              slop=ch.slop, policy=ch.policy, learned=feedback.learn(feedback.read(cs.own_copy)) if cs.own_copy else None, mute=dismissals.muter(dismissals.for_change(cs)), index_store=str(indexer.store_of(cs.root)) if cs.root and not cs.temp and not cs.url else None)
+                              custom=ch.custom, slop=ch.slop, policy=ch.policy, learned=feedback.learn(feedback.read(cs.own_copy)) if cs.own_copy else None, mute=dismissals.muter(dismissals.for_change(cs)), index_store=str(indexer.store_of(cs.root)) if cs.root and not cs.temp and not cs.url else None)
         finally:
             show.close()
         r.notes += ch.notes
@@ -567,6 +570,25 @@ def _index(root: str) -> int:
     return 0
 
 
+def _rules_of(rules: tuple[Rule, ...], path: Path, repo: str | None, name: str) -> tuple[Rule, ...]:
+    """The rules whose scope has this file. Scopes are written for paths inside the repository, so a file given by another path is looked up there."""
+    home = _home_of(path, repo)
+    inside = path.resolve().relative_to(home).as_posix() if path.resolve().is_relative_to(home) else name
+    return tuple(replace(r, scope=(), exclude=()) for r in rules if r.applies(inside))
+
+
+def _rules(root: str) -> int:
+    """--rules: checks the project's rules and lists them."""
+    file = Path(root) / config_file.FILENAME
+    try:
+        cfg = config_file.of_folder(config_file.parse(file.read_text(encoding="utf-8") if file.is_file() else ""), root)
+    except (config_file.ConfigError, OSError) as e:
+        print(str(e), file=sys.stderr)
+        return 2
+    print(describe_rules(cfg.rules))
+    return 0
+
+
 def _files_to_review(args: argparse.Namespace) -> list[Path] | None:
     """The files that can be reviewed; None when that is an error (already explained)."""
     paths = [Path(f) for f in args.files]
@@ -598,7 +620,7 @@ def _review_files(args: argparse.Namespace) -> int:
     if paths is None:
         return 2
     own = Path(args.repo or ".") / config_file.FILENAME
-    ch = choose(args, own.read_text(encoding="utf-8", errors="replace") if args.config is None and own.is_file() else "")
+    ch = choose(args, own.read_text(encoding="utf-8", errors="replace") if args.config is None and own.is_file() else "", lambda c: config_file.of_folder(c, args.repo or "."))
     for note in ch.notes:
         print(f"Note: {note}", file=sys.stderr)
     if args.repo and get_settings().code_index:
@@ -615,8 +637,9 @@ def _review_files(args: argparse.Namespace) -> int:
         home = _home_of(path, args.repo)
         learned = feedback.learn(feedback.read(str(home)))
         try:
-            review = run_static_review(name, code, ch.slop) if args.static_only else \
-                run_review(name, code, repo_dir=args.repo, emit=show.emit, options=Options(mode=ch.mode, rules=ch.rules_for(name), slop=ch.slop, feedback=feedback.critic_notes(learned)))
+            review = run_static_review(name, code, ch.slop, _rules_of(ch.custom, path, args.repo, name)) if args.static_only else \
+                run_review(name, code, repo_dir=args.repo, emit=show.emit, options=Options(mode=ch.mode, rules=ch.rules_for(name), slop=ch.slop, feedback=feedback.critic_notes(learned),
+                                                                                              custom=_rules_of(ch.custom, path, args.repo, name)))
         except LLMError as e:
             show.close()
             print(f"LLM error: {e}", file=sys.stderr)
@@ -726,6 +749,7 @@ def _parser() -> argparse.ArgumentParser:
                     "after the id one answer, without it a conversation")
     ap.add_argument("--rate", nargs="+", metavar=("ID", "SIGN"), help="say which findings helped, for example: --rate last +1 -3 (after a review on a terminal you are asked)")
     ap.add_argument("--after-merge", metavar="ID", help="compare the files as they are now with the findings of a review: fixed, merged as-is or dismissed")
+    ap.add_argument("--rules", action="store_true", help="check the project's own rules (custom_rules and .codereview/rules/) and list them")
     ap.add_argument("--stats", action="store_true", help="fix rate and false positive rate of the repository (--repo, default: this folder)")
     ap.add_argument("--index", action="store_true", help="build the code index of --repo (default: this folder) again and stop; reviews keep it up to date by themselves")
     ap.add_argument("--describe", action="store_true", help="with --diff or --pr: also say what the change does, file by file")
@@ -780,6 +804,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.after_merge:
         return _after_merge(args.after_merge)
+    if args.rules:
+        return _rules(args.repo or ".")
     if args.stats:
         return _stats(args.repo or ".")
     if args.index:

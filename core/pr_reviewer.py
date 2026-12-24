@@ -47,6 +47,7 @@ from core.code_utils import REVIEWABLE, language_of
 from core.diff_parser import ChangeContext, FileChange, numbered_hunks, removed_lines
 from core.graph import Cancelled, Options, run_review, run_static_review
 from core.models import Finding, RemovedFinding, Review
+from core.rules_engine import Rule
 from core.slop import SlopConfig
 
 log = logging.getLogger(__name__)
@@ -110,6 +111,7 @@ class FileJob(BaseModel):
     change: ChangeContext | None = None
     mode: str = "standard"
     static_only: bool = False
+    custom: tuple[Rule, ...] = ()                  # the project's rules with an id
     slop: SlopConfig | None = None                 # the slop detector, None = off
     rules: tuple[str, ...] = ()                    # the project's own rules (.codereview.yml)
     feedback: tuple[str, ...] = ()                 # how earlier findings were rated, for the critic
@@ -122,9 +124,9 @@ ReviewFile = Callable[[FileJob, Emit], Review]
 def review_here(job: FileJob, emit: Emit, cancelled: Callable[[], bool] | None = None) -> Review:
     """Runs the pipeline for one file in this process."""
     if job.static_only:
-        return run_static_review(job.path, job.code, job.slop)
+        return run_static_review(job.path, job.code, job.slop, job.custom)
     # half a file cannot be linted, tested or patched: the tools would report the missing half
-    options = Options(mode=job.mode, rules=job.rules, slop=job.slop, feedback=job.feedback)
+    options = Options(mode=job.mode, rules=job.rules, slop=job.slop, feedback=job.feedback, custom=job.custom)
     if job.partial:
         options.use_static = options.use_tests = options.use_fixes = options.use_rag = False
     return run_review(job.path, job.code, repo_dir=job.repo_dir, emit=emit, cancelled=cancelled, options=options, change=job.change)
@@ -367,7 +369,7 @@ def _reuse_key(job: FileJob, uses: set[str], cs: ChangeSet) -> str:
     """Same file, same change to it, same content of the files it uses, same rules, models and tools: the review is still valid.
     Other files of the repository may differ, so a push to a large pull request only costs what it touched."""
     parts = cache.review_identity(job.path, job.code, job.mode, routing.routing_table(job.mode, routing.risk_of(job.code)), None,
-                                  {"static": job.static_only, "partial": job.partial, "rules": list(job.rules), "slop": repr(job.slop), "feedback": list(job.feedback)})
+                                  {"static": job.static_only, "partial": job.partial, "rules": list(job.rules), "slop": repr(job.slop), "feedback": list(job.feedback), "custom": repr(job.custom)})
     near = {p: cache.key(cs.read(p) or "") for p in sorted(uses)}
     return cache.key(json.dumps({**parts, "uses": near, "change": job.change.digest() if job.change else ""}, sort_keys=True, default=str))
 
@@ -385,7 +387,7 @@ def review_change(cs: ChangeSet, *, mode: str = "standard", static_only: bool = 
                   builtin_checks: dict[str, str] | None = None, describe: bool = False, reuse: bool = False,
                   client: Callable[[], Any] | None = None, mute: Callable[[str, Finding, str], str] | None = None,
                   index_store: str | None = None, slop: SlopConfig | None = None, policy: gate.MergePolicy | None = None,
-                  learned: feedback.Learned | None = None) -> ChangeReview:
+                  learned: feedback.Learned | None = None, custom: Sequence[Rule] = ()) -> ChangeReview:
     """Reviews every changed file and the effects between files.
 
     `review_file`: how one file is reviewed (default: here; the GitHub App uses the job queue). `max_files`: files that get
@@ -396,7 +398,7 @@ def review_change(cs: ChangeSet, *, mode: str = "standard", static_only: bool = 
     as in an earlier review. `client`: the model for the summary and the checks in words (default: the critic's model).
     `mute`: (path, finding, its code line) -> why a finding is not to be shown, "" when it is. `index_store`: folder of the code
     index of a working copy (core/indexer.py); without it the index is only in memory. `policy`: what blocks, instead of the
-    threshold. `learned`: ratings of earlier findings."""
+    threshold. `learned`: ratings of earlier findings. `custom`: the project's rules with an id (core/rules_engine.py)."""
     s = get_settings()
     start = time.perf_counter()
     emit = emit or (lambda e: None)
@@ -443,7 +445,7 @@ def review_change(cs: ChangeSet, *, mode: str = "standard", static_only: bool = 
         if meaning:
             res.change_kind, res.logic = meaning.kind, [f"{e.where}: {e.text}" for e in meaning.events[:12]]
         same_program = res.change_kind == "cosmetic"
-        jobs.append((res, FileJob(path=c.path, code=code, repo_dir=cs.root, mode=mode, static_only=static_only or same_program, partial=partial, slop=slop if slop and slop.applies(c.path) else None, feedback=told, rules=tuple(rules_for(c.path) if rules_for else rules),
+        jobs.append((res, FileJob(path=c.path, code=code, repo_dir=cs.root, mode=mode, static_only=static_only or same_program, partial=partial, slop=slop if slop and slop.applies(c.path) else None, feedback=told, custom=tuple(r for r in custom if r.applies(c.path)), rules=tuple(rules_for(c.path) if rules_for else rules),
                                   change=context_for(c, code, elsewhere[:1200], whole_file, meaning.summary() if meaning else ""))))
         depends[c.path] = uses
         if partial:

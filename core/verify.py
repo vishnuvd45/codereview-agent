@@ -86,6 +86,8 @@ OWN_KINDS = {name for name, _ in AGENT_CATEGORIES} - {"swallow"}
 
 def category(f: Finding) -> str:
     """What a finding is about. Tools and rules have fixed texts; a model's title says more than its message."""
+    if f.rule_id.startswith("custom:"):
+        return f.category
     if f.rule_id.startswith("slop:") or f.agent == "Slop detector":
         return "slop"
     if f.agent.startswith(("Static:", "Quality:")) or f.rule_id:

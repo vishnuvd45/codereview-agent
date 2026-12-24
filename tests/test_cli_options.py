@@ -170,7 +170,7 @@ def test_progress_line(monkeypatch, tmp_path):
     p = progress.Progress("standard", out=out, live=True)
     p.emit({"type": "node", "node": "bug", "status": "start"})
     p.emit({"type": "node", "node": "static", "status": "done"})
-    assert "bug hunter" in p.line() and "9%" in p.line() and "left" not in p.line()          # no earlier run: no estimate
+    assert "bug hunter" in p.line() and "8%" in p.line() and "left" not in p.line()          # no earlier run: no estimate
     p.close()
     assert out.getvalue().endswith("\r") and p.line()
     progress.remember("standard", 100)

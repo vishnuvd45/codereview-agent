@@ -14,6 +14,7 @@ const NODES = [
   { id: "bug", name: "Bug hunter", meta: "logic errors, crashes, edge cases", role: "specialist", indent: true },
   { id: "security", name: "Security", meta: "secrets, injection, auth", role: "specialist", indent: true },
   { id: "performance", name: "Performance", meta: "wasted work at real sizes", role: "specialist", indent: true },
+  { id: "slop", name: "Slop detector", meta: "code that says or does nothing", role: "specialist", indent: true },
   { id: "tests", name: "Test writer", meta: "writes tests for intended behaviour", role: "tests", indent: true },
   { id: "sandbox", name: "Sandbox runner", meta: "runs the tests in isolation", indent: true },
   { id: "critic", name: "Critic", meta: "verifies, merges, removes noise", role: "critic" },

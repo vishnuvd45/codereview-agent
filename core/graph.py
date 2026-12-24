@@ -37,6 +37,7 @@ from core import (
     resources,
     routing,
     sandbox,
+    slop,
     static,
     supervisor,
     testcheck,
@@ -65,6 +66,7 @@ from core.models import (
     TestSuite,
 )
 from core.policy import SEV_ORDER
+from core.slop import SlopConfig
 
 log = logging.getLogger(__name__)
 Emit = Callable[[dict], None]
@@ -82,6 +84,7 @@ class Options:
     use_critic: bool = True
     use_fixes: bool = True   # standard/deep: patch verified findings and validate the patch (core/fixes.py)
     use_static: bool = True  # deterministic tools + code quality agent (benchmark ablation: False)
+    slop: SlopConfig | None = None  # the slop detector (core/slop.py); None = off, as in the benchmark
     rules: tuple[str, ...] = ()  # the project's own rules in words (.codereview.yml), told to the bug, security and critic agents
     use_verifier: bool = True  # evidence checks, restore and protect (benchmark ablation: False = raw AI findings)
 
@@ -113,6 +116,7 @@ class State(TypedDict, total=False):
     static_findings: list[Finding]
     static_tools: list[str]
     quality_findings: list[Finding]
+    slop_findings: list[Finding]     # deterministic ones; what the model part claims goes into `findings`
     tool_status: Annotated[dict, _merge]
     test_source: str
     tests: list[TestResult]
@@ -336,6 +340,36 @@ def quality_node(state: State, config: RunnableConfig) -> dict:
                 "_status": "done" if ran else "skip"}
     out = _run(config, "quality", work)
     out.setdefault("quality_findings", [])
+    return out
+
+
+def slop_node(state: State, config: RunnableConfig) -> dict:
+    """Slop detector: code that says or does nothing (core/slop.py). Deterministic checks always; a model only in deep mode or
+    when the checks found enough signs."""
+    def work():
+        rt = _rt(config)
+        cfg = rt.options.slop
+        if cfg is None or "slop" not in state.get("selected", []) or not cfg.applies(state["filename"]):
+            return {"slop_findings": [], "_status": "skip", "_note": "off for this file"}
+        code = state["code"]
+        signs = slop.structural(state["filename"], code, state["language"])
+        shown = [f for f in signs if cfg.shown(f.severity)]
+        _log(config, "slop", " · ".join(f"L{f.line} {f.title}" for f in signs) or "no signs")
+        out: dict = {"slop_findings": shown, "_count": f"{len(shown)} finding{'s' if len(shown) != 1 else ''}"}
+        if rt.options.mode != "deep" and len(signs) < slop.SIGNS_FOR_MODEL:
+            return {**out, "_note": "checks without a model"}
+        cl = rt.client("slop")
+
+        def prompt(part: windows.Part) -> str:
+            return slop.prompt(state["filename"], state["language"], code, signs, part)
+        got, stats, errors = _answers(config, "slop", cl, code, windows.in_parts(code, cl, prompt, state.get("change")), prompt, SpecialistResult)
+        claims = clean_findings([f for _, res in got for f in res.findings], code, agent=slop.MODEL_AGENT)
+        for f in claims:
+            f.severity = "medium" if f.severity in ("critical", "high", "medium") else "low"
+        claims = [f for f in claims if cfg.shown(f.severity) and verify._covered(f, signs) is None]
+        return {**out, "findings": claims, "_count": f"{len(shown) + len(claims)} finding(s)", "_profile": _sum_stats(stats), **({"errors": errors} if errors else {})}
+    out = _run(config, "slop", work)
+    out.setdefault("slop_findings", [])
     return out
 
 
@@ -690,7 +724,7 @@ def _apply_verdicts(res: CriticResult, judged: list[Finding], facts: list[Findin
 
 def critic_node(state: State, config: RunnableConfig) -> dict:
     raw = state.get("findings", [])
-    facts = state.get("static_findings", []) + state.get("quality_findings", [])
+    facts = state.get("static_findings", []) + state.get("quality_findings", []) + state.get("slop_findings", [])
     tests = state.get("tests", [])
     code, filename = state["code"], state["filename"]
     rejected: list[RemovedFinding] = []
@@ -826,7 +860,7 @@ def fix_node(state: State, config: RunnableConfig) -> dict:
             return {"_status": "skip", "_note": "not run in this mode"}
         s = get_settings()
         change = state.get("change")               # a review of a change does not spend fix time on code it did not touch
-        wanted = [f for f in review.findings if change is None or change.in_scope(f.line, f.end_line)]
+        wanted = [f for f in review.findings if f.category != "slop" and (change is None or change.in_scope(f.line, f.end_line))]
         todo = fixes.candidates(wanted, review.tests, s.fix_max_findings, state["code"], state["filename"],
                                 state["language"], state.get("repo_dir"))
         if not todo:
@@ -871,6 +905,7 @@ def build_graph() -> CompiledStateGraph:
     g.add_node("sandbox", sandbox_node)
     g.add_node("critic", critic_node)
     g.add_node("quality", quality_node)
+    g.add_node("slop", slop_node)
     g.add_node("fix", fix_node)
     g.add_edge(START, "retrieve")
     g.add_edge("retrieve", "planner")
@@ -879,7 +914,8 @@ def build_graph() -> CompiledStateGraph:
     for branch in ("bug", "security", "performance", "test_writer"):
         g.add_edge("planner", branch)
     g.add_edge("test_writer", "sandbox")
-    g.add_edge(["bug", "security", "performance", "sandbox", "static", "quality"], "critic")
+    g.add_edge("planner", "slop")
+    g.add_edge(["bug", "security", "performance", "slop", "sandbox", "static", "quality"], "critic")
     g.add_edge("critic", "fix")
     g.add_edge("fix", END)
     return g.compile()
@@ -1025,14 +1061,16 @@ def phases_of(profile: dict, timings: dict, loaded_at_start: list | None, models
             **{f"{n}_s": round((timings.get(n) or 0) / 1000, 1) for n in TOOL_NODES}}
 
 
-def run_static_review(filename: str, code: str) -> Review:
-    """Deterministic review without any model: static tools + code quality + severity policy.
+def run_static_review(filename: str, code: str, slop_config: SlopConfig | None = None) -> Review:
+    """Deterministic review without any model: static tools + code quality + severity policy, and the slop checks when asked for.
     Used by CI quality gates (`cli.py --static-only`) where no model server is available."""
     code = code.replace("\r\n", "\n").rstrip() + "\n"
     start = time.perf_counter()
     language = language_of(filename)
     found, used, status = static.analyze_with_status(filename, language, code)
     qfound, qstatus = quality.analyze(code, language)
+    if slop_config is not None and slop_config.applies(filename):
+        qfound = qfound + [f for f in slop.structural(filename, code, language) if slop_config.shown(f.severity)]
     findings = policy.apply(found + qfound, filename, code)
     return Review(filename=filename, language=language, risk=policy.overall_risk(findings),
                   summary=verify.summarize(findings, 0, []), findings=findings, raw_count=len(findings),

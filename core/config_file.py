@@ -12,6 +12,7 @@
     checks:                              # for a whole pull request, in words; mode: error blocks, warning only shows
       - {name: Changelog, instructions: "A new option must be described in CHANGELOG.md", mode: warning}
     builtin_checks: {title: warning, description: warning, tests: warning, size: off}
+    slop_detection: {enabled: true, min_severity: medium, ignore_patterns: ["test_*.py"]}      # code that says or does nothing
     llm_provider: ollama                 # hosted providers count only in a file named with --config
 
 The file may come from somebody else's repository. So a mistake in it is an error with a clear message, custom rules are data for
@@ -28,6 +29,7 @@ from core.gate import SEVERITIES, THRESHOLDS
 from core.ignore import IgnoreRules
 from core.pr_checks import BUILT_IN, Check
 from core.providers import NAMES
+from core.slop import SlopConfig
 
 FILENAME = ".codereview.yml"
 MODES = ("fast", "standard", "deep")
@@ -49,6 +51,7 @@ class ReviewConfig:
     path_instructions: tuple[tuple[str, str], ...] = ()     # (pattern, instructions)
     checks: tuple[Check, ...] = ()
     builtin_checks: tuple[tuple[str, str], ...] = ()        # (name, mode)
+    slop_detection: SlopConfig = SlopConfig()
     llm_provider: str = ""
 
     def rules_for(self, path: str) -> tuple[str, ...]:
@@ -117,10 +120,31 @@ def _built_in(key: str, value: Any) -> tuple[tuple[str, str], ...]:
     return tuple((k, _mode(f"{key}: {k}", v)) for k, v in value.items())
 
 
+def _group(key: str, value: Any, known: dict[str, Callable[[str, Any], Any]]) -> dict[str, Any]:
+    """A setting that is a group of settings."""
+    if not isinstance(value, dict):
+        raise ConfigError(f"{key} must hold settings such as `{next(iter(known))}: ...`")
+    if unknown := sorted(str(k) for k in value if k not in known):
+        raise ConfigError(f"{key}: unknown {', '.join(unknown)} (known: {', '.join(known)})")
+    return {k: known[k](f"{key}: {k}", v) for k, v in value.items() if v is not None}
+
+
+def _yes_no(key: str, value: Any) -> bool:
+    if not isinstance(value, bool):
+        raise ConfigError(f"{key} must be true or false, not {value!r}")
+    return value
+
+
+def _slop(key: str, value: Any) -> SlopConfig:
+    if isinstance(value, bool):
+        return SlopConfig(enabled=value)
+    return SlopConfig(**_group(key, value, {"enabled": _yes_no, "min_severity": _choice(("medium", "low", "info")), "ignore_patterns": _texts(200, 200)}))
+
+
 CHECKS: dict[str, Callable[[str, Any], Any]] = {
     "mode": _choice(MODES), "severity_threshold": _choice(SEVERITIES), "fail_on": _choice(THRESHOLDS),
     "ignore_patterns": _texts(200, 200), "custom_rules": _texts(MAX_RULES, MAX_RULE_CHARS), "llm_provider": _choice(PROVIDERS),
-    "path_instructions": _paths, "checks": _own_checks, "builtin_checks": _built_in}
+    "path_instructions": _paths, "checks": _own_checks, "builtin_checks": _built_in, "slop_detection": _slop}
 assert set(CHECKS) == {f.name for f in fields(ReviewConfig)}   # nosec B101
 
 

@@ -86,6 +86,8 @@ OWN_KINDS = {name for name, _ in AGENT_CATEGORIES} - {"swallow"}
 
 def category(f: Finding) -> str:
     """What a finding is about. Tools and rules have fixed texts; a model's title says more than its message."""
+    if f.rule_id.startswith("slop:") or f.agent == "Slop detector":
+        return "slop"
     if f.agent.startswith(("Static:", "Quality:")) or f.rule_id:
         text = f"{f.title} {f.message}".lower()
         return next((name for name, pattern in CATEGORIES if re.search(pattern, text)), "other")
@@ -454,7 +456,7 @@ def not_reported(kept: list[Finding], raw: list[Finding], facts: list[Finding], 
     return added
 
 
-NIT_KINDS = {"typehint", "unused", "complexity", "deadcode", "strbuild"}
+NIT_KINDS = {"slop", "typehint", "unused", "complexity", "deadcode", "strbuild"}
 
 
 def may_remove(f: Finding, others: list[Finding], proof: str, code: str) -> str:

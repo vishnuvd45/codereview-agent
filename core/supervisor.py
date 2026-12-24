@@ -115,6 +115,8 @@ def plan(code: str, language: str, mode: str = "standard", place: str = "") -> P
             p.reasons["tests"] = f"{language} tests can run in the {sandbox.mode_for(language)} sandbox"
         else:
             p.reasons["tests"] = "skipped: " + sandbox.why_off(language)
+        p.agents.append("slop")
+        p.reasons["slop"] = "checks for code that says or does nothing; a model looks too " + ("in deep mode" if mode == "deep" else "when the checks find several signs")
         p.agents.append("critic")
         p.agents.append("fix")
         p.reasons["fix"] = ("verified findings get a minimal patch, checked in an isolated copy "

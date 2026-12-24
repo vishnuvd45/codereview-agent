@@ -27,7 +27,7 @@ def test_full_pipeline(fake):
     # every node reported, in a sensible order
     done = [e["node"] for e in events if e["type"] == "node" and e["status"] != "start"]
     assert done[0] == "retrieve" and done[-2:] == ["critic", "fix"]
-    assert set(done) == {"retrieve", "static", "quality", "planner", "bug", "security", "performance", "tests",
+    assert set(done) == {"retrieve", "static", "quality", "planner", "bug", "security", "performance", "slop", "tests",
                          "sandbox", "critic", "fix"}
     assert set(review.timings) >= {"planner", "critic"}
 

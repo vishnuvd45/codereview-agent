@@ -226,8 +226,8 @@ $("#fcList").addEventListener("click", async (e) => {
 });
 
 /* ---------------- agents ---------------- */
-const STAGES = [["retrieve", "static", "quality"], ["planner"], ["bug", "security", "performance", "tests", "sandbox"], ["critic"], ["fix"]];
-const LABEL = { retrieve: "Context", static: "Static analysis", quality: "Code quality", planner: "Supervisor", bug: "Bug hunter", security: "Security", performance: "Performance", tests: "Test writer", sandbox: "Sandbox + judge", critic: "Critic + verifier", fix: "Fix + regression" };
+const STAGES = [["retrieve", "static", "quality"], ["planner"], ["bug", "security", "performance", "slop", "tests", "sandbox"], ["critic"], ["fix"]];
+const LABEL = { retrieve: "Context", static: "Static analysis", quality: "Code quality", planner: "Supervisor", bug: "Bug hunter", security: "Security", performance: "Performance", slop: "Slop detector", tests: "Test writer", sandbox: "Sandbox + judge", critic: "Critic + verifier", fix: "Fix + regression" };
 const ROLE = { sandbox: "judge" };
 
 async function renderAgents() {

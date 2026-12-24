@@ -63,6 +63,7 @@ POLICY: dict[str, tuple[str, str, str, str]] = {
     "unused": ("", "", "info", "low"),
     "typehint": ("", "", "info", "info"),
     "complexity": ("", "", "info", "medium"),
+    "slop": ("", "", "info", "medium"),
     "deadcode": ("CWE-561", "", "info", "low"),
     # starting a process WITHOUT a shell (argument list): a review hint, not an injection by itself
     "process": ("CWE-78", "A03:2021 Injection", "info", "low"),

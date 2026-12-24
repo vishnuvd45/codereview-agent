@@ -328,7 +328,7 @@ def _queue_review(job: FileJob, source: str, cancelled: Callable[[], bool]) -> t
     from app.runs import manager
     s = get_settings()
     run = manager.start(job.path, job.code, job.repo_dir, job.mode, source=source, change=job.change, use_tests=tests_allowed(),
-                        rules=job.rules)
+                        rules=job.rules, slop=job.slop)
     end = time.time() + s.pr_review_timeout
     while True:
         status, data = manager.wait(run.id, timeout=min(1.0, max(0.0, end - time.time())))
@@ -356,7 +356,7 @@ def run_pr_review(repo: Repository, pr: PullRequest, token: str, fetch: Callable
 
     def one(job: FileJob, _emit: Callable[[dict], None]) -> Review:
         if job.static_only:
-            return run_static_review(job.path, job.code)
+            return run_static_review(job.path, job.code, job.slop)
         if job.partial:
             raise RuntimeError("file content not available")
         status, review = review_file(job.path, job.code, job.repo_dir or "", source) if review_file else _queue_review(job, source, cancelled)
@@ -375,7 +375,7 @@ def run_pr_review(repo: Repository, pr: PullRequest, token: str, fetch: Callable
             change = review_change(cs, mode=cfg.mode or s.review_mode, review_file=one, cancelled=cancelled, threshold=cfg.fail_on or s.gate_severity,
                                    ignore_patterns=cfg.ignore_patterns, rules_for=lambda path: (*cfg.rules_for(path), *remembered), mute=team_memory.muter(name, fingerprint), checks=cfg.checks,
                                    builtin_checks=dict(cfg.builtin_checks), describe=True, reuse=not full,
-                                   severities=config_file.shown_severities(cfg.severity_threshold), client=client)
+                                   severities=config_file.shown_severities(cfg.severity_threshold), client=client, slop=cfg.slop_detection)
             change.notes += problem
             if change.reused:
                 change.notes.append(f"{change.reused} of {len(change.files)} file(s) are the same as in an earlier review; their results were taken over. "

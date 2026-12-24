@@ -50,6 +50,7 @@ from core.progress import Progress, remember
 from core.providers import NAMES, PRESETS, get_provider, presets
 from core.providers.openai_provider import list_models
 from core.report import money
+from core.slop import SlopConfig
 
 COLOURS = {"critical": "\033[91m", "high": "\033[93m", "medium": "\033[94m", "low": "\033[90m", "info": "\033[90m",
            "dim": "\033[2m", "b": "\033[1m", "x": "\033[0m", "minus": "\033[31m", "plus": "\033[32m", "ok": "\033[92m"}
@@ -79,6 +80,7 @@ class Choices:
     rules_for: Callable[[str], tuple[str, ...]] = lambda path: ()
     checks: tuple[Check, ...] = ()
     builtin_checks: dict[str, str] = field(default_factory=dict)
+    slop: SlopConfig = SlopConfig()
     notes: list[str] = field(default_factory=list)
 
 
@@ -273,7 +275,7 @@ def choose(args: argparse.Namespace, repo_config: str) -> Choices:
         text = repo_config
     cfg = config_file.parse(text, args.config or config_file.FILENAME)
     out = Choices(mode=args.mode or cfg.mode or "standard", ignore=cfg.ignore_patterns, rules_for=cfg.rules_for, checks=cfg.checks,
-                  builtin_checks=dict(cfg.builtin_checks),
+                  builtin_checks=dict(cfg.builtin_checks), slop=cfg.slop_detection,
                   severities=args.severity or config_file.shown_severities(cfg.severity_threshold))
     if cfg.llm_provider:
         if named or cfg.llm_provider == "ollama":
@@ -449,7 +451,7 @@ def _review_change(args: argparse.Namespace) -> int:
             r = review_change(cs, mode=ch.mode, static_only=args.static_only, emit=show.emit, threshold=ch.threshold, ignore_patterns=ch.ignore,
                               rules_for=ch.rules_for, severities=ch.severities, checks=ch.checks, describe=args.describe or args.comment,
                               builtin_checks={**({} if cs.url else {"tests": "off"}), **ch.builtin_checks},
-                              mute=dismissals.muter(dismissals.for_change(cs)), index_store=str(indexer.store_of(cs.root)) if cs.root and not cs.temp and not cs.url else None)
+                              slop=ch.slop, mute=dismissals.muter(dismissals.for_change(cs)), index_store=str(indexer.store_of(cs.root)) if cs.root and not cs.temp and not cs.url else None)
         finally:
             show.close()
         r.notes += ch.notes
@@ -538,8 +540,8 @@ def _review_files(args: argparse.Namespace) -> int:
         name = _name(path, args.repo)
         show = _Watcher(args, ch.mode)
         try:
-            review = run_static_review(name, code) if args.static_only else \
-                run_review(name, code, repo_dir=args.repo, emit=show.emit, options=Options(mode=ch.mode, rules=ch.rules_for(name)))
+            review = run_static_review(name, code, ch.slop) if args.static_only else \
+                run_review(name, code, repo_dir=args.repo, emit=show.emit, options=Options(mode=ch.mode, rules=ch.rules_for(name), slop=ch.slop))
         except LLMError as e:
             show.close()
             print(f"LLM error: {e}", file=sys.stderr)

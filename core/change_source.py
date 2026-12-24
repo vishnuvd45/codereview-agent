@@ -56,6 +56,7 @@ class ChangeSet:
     title: str = ""
     description: str = ""                          # the text the author wrote for the pull request
     ignore_text: str = ""                          # .codereviewignore as it was before the change
+    own_copy: str = ""                             # the working copy on this machine whose .codereview/ folder counts, "" for commits and remote changes
     config_text: str = ""                          # .codereview.yml as it was before the change
     notes: list[str] = field(default_factory=list)
     before: Callable[[str], str | None] = lambda path: None   # content of a path before the change
@@ -198,6 +199,7 @@ def from_git(repo: str = ".", ref: str = "HEAD", staged: bool = False) -> Change
     return ChangeSet(label=label, files=parse_diff(diff), root=root, base=base, head=head, notes=notes, temp=temp,
                      ignore_text=_show(top, f"{base}:{ignore.FILENAME}") or _new_file(top, ignore.FILENAME),
                      config_text=_show(top, f"{base}:.codereview.yml") or _new_file(top, ".codereview.yml"),
+                     own_copy="" if ".." in ref else top,
                      before=lambda path: _show(top, f"{base}:{path}"))
 
 
@@ -232,7 +234,7 @@ def from_diff_text(text: str, root: str | None = None, label: str = "diff") -> C
     files = parse_diff(text)
     if not files:
         raise ChangeError("no file changes found: this is not a unified diff (the output of git diff)")
-    return from_files(files, root, label)
+    return from_files(files, root, label, own_copy=str(Path(root).resolve()) if root else "")
 
 
 def from_files(files: list[FileChange], root: str | None, label: str, **kw: str) -> ChangeSet:

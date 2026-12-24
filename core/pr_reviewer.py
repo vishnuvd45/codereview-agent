@@ -66,6 +66,7 @@ class ChangeReview(BaseModel):
     affected: list[Review] = Field(default_factory=list)   # files outside the change that it breaks
     notes: list[str] = Field(default_factory=list)
     impact: list[str] = Field(default_factory=list)        # what the change means for the rest of the repository (core/indexer.py)
+    dismissed: int = 0                             # findings that are not shown because the team decided so
     gate: dict = Field(default_factory=dict)
     walkthrough: walk.Walkthrough | None = None     # what the change does (only when asked for)
     checks: list[pr_checks.CheckResult] = Field(default_factory=list)
@@ -326,19 +327,22 @@ def batch_size() -> int:
     return max(1, min(50, int(value))) if value.isdigit() else 10
 
 
-def _apply_mute(review: Review, mute: Callable[[str, Finding, str], str], cs: ChangeSet) -> None:
-    """Takes out findings the team decided to ignore. They stay in `removed`, with who decided it."""
-    lines = (cs.read(review.filename) or "").split("\n")
+def apply_mute(review: Review, mute: Callable[[str, Finding, str], str], code: str, path: str = "") -> int:
+    """Takes out findings the team decided to ignore and returns how many. They stay in `removed`, with who decided it. `path`: the
+    file's path in the repository, when it was reviewed under another name."""
+    lines = code.split("\n")
     kept = []
     for f in review.findings:
-        if why := mute(review.filename, f, lines[f.line - 1] if 0 < f.line <= len(lines) else ""):
+        if why := mute(path or review.filename, f, lines[f.line - 1] if 0 < f.line <= len(lines) else ""):
             review.removed.append(RemovedFinding(agent=f.agent, title=f.title, reason=f"Team: {why}"))
         else:
             kept.append(f)
-    if len(kept) != len(review.findings):
+    hidden = len(review.findings) - len(kept)
+    if hidden:
         ids = {f.id for f in kept}
         review.findings, review.fixes = kept, [x for x in review.fixes if x.finding_id in ids]
         review.risk, review.summary = policy.overall_risk(kept), verify.summarize(kept, 0, review.tests)
+    return hidden
 
 
 def _reuse_key(job: FileJob, uses: set[str], cs: ChangeSet) -> str:
@@ -482,7 +486,7 @@ def review_change(cs: ChangeSet, *, mode: str = "standard", static_only: bool = 
     emit({"type": "log", "tag": "cross-file", "level": "info", "msg": f"{len(located)} problem(s) between files"})
     if mute:
         for r in out.reviews:
-            _apply_mute(r, mute, cs)
+            out.dismissed += apply_mute(r, mute, cs.read(r.filename) or "")
         out.affected = [r for r in out.affected if r.findings]
     hidden = 0
     for holder in out.files:

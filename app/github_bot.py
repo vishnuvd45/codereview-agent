@@ -14,7 +14,6 @@ whoever opened it. git is started with fixed argument lists and no shell (core/c
 """
 from __future__ import annotations
 
-import hashlib
 import logging
 import re
 import tempfile
@@ -34,6 +33,7 @@ from core import change_source, config_file, gate, pr_checks, sandbox, walkthrou
 from core.change_source import ChangeError, ChangeSet
 from core.diff_parser import FileChange, parse_diff
 from core.diff_utils import added_lines, commentable_lines
+from core.dismissals import fingerprint
 from core.graph import Cancelled, run_static_review
 from core.models import Finding, Review
 from core.pr_reviewer import ChangeReview, FileJob, review_change
@@ -64,12 +64,6 @@ def _fetch_commit(clone_url: str, sha: str, token: str, dest: str) -> None:
 
 
 # ---------------- comments ----------------
-
-def fingerprint(path: str, f: Finding, code_line: str = "") -> str:
-    """Stable across pushes that only move the code: path + rule/category + title + the code itself."""
-    key = "|".join((path, f.rule_id or f.category, f.title.lower().strip(), (f.quote or code_line).strip()))
-    return hashlib.sha256(key.encode()).hexdigest()[:12]
-
 
 def comment_body(f: Finding, suggestion: bool, fp: str = "", checked: bool = True) -> str:
     """`checked`: the fix agent verified this replacement. Only then is it a one-click suggestion."""

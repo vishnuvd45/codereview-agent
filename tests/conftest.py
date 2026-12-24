@@ -12,6 +12,8 @@ os.environ.update({
     "SANDBOX_TIMEOUT": "10",
     "DB_PATH": os.path.join(tempfile.mkdtemp(), "test.db"),
     "CACHE_DIR": tempfile.mkdtemp(),
+    "CODEREVIEW_HOME": tempfile.mkdtemp(),   # never the real ~/.codereview
+    "CI": "",                                # dismissals of the working copy do not count in CI
     "REVIEW_CACHE": "false",
     "LLM_CACHE": "false",
     "DATABASE_URL": "", "JOB_BACKEND": "inprocess", "API_KEYS": "",

@@ -174,7 +174,7 @@ def test_current_clients_send_metadata_with_every_request(server):
     assert MODERN in d["supportedVersions"] and d["resultType"] == "complete" and d["ttlMs"] and d["cacheScope"] == "public"
     assert d["_meta"]["io.modelcontextprotocol/serverInfo"]["name"] == "codereview-agent"
     listed = rpc(server, "tools/list", {"_meta": META})["result"]
-    assert [t["name"] for t in listed["tools"]] == ["review_file", "review_diff", "review_pr", "get_findings", "apply_fix"]
+    assert [t["name"] for t in listed["tools"]] == ["review_file", "review_diff", "review_pr", "get_findings", "apply_fix", "chat", "chat_finding"]
     e = rpc(server, "tools/list", {"_meta": {**META, "io.modelcontextprotocol/protocolVersion": "1900-01-01"}})["error"]
     assert e["code"] == -32022 and e["data"]["requested"] == "1900-01-01" and MODERN in e["data"]["supported"]
     assert rpc(server, "tools/list", {"_meta": {"io.modelcontextprotocol/protocolVersion": MODERN}})["error"]["code"] == -32602
@@ -190,7 +190,7 @@ def test_protocol_errors(server):
 
 def test_only_the_writing_tool_is_marked_as_one(server):
     specs = {t["name"]: t for t in rpc(server, "tools/list")["result"]["tools"]}
-    assert [n for n, t in specs.items() if not t["annotations"]["readOnlyHint"]] == ["apply_fix"]
+    assert [n for n, t in specs.items() if not t["annotations"]["readOnlyHint"]] == ["apply_fix", "chat", "chat_finding"]
     assert all(t["inputSchema"]["additionalProperties"] is False for t in specs.values())
     manifest = json.loads((ROOT / "mcp.json").read_text())
     assert manifest["tools"] == list(specs) and manifest["mcpServers"]["codereview-agent"]["args"] == ["-P", "-m", "mcp_server"]

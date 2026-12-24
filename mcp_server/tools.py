@@ -1,4 +1,4 @@
-"""The five tools. Each one calls the same code as the command line and the web API; there is no review logic here.
+"""The tools. Each one calls the same code as the command line and the web API; there is no review logic here.
 
 Limits, because the caller is a program that may act on text it read somewhere:
 - files and diffs are read, and fixes written, only below the folder the server was started in (or MCP_ALLOWED_DIRS);
@@ -18,13 +18,13 @@ from pathlib import Path
 from typing import Any
 
 from app.config import get_settings
-from core import apply_fixes, change_source, config_file, gate, repo_index
+from core import apply_fixes, change_source, config_file, dismissals, gate, repo_index, review_store
 from core.change_source import ChangeError
 from core.code_utils import is_reviewable
 from core.graph import Options, run_review, run_static_review
 from core.llm import LLMError
 from core.models import Fix, Review
-from core.pr_reviewer import only_severities, review_change
+from core.pr_reviewer import apply_mute, only_severities, review_change
 
 MODES = ("fast", "standard", "deep", "static")
 MAX_DIFF_CHARS = 2_000_000
@@ -100,10 +100,16 @@ def _finding(path: str, review: Review, f: Any) -> dict:
     return {k: v for k, v in out.items() if v not in ("", None)}
 
 
-def _result(kind: str, title: str, mode: str, reviews: list[tuple[Review, str, str]], verdict: dict, **more: Any) -> dict:
+def _result(kind: str, title: str, mode: str, reviews: list[tuple[Review, str, str]], verdict: dict, root: str = "", **more: Any) -> dict:
     """Stores a review and builds what the caller gets. `reviews`: (review, code, absolute path or "")."""
     review_id = uuid.uuid4().hex[:12]
     findings = [_finding(r.filename, r, f) for r, _, _ in reviews for f in r.findings]
+    # the same review for questions about it (chat, chat_finding); a remote pull request has no folder here
+    local = bool(reviews) and all(path for _, _, path in reviews)
+    stored = review_store.make([(r, code) for r, code, _ in reviews], label=title, mode=mode, root=root if local else "", review_id=review_id)
+    review_store.keep(stored)
+    numbers = {(path, fid): n for n, (path, fid) in enumerate(stored["order"], 1)}
+    findings = [{"number": numbers[f["path"], f["finding_id"]], **f} for f in findings]
     _save({"review_id": review_id, "created": time.time(), "kind": kind, "findings": findings, "applied": {},
            "files": {r.filename: {"code": code, "path": path, "fixes": [x.model_dump() for x in r.fixes]} for r, code, path in reviews}})
     costs = [r.cost_usd for r, _, _ in reviews]
@@ -143,20 +149,22 @@ def review_file(ctx: Context, path: str, mode: str = "standard") -> dict:
     cfg = _config(change_source.safe_read(str(ctx.workdir), config_file.FILENAME) or "")
     review = run_static_review(name, code) if mode == "static" else \
         run_review(name, code, repo_dir=repo, emit=ctx.emit, cancelled=ctx.cancelled, options=Options(mode=mode, rules=cfg.rules_for(name)))
+    if mute := dismissals.muter(dismissals.read(repo)):
+        apply_mute(review, mute, code)
     review, _ = only_severities(review, config_file.shown_severities(cfg.severity_threshold))
     verdict = gate.evaluate(review.findings, cfg.fail_on or get_settings().gate_severity, path=name)
-    return _result("file", name, mode, [(review, code, str(p))], verdict, errors=review.errors)
+    return _result("file", name, mode, [(review, code, str(p))], verdict, repo, errors=review.errors)
 
 
 def _review_changes(ctx: Context, cs: change_source.ChangeSet, mode: str, local: bool) -> dict:
     cfg = _config(cs.config_text)
     r = review_change(cs, mode="standard" if mode == "static" else mode, static_only=mode == "static", emit=ctx.emit, cancelled=ctx.cancelled,
-                      threshold=cfg.fail_on or None, ignore_patterns=cfg.ignore_patterns, rules_for=cfg.rules_for,
+                      mute=dismissals.muter(dismissals.for_change(cs)), threshold=cfg.fail_on or None, ignore_patterns=cfg.ignore_patterns, rules_for=cfg.rules_for,
                       severities=config_file.shown_severities(cfg.severity_threshold))
     # fixes can be written only when the reviewed text is the file in the working folder
     files = [(x, cs.read(x.filename) or "", str(ctx.workdir / x.filename) if local else "") for x in r.reviews]
     skipped = {f.path: f.skipped for f in r.files if f.skipped}
-    return _result("change", r.title or r.label, mode, files, r.gate, not_reviewed=skipped, notes=r.notes,
+    return _result("change", r.title or r.label, mode, files, r.gate, str(ctx.workdir), not_reviewed=skipped, notes=r.notes,
                    errors=[f"{f.path}: {f.error}" for f in r.files if f.error])
 
 
@@ -204,6 +212,22 @@ def apply_fix(ctx: Context, review_id: str, finding_id: str) -> dict:
             "verified_by": fixes[finding_id].verified_by, "requires_env": result.requires_env}
 
 
+def chat(ctx: Context, review_id: str, message: str) -> dict:
+    from core.chat import Chat
+    try:
+        talk = Chat(review_store.load(review_id), actor="mcp", may_change=ctx.may_write)
+        reply = talk.ask(message)
+    except LookupError as e:
+        raise ToolError(str(e)) from e
+    return {"review_id": talk.record["review_id"], "answer": reply.text, "kind": reply.kind, "findings": reply.findings}
+
+
+def chat_finding(ctx: Context, review_id: str, finding_id: str, question: str) -> dict:
+    if not re.fullmatch(r"CR-[0-9A-F]{6}", finding_id):
+        raise ToolError("finding_id must be the id of a finding, for example CR-1A2B3C")
+    return chat(ctx, review_id, f"{finding_id}: {question}")
+
+
 _MODE = {"type": "string", "enum": list(MODES), "default": "standard",
          "description": "fast: one model pass. standard: all agents, tests and fixes (minutes on a laptop). deep: larger models. "
                         "static: rules and tools only, no model, seconds."}
@@ -236,6 +260,13 @@ TOOLS: dict[str, dict] = {t["spec"]["name"]: t for t in (
           "\"verified\"; refused when the file changed after the review. A copy of the old file is kept.",
           {"review_id": {"type": "string"}, "finding_id": {"type": "string", "description": "For example CR-1A2B3C"}},
           ["review_id", "finding_id"], writes=True),
+    _tool(chat, "Ask about a review",
+          "Asks a question about a finished review: explain a finding (\"explain #3\"), another way to fix it, its impact, or a new look at one aspect (\"also check the "
+          "error handling\"). \"ignore #2, it is intentional\" dismisses a finding for later reviews: do that only when the user asked for it.",
+          {"review_id": {"type": "string"}, "message": {"type": "string", "description": "The question, in words"}}, ["review_id", "message"], writes=True),
+    _tool(chat_finding, "Ask about one finding", "The same as chat, for one finding given by its id.",
+          {"review_id": {"type": "string"}, "finding_id": {"type": "string", "description": "For example CR-1A2B3C"}, "question": {"type": "string"}},
+          ["review_id", "finding_id", "question"], writes=True),
 )}
 
 

@@ -38,14 +38,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from app.config import chosen_provider, get_settings
-from core import apply_fixes, config_file, gate, indexer
+from core import apply_fixes, config_file, dismissals, gate, indexer, review_store
 from core.change_source import DIFF_ARGS, ChangeError, ChangeSet, from_git, from_pull_request, git
 from core.code_utils import is_reviewable
 from core.graph import Options, run_review, run_static_review
 from core.llm import LLMError
 from core.models import Finding, Review
 from core.pr_checks import Check
-from core.pr_reviewer import ChangeReview, only_severities, review_change
+from core.pr_reviewer import ChangeReview, apply_mute, only_severities, review_change
 from core.progress import Progress, remember
 from core.providers import NAMES, PRESETS, get_provider, presets
 from core.providers.openai_provider import list_models
@@ -88,7 +88,9 @@ def _name(path: Path, repo: str | None) -> str:
     return path.as_posix() if not repo else path.name
 
 
-def _print(review: Review, code: str) -> None:
+def _print(review: Review, code: str, numbers: dict[str, int] | None = None) -> None:
+    """`numbers`: finding id -> its number, for questions about it (--chat)."""
+    no = {k: f"#{n} " for k, n in (numbers or {}).items()}
     lines = code.split("\n")
     fixed = {x.finding_id: x for x in review.fixes}
     proven = [f for f in review.findings if f.status in gate.VERIFIED]
@@ -99,7 +101,7 @@ def _print(review: Review, code: str) -> None:
     print(review.summary + "\n")
     for f in proven:
         where = f"L{f.line}" if f.line == f.end_line else f"L{f.line}-{f.end_line}"
-        print(f"{C[f.severity]}{C['b']}[{f.severity.upper()}]{C['x']} {C['b']}{f.title}{C['x']}  "
+        print(f"{C[f.severity]}{C['b']}[{f.severity.upper()}]{C['x']} {C['b']}{no.get(f.id, '')}{f.title}{C['x']}  "
               f"{C['dim']}{where} · {f.agent} · {f.status}{C['x']}")
         if f.diff and f.severity not in ("low", "info"):
             colour = {"-": C["minus"], "+": C["plus"]}
@@ -122,7 +124,7 @@ def _print(review: Review, code: str) -> None:
     if ideas:                                          # one line each: no tool, test or code pattern supports them
         print(f"{C['dim']}Not proven ({len(ideas)}): claims from the model that nothing confirms. They never block; ignore them or check by hand.")
         for f in ideas:
-            print(f"  L{f.line} {f.title}: {f.message}")
+            print(f"  {no.get(f.id, '')}L{f.line} {f.title}: {f.message}")
         print(C["x"])
     if review.tests:
         passed = sum(t.ok for t in review.tests)
@@ -148,8 +150,9 @@ def _print(review: Review, code: str) -> None:
             print(f"{C['dim']}Tokens: {review.tokens} · cost: {money(review.cost_usd)}{C['x']}")
 
 
-def _print_change(r: ChangeReview) -> None:
+def _print_change(r: ChangeReview, numbers: dict[str, dict[str, int]] | None = None) -> None:
     """A change, grouped by file: findings first, then what was left out and why."""
+    numbers = numbers or {}
     head = f"{r.title} ({r.label})" if r.title else r.label
     print(f"\n{C['b']}Change: {head}{C['x']}")
     if r.walkthrough:
@@ -158,7 +161,7 @@ def _print_change(r: ChangeReview) -> None:
         print("\n".join(f"  {f.path}  +{f.additions} -{f.deletions}  {f.text().replace('`', '')}" for f in w.files[:40]))
     for f in r.files:
         if f.review:
-            _print(f.review, "")
+            _print(f.review, "", numbers.get(f.path))
             if f.outside:
                 print(f"{C['dim']}{f.outside} finding(s) on lines this change did not touch are not listed (PR_REVIEW_SCOPE=file lists them).{C['x']}")
         elif f.error:
@@ -166,11 +169,13 @@ def _print_change(r: ChangeReview) -> None:
     if r.affected:
         print(f"\n{C['b']}Broken by this change in files it does not touch{C['x']}")
         for review in r.affected:
-            _print(review, "")
+            _print(review, "", numbers.get(review.filename))
     skipped = [f for f in r.files if f.skipped]
     if skipped:
         print(f"{C['dim']}Not reviewed: " + ", ".join(f"{f.path} ({f.skipped})" for f in skipped[:12])
               + (f" and {len(skipped) - 12} more" if len(skipped) > 12 else "") + C["x"])
+    if r.dismissed:
+        print(f"{C['dim']}{r.dismissed} dismissed finding(s) are not shown ({dismissals.FILENAME}).{C['x']}")
     for line in r.impact:
         print(f"{C['dim']}Reach: {line.replace('`', '')}{C['x']}")
     for note in r.notes:
@@ -283,6 +288,61 @@ def choose(args: argparse.Namespace, repo_config: str) -> Choices:
     return out
 
 
+# ---------------- questions about a review ----------------
+
+def _numbers(record: dict) -> dict[str, dict[str, int]]:
+    """path -> finding id -> number."""
+    out: dict[str, dict[str, int]] = {}
+    for n, (path, fid) in enumerate(record["order"], 1):
+        out.setdefault(path, {})[fid] = n
+    return out
+
+
+def _offer_chat(record: dict) -> None:
+    """Keeps the review and says how to ask about it."""
+    if record["order"] and (review_id := review_store.keep(record)):
+        print(f"{C['dim']}Questions about a finding, or dismiss one: python cli.py --chat {review_id}{C['x']}")
+
+
+def _home_of(path: Path, repo: str | None) -> Path:
+    """The folder whose .codereview/ holds the decisions about a file: --repo, else its git repository, else its own folder."""
+    if repo:
+        return Path(repo).resolve()
+    full = path.resolve()
+    return next((p for p in full.parents if (p / ".git").exists() or (p / dismissals.FILENAME).is_file()), full.parent)
+
+
+def _chat(args: argparse.Namespace) -> int:
+    """--chat ID [question]: one answer, or a conversation until an empty line or Ctrl+C."""
+    from core.chat import Chat
+    try:
+        chat = Chat(review_store.load(args.chat), actor=os.getenv("USER") or os.getenv("USERNAME") or "")
+    except LookupError as e:
+        print(str(e), file=sys.stderr)
+        return 2
+
+    def answer(text: str) -> bool:
+        try:
+            reply = chat.ask(text)
+        except (LookupError, OSError) as e:
+            print(str(e), file=sys.stderr)
+            return False
+        print(reply.text + "\n")
+        return reply.kind != "error"
+    if args.files:
+        return 0 if answer(" ".join(args.files)) else 3
+    print(f"{C['b']}Review {chat.record['review_id']}: {chat.record['label']}{C['x']}\n{chat.listing()}\n\n{chat.help()}\n")
+    while True:
+        try:
+            text = input("> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return 0
+        if not text or text.lower() in ("exit", "quit", "bye"):
+            return 0
+        answer(text)
+
+
 # ---------------- output formats ----------------
 
 def github_annotation(path: str, f: Finding) -> str:
@@ -389,7 +449,7 @@ def _review_change(args: argparse.Namespace) -> int:
             r = review_change(cs, mode=ch.mode, static_only=args.static_only, emit=show.emit, threshold=ch.threshold, ignore_patterns=ch.ignore,
                               rules_for=ch.rules_for, severities=ch.severities, checks=ch.checks, describe=args.describe or args.comment,
                               builtin_checks={**({} if cs.url else {"tests": "off"}), **ch.builtin_checks},
-                              index_store=str(indexer.store_of(cs.root)) if cs.root and not cs.temp and not cs.url else None)
+                              mute=dismissals.muter(dismissals.for_change(cs)), index_store=str(indexer.store_of(cs.root)) if cs.root and not cs.temp and not cs.url else None)
         finally:
             show.close()
         r.notes += ch.notes
@@ -405,8 +465,10 @@ def _review_change(args: argparse.Namespace) -> int:
             _print_machine(args, r.reviews, r.model_dump(), r.label)
         elif not args.quiet:
             if r.files:
-                _print_change(r)
+                record = review_store.make([(x, cs.read(x.filename) or "") for x in r.reviews], label=r.label, mode=r.mode, root=cs.own_copy, url=r.url)
+                _print_change(r, _numbers(record))
                 _print_verdict(r.gate)
+                _offer_chat(record)
             else:
                 print("\n".join([f"No changes: {r.label}", *(f"Note: {n}" for n in r.notes)]))
         if args.fix:
@@ -467,6 +529,9 @@ def _review_files(args: argparse.Namespace) -> int:
     if args.repo and get_settings().code_index:
         indexer.refresh(args.repo, indexer.store_of(args.repo))
     done: list[tuple[Path, str, Review]] = []
+    homes: set[str] = set()
+    inside: dict[str, str] = {}                    # reviewed name -> path in the repository
+    gone, record = 0, None
     results = []
     for path in paths:
         code = path.read_text(encoding="utf-8", errors="replace")
@@ -483,11 +548,18 @@ def _review_files(args: argparse.Namespace) -> int:
             show.close()
         if not args.static_only and not review.cached:
             remember(ch.mode, review.seconds)
+        home = _home_of(path, args.repo)
+        homes.add(str(home))
+        inside[name] = path.resolve().relative_to(home).as_posix() if path.resolve().is_relative_to(home) else path.name
+        if mute := dismissals.muter(dismissals.read(str(home))):
+            gone += apply_mute(review, mute, code, inside[name])
         review, hidden = only_severities(review, ch.severities)
         done.append((path, code, review))
         results.append(gate.evaluate(review.findings, ch.threshold, path=name))
         if args.format == "text" and not args.quiet:
-            _print(review, code)
+            record = review_store.make([(r, c) for _, c, r in done], label=", ".join(r.filename for _, _, r in done)[:200], mode=ch.mode,
+                                       root=homes.copy().pop() if len(homes) == 1 else "", paths=inside)
+            _print(review, code, _numbers(record).get(name))
             if hidden:
                 print(f"{C['dim']}{hidden} finding(s) of other severities are not shown.{C['x']}")
 
@@ -499,7 +571,11 @@ def _review_files(args: argparse.Namespace) -> int:
         data = [r.model_dump() for r in reviews]
         _print_machine(args, reviews, data[0] if len(data) == 1 and len(args.files) == 1 else {"reviews": data, "gate": verdict})
     elif not args.quiet:
+        if gone:
+            print(f"{C['dim']}{gone} dismissed finding(s) are not shown ({dismissals.FILENAME}).{C['x']}")
         _print_verdict(verdict)
+        if record:
+            _offer_chat(record)
     if args.fix:
         _apply(done)
     return 1 if verdict["blocked"] else 0
@@ -568,6 +644,8 @@ def _parser() -> argparse.ArgumentParser:
     ap.add_argument("--fail-on", choices=gate.THRESHOLDS, default=None,
                     help="exit 1 when a VERIFIED finding has at least this severity (default: GATE_SEVERITY, high)")
     ap.add_argument("--fix", action="store_true", help="write verified fixes into the reviewed files (a copy of each file is kept)")
+    ap.add_argument("--chat", metavar="ID", help="ask about a finished review (\"last\" is the newest): explain a finding, another fix, dismiss it; with a question "
+                    "after the id one answer, without it a conversation")
     ap.add_argument("--index", action="store_true", help="build the code index of --repo (default: this folder) again and stop; reviews keep it up to date by themselves")
     ap.add_argument("--describe", action="store_true", help="with --diff or --pr: also say what the change does, file by file")
     ap.add_argument("--watch", action="store_true", help="review again whenever a reviewed file changes; Ctrl+C stops")
@@ -610,6 +688,8 @@ def main(argv: list[str] | None = None) -> int:
         _use_model(args.model)
     if args.models is not None:
         return _print_models(args.models)
+    if args.chat:
+        return _chat(args)
     if args.index:
         return _index(args.repo or ".")
     if (why := _mistake(args)):

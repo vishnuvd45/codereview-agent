@@ -55,6 +55,15 @@ def set_fields(repo: str, number: int, **values: Any) -> None:
         s.execute(update(PullReviewRow).where(PullReviewRow.key == _key(repo, number)).values(**ready))
 
 
+def reviews(repo: str = "", limit: int = 1000) -> list[dict]:
+    """The stored reviews without their records, the newest first."""
+    stmt = select(PullReviewRow.repo, PullReviewRow.number, PullReviewRow.url, PullReviewRow.title, PullReviewRow.state, PullReviewRow.policy, PullReviewRow.updated).order_by(PullReviewRow.updated.desc()).limit(limit)
+    if repo:
+        stmt = stmt.where(PullReviewRow.repo == repo)
+    with db.session() as s:
+        return [{"repo": r.repo, "number": r.number, "url": r.url or "", "title": r.title, "state": r.state, "policy": json.loads(r.policy or "{}"), "updated": r.updated} for r in s.execute(stmt)]
+
+
 # ---------------- what became of findings ----------------
 
 def _row(r: FindingHistoryRow) -> dict:
@@ -97,6 +106,12 @@ def decide(repo: str, number: int, fingerprint: str, outcome: str, actor: str = 
     with store._write(), db.session() as s:
         s.execute(update(FindingHistoryRow).where(FindingHistoryRow.repo == repo, FindingHistoryRow.number == number, FindingHistoryRow.fingerprint == fingerprint)
                   .values(outcome=outcome, decided_by=actor[:80]))
+
+
+def set_ticket(row_id: int, url: str) -> None:
+    """The ticket of a finding."""
+    with store._write(), db.session() as s:
+        s.execute(update(FindingHistoryRow).where(FindingHistoryRow.id == row_id).values(ticket=url[:300]))
 
 
 def set_outcomes(repo: str, number: int, rows: Sequence[dict], merged: float | None = None) -> None:

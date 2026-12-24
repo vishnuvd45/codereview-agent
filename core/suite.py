@@ -70,7 +70,7 @@ def plan_for(root: str, config: SuiteConfig | None = None) -> Plan | None:
     def image(language: str) -> str:
         return c.image or sandbox.image_of(sandbox.LANGS[language])
     if c.command:
-        first = c.command.split()[0]
+        first = next((w for w in c.command.split() if "=" not in w), "")
         language = {"npm": "javascript", "npx": "javascript", "node": "javascript", "yarn": "javascript", "go": "go", "mvn": "java", "gradle": "java", "./gradlew": "java"}.get(first, "python")
         return Plan(c.command, image(language), c.setup, c.timeout)
     if (base / "go.mod").is_file() and next(base.rglob("*_test.go"), None):
@@ -85,6 +85,16 @@ def plan_for(root: str, config: SuiteConfig | None = None) -> Plan | None:
     if script and "no test specified" not in script:
         return Plan("npm test --silent", image("javascript"), c.setup, c.timeout)
     return None
+
+
+def plan_or_default(root: str, config: SuiteConfig | None, language: str) -> Plan:
+    """`plan_for`, and for a project without any test the usual command of its language."""
+    if plan := plan_for(root, config):
+        return plan
+    c = config or SuiteConfig()
+    command = {"python": "python -m pytest -q -p no:cacheprovider", "go": "go test ./...", "java": "mvn -q -o test"}.get(language, "node --test")
+    known = sandbox.LANGS.get(language) or sandbox.LANGS["python"]
+    return Plan(command, c.image or sandbox.image_of(known), c.setup, c.timeout)
 
 
 def _files(base: Path) -> list[Path]:
@@ -237,6 +247,9 @@ class LocalSuite(Suite):
         home = str(self.folder / "home")
         env.update({"HOME": home, "USERPROFILE": home, "CI": "true", "PYTHONDONTWRITEBYTECODE": "1"})
         argv = shlex.split(command)
+        while argv and (m := re.fullmatch(r"(PYTHONPATH|NODE_ENV)=(.*)", argv[0], re.S)):      # the shell of the container does this by itself
+            env[m[1]] = os.pathsep.join(m[2].split(":")) if m[1] == "PYTHONPATH" else m[2]
+            argv.pop(0)
         if argv[0] in ("python", "python3"):
             argv[0] = sys.executable
         elif found := shutil.which(argv[0]):

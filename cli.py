@@ -18,6 +18,7 @@ Output and behaviour:
     --severity critical,high            show only these
     --fix                               write VERIFIED fixes into the files (a copy of each file is kept)
     --pr URL --auto-fix [--push]        verified fixes, checked with the project's tests, on the branch of the pull request
+    --qa PATH [--coverage | --maintain] write tests, aim at what is not covered, or follow a change of the code
     --pr URL --conflicts                suggestions for merge conflicts
     --watch                             review again whenever a file changes
     --quiet                             print nothing but errors, for scripts
@@ -68,7 +69,7 @@ from core.change_source import (
     github_token,
     safe_read,
 )
-from core.code_utils import is_reviewable
+from core.code_utils import is_reviewable, language_of
 from core.cross_repo import CrossRepo
 from core.graph import Options, run_review, run_static_review
 from core.llm import LLMError
@@ -646,6 +647,154 @@ def _auto_fix(args: argparse.Namespace, r: ChangeReview, cs: ChangeSet, ch: Choi
         print("Nothing was changed. --push puts these fixes on the branch of the pull request.", file=out)
 
 
+def _qa(args: argparse.Namespace) -> int:
+    """Tests for functions without one, for lines no test reaches, or after a change of the code."""
+    from core import suite
+    from core.llm import get_client
+    from core.qa import coverage, generator, maintainer, report
+
+    def say(t: str) -> None:
+        if not args.quiet:
+            print(t, file=sys.stderr)
+    client = get_client("tests", args.mode or "standard")
+    ask = generator.writer(client)
+    if args.pr:
+        return _qa_pull_request(args, ask, say)
+    target = Path(args.qa)
+    if not target.exists():
+        raise ChangeError(f"{args.qa} does not exist")
+    folder = target if target.is_dir() else target.parent
+    try:
+        root = git(str(folder), "rev-parse", "--show-toplevel").strip()
+    except ChangeError:
+        root = str(Path(args.repo or (args.qa if target.is_dir() else ".")).resolve())
+    if not target.resolve().is_relative_to(Path(root).resolve()):
+        root = str(folder.resolve())
+    rel = target.resolve().relative_to(Path(root).resolve()).as_posix()
+    cfg = config_file.parse(safe_read(root, config_file.FILENAME) or "")
+    index = indexer.refresh(root)
+    files = sorted({f["file"] for f in index.functions})
+    try:
+        if args.maintain:
+            cs = from_git(root, args.diff or "HEAD")
+            plan = suite.plan_for(root, cfg.tests)
+            if plan is None:
+                raise suite.SuiteError("the project has no tests to maintain")
+            with suite.open_suite(root, plan) as s:
+                m = maintainer.maintain(root, cs, index, s, plan, ask, say)
+            m.notes += cs.notes
+            print(report.of_maintenance(m))
+            if args.write:
+                written = maintainer.write(root, m)
+                print("\nWritten: " + (", ".join(written) or "nothing"))
+            elif any(u.diff for u in m.updates) or any(g.text for g in m.generated):
+                for g in m.generated:
+                    print(f"\n--- {g.test_path}\n{g.text}" if g.text else "")
+                print("\nNothing was written. --write puts this into the project.")
+            return 1 if any(u.left for u in m.updates) or (m.result and not m.result.ok) else 0
+        languages = [language_of(f) for f in files if rel in (".", f) or f.startswith(rel + "/")]
+        plan = suite.plan_or_default(root, cfg.tests, max(sorted(set(languages)), key=languages.count, default="python"))
+        with suite.open_suite(root, plan) as s:
+            before = after = None
+            if args.coverage is None:
+                wanted, notes = generator.wants(index, rel, target.is_file())
+            else:
+                say("measuring what the tests reach")
+                before, _, how = coverage.measure(s, plan, files)
+                name = args.coverage or ("" if before is not None else coverage.find_report(root))
+                if name:
+                    text = Path(name).read_text(encoding="utf-8") if Path(name).is_file() else safe_read(root, name)
+                    if text is None:
+                        raise ChangeError(f"{name} does not exist")
+                    given = coverage.parse(text, files)
+                elif before is None:
+                    raise suite.SuiteError(how)
+                wanted, notes = coverage.wants(given if name else before or {}, index, rel, root)
+                notes.append(f"measured with {how}" if before is not None else how)
+            made = [generator.for_file(root, w, index, s, ask, say) for w in wanted]
+            if args.coverage is not None and before is not None and any(g.text for g in made):
+                after = coverage.measure(s, plan, files)[0]
+    except (suite.SuiteError, ValueError) as e:
+        print(str(e), file=sys.stderr)
+        return 2
+    print(report.text(made, notes, before, after))
+    if any(g.text for g in made):
+        if args.dry_run:
+            print("".join(f"\n--- {g.test_path}\n{g.text}" for g in made if g.text))
+        else:
+            print("Written: " + ", ".join(generator.save(root, made)))
+    return 0
+
+
+def _qa_pull_request(args: argparse.Namespace, ask: Callable[[str], str], say: Callable[[str], None]) -> int:
+    """Tests for the functions a pull request adds or changes and no test uses."""
+    from core import suite
+    from core.qa import report, review
+    with from_pull_request(args.pr) as cs:
+        cfg = config_file.parse(cs.config_text)
+        try:
+            made, notes, result = review.for_change(cs, cfg.tests, ask, say)
+        except suite.SuiteError as e:
+            print(str(e), file=sys.stderr)
+            return 2
+        commit = ""
+        if args.push and not args.dry_run and any(g.text for g in made):
+            fix = review.as_commit(made, result)
+            commit = auto_fix.push(fix, cs.root or "", cs.head, auto_fix.target_of(args.pr, cs.head))
+        if args.comment:
+            from app.github_bot import TEST_TAG
+            from app.host_comment import upsert
+            upsert(args.pr, f"{report.comment(made, notes, commit)}\n{TEST_TAG}", TEST_TAG)
+        print(report.text(made, notes))
+        if commit:
+            print(f"Pushed {commit[:10]}")
+        else:
+            print("".join(f"\n--- {g.test_path}\n{g.text}" for g in made if g.text))
+    return 0
+
+
+def _tickets(args: argparse.Namespace) -> int:
+    """--tickets: tickets for the unsolved findings of a stored review, or of a repository the GitHub App reviews (owner/name)."""
+    from integrations.base import create, trackers
+    wanted = args.severity or ("critical", "high")
+    if "/" in args.tickets:
+        from app import tickets
+        made = tickets.for_repo(args.tickets, wanted)
+        if not made:
+            raise ChangeError(f"no settings for tickets are known for {args.tickets}: they come from its .codereview.yml with the next review")
+        print("\n".join(m.text() for m in made))
+        return 1 if any(m.failed for m in made) else 0
+    try:
+        record = review_store.load(args.tickets)
+    except LookupError as e:
+        raise ChangeError(str(e)) from e
+    root = record["root"] or args.repo or "."
+    cfg = config_file.parse(Path(args.config).read_text(encoding="utf-8") if args.config else safe_read(root, config_file.FILENAME) or "")
+    found = trackers(cfg.integrations)
+    if not found:
+        raise ChangeError("no ticket system: .codereview.yml needs integrations with jira or linear")
+    ids, rows = record.setdefault("tickets", {}), []
+    for _, path, f in review_store.findings(record):
+        key = f"{path}|{f.id}"
+        if key not in record["dismissed"]:
+            rows.append({**post_merge.entry(path, f, record["files"][path]["code"]), "key": key, "ticket": ids.get(key, ""), "suggestion": f.idea or ""})
+
+    def keep(row: dict, url: str) -> None:
+        ids[row["key"]] = url
+        review_store.save(record)
+    made_now = create(found[0][0], rows, wanted, keep, record.get("url") or "", record["label"])
+    print(made_now.text())
+    return 1 if made_now.failed else 0
+
+
+def _sync_tickets() -> int:
+    """--sync-tickets: findings whose ticket is closed count as solved."""
+    from app import tickets
+    n, problems = tickets.sync()
+    print("\n".join([f"{n} finding(s) solved by a closed ticket", *problems]))
+    return 1 if problems else 0
+
+
 def _conflicts(args: argparse.Namespace) -> int:
     """Suggestions for merge conflicts; nothing is changed. 1: there are conflicts."""
     from core.llm import get_client
@@ -894,6 +1043,14 @@ def _parser() -> argparse.ArgumentParser:
     ap.add_argument("--push", action="store_true", help="with --auto-fix: commit the fixes that passed and push them to the branch of the pull request (needs GITHUB_TOKEN)")
     ap.add_argument("--dry-run", action="store_true", help="with --auto-fix: never push, only show")
     ap.add_argument("--max-fixes", type=int, metavar="N", help="with --auto-fix: at most N fixes (default 10, or auto_fix: max_fixes)")
+    ap.add_argument("--qa", nargs="?", const=".", metavar="PATH", help="write tests for functions without one: of a file, of a folder, or with --pr of the pull request. Only tests that pass are "
+                    "written, always into new files")
+    ap.add_argument("--coverage", nargs="?", const="", metavar="REPORT", help="with --qa: aim at the lines no test reaches, measured before and after, or taken from a report")
+    ap.add_argument("--maintain", action="store_true", help="with --qa: bring the tests up to date with the changes since the last commit (or --diff REV); shows a diff")
+    ap.add_argument("--write", action="store_true", help="with --qa --maintain: write it into the project")
+    ap.add_argument("--tickets", metavar="ID", help="make Jira or Linear tickets for the unsolved findings of a review (\"last\") or of a repository the GitHub App reviews (owner/name); "
+                    "--severity decides which (default critical,high)")
+    ap.add_argument("--sync-tickets", action="store_true", help="look which tickets are closed and count their findings as solved (the server does this by itself)")
     ap.add_argument("--conflicts", action="store_true", help="suggest how to solve the merge conflicts of --pr, or of the working copy during a merge; changes nothing")
     ap.add_argument("--chat", metavar="ID", help="ask about a finished review (\"last\" is the newest): explain a finding, another fix, dismiss it; with a question "
                     "after the id one answer, without it a conversation")
@@ -923,6 +1080,18 @@ def _mistake(args: argparse.Namespace) -> str:
         return "use --pr or --diff, not both"
     if args.conflicts and (args.diff or args.staged or args.files):
         return "--conflicts works with --pr, or alone in a folder with an unfinished merge"
+    if (args.coverage is not None or args.maintain or args.write) and args.qa is None:
+        return "--coverage, --maintain and --write work with --qa"
+    if args.qa is not None:
+        if args.coverage is not None and args.maintain or args.pr and (args.maintain or args.coverage is not None):
+            return "--coverage, --maintain and --pr do not go together"
+        if args.write and not args.maintain:
+            return "--write works with --maintain; new test files are written anyway (--dry-run only shows them)"
+        if args.static_only or args.files or args.staged or args.fix or args.auto_fix or (args.diff and not args.maintain):
+            return "--qa works alone, with --pr, or as --qa --maintain with --diff REV"
+        if args.pr and args.push and not args.dry_run and not github_token():
+            return "--push needs GITHUB_TOKEN with write access to the repository"
+        return "--push works with --pr" if args.push and not args.pr else ""
     if args.auto_fix and (not args.pr or MR_URL.match(args.pr.strip())):
         return "--auto-fix works with --pr and the address of a GitHub pull request; for files on disk use --fix"
     if args.auto_fix and args.static_only:
@@ -980,6 +1149,12 @@ def main(argv: list[str] | None = None) -> int:
         return _after_merge(args.after_merge)
     if args.rules:
         return _rules(args.repo or ".")
+    if args.tickets or args.sync_tickets:
+        try:
+            return _tickets(args) if args.tickets else _sync_tickets()
+        except (ChangeError, config_file.ConfigError, OSError) as e:
+            print(str(e), file=sys.stderr)
+            return 2
     if args.stats:
         return _stats(args.repo or ".")
     if args.index:
@@ -998,7 +1173,7 @@ def main(argv: list[str] | None = None) -> int:
 
     def run() -> int:
         try:
-            code = _conflicts(args) if args.conflicts else _review_change(args) if args.pr or args.diff or args.staged else _security_scan(args) if args.security and not args.files else _review_files(args)
+            code = _qa(args) if args.qa is not None else _conflicts(args) if args.conflicts else _review_change(args) if args.pr or args.diff or args.staged else _security_scan(args) if args.security and not args.files else _review_files(args)
         except (ChangeError, config_file.ConfigError) as e:
             print(str(e), file=sys.stderr)
             return 2

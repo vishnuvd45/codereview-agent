@@ -21,6 +21,8 @@
     cross_repo: {type: monorepo, services: [{name: api, path: services/api/, depends_on: [shared]}, ...]}      # core/cross_repo.py
     tests: {command: "python -m pytest -q", setup: "pip install -r requirements.txt", image: "python:3.12"}      # the project's own tests (core/suite.py)
     auto_fix: {enabled: false, max_fixes: 10}       # the GitHub App may push verified fixes; needs ALLOW_AUTO_FIX=true on the server too
+    integrations:                        # tickets for findings (integrations/); the token is in the named environment variable
+      jira: {url: "https://mycompany.atlassian.net", project: CODE, api_token_env: JIRA_API_TOKEN, auto_create: {on_merge_unresolved: true, severity: [critical, high]}}
     llm_provider: ollama                 # hosted providers count only in a file named with --config
 
 The file may come from somebody else's repository. So a mistake in it is an error with a clear message, custom rules are data for
@@ -29,6 +31,7 @@ away without the user's decision.
 """
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, fields, replace
 from typing import Any
@@ -46,6 +49,7 @@ from core.rules_engine import make as make_rule
 from core.slop import SlopConfig
 from core.suite import SuiteConfig
 from core.triage import WEIGHTS, TriageConfig
+from integrations.base import TOKEN_NAME, AutoCreate, Integrations, JiraConfig, LinearConfig
 
 FILENAME = ".codereview.yml"
 MODES = ("fast", "standard", "deep")
@@ -78,6 +82,7 @@ class ReviewConfig:
     cross_repo: CrossRepo | None = None
     tests: SuiteConfig = SuiteConfig()                      # how the project runs its own tests (core/suite.py)
     auto_fix: AutoFixConfig = AutoFixConfig()               # core/auto_fix.py
+    integrations: Integrations = Integrations()             # integrations/: tickets
     llm_provider: str = ""
 
     def rules_for(self, path: str) -> tuple[str, ...]:
@@ -257,11 +262,50 @@ def _auto_fix(key: str, value: Any) -> AutoFixConfig:
     return AutoFixConfig(**_group(key, value, {"enabled": _yes_no, "max_fixes": _number(1, 50), "without_tests": _yes_no}))
 
 
+def _https(key: str, value: Any) -> str:
+    text = _line(300)(key, value).rstrip("/")
+    if not re.fullmatch(r"https?://[\w.-]+(?::\d+)?(?:/[\w./-]*)?", text):
+        raise ConfigError(f"{key} must be an address such as https://mycompany.atlassian.net")
+    return text
+
+
+def _token_env(key: str, value: Any) -> str:
+    if not isinstance(value, str) or not TOKEN_NAME.fullmatch(value):
+        raise ConfigError(f"{key} is the name of an environment variable that starts with JIRA_ or LINEAR_, not the token itself")
+    return value
+
+
+def _auto_create(key: str, value: Any) -> AutoCreate:
+    return AutoCreate(**_group(key, value, {"on_merge_unresolved": _yes_no, "severity": _severity_list}))
+
+
+def _integrations(key: str, value: Any) -> Integrations:
+    word = _line(80)
+
+    def jira(k: str, v: Any) -> JiraConfig:
+        given = _group(k, v, {"url": _https, "project": word, "api_token_env": _token_env, "issue_type": word, "labels": _texts(20, 60), "auto_create": _auto_create})
+        if missing := [x for x in ("url", "project") if x not in given]:
+            raise ConfigError(f"{k} needs {' and '.join(missing)}")
+        return JiraConfig(**given)
+
+    def linear(k: str, v: Any) -> LinearConfig:
+        given = _group(k, v, {"team": word, "api_key_env": _token_env, "labels": _texts(20, 60), "auto_create": _auto_create})
+        if "team" not in given:
+            raise ConfigError(f"{k} needs team")
+        return LinearConfig(**given)
+    return Integrations(**_group(key, value, {"jira": jira, "linear": linear}))
+
+
+def integrations_of(data: dict) -> Integrations:
+    """Settings that were kept as data (app/tickets.py). They are checked again."""
+    return _integrations("integrations", data)
+
+
 CHECKS: dict[str, Callable[[str, Any], Any]] = {
     "mode": _choice(MODES), "severity_threshold": _choice(SEVERITIES), "fail_on": _choice(THRESHOLDS),
     "ignore_patterns": _texts(200, 200), "custom_rules": _custom, "llm_provider": _choice(PROVIDERS),
     "path_instructions": _paths, "checks": _own_checks, "builtin_checks": _built_in, "slop_detection": _slop, "merge_policy": _policy,
-    "history": _history, "security": _security, "triage": _triage, "cross_repo": _cross, "tests": _tests, "auto_fix": _auto_fix}
+    "history": _history, "security": _security, "triage": _triage, "cross_repo": _cross, "tests": _tests, "auto_fix": _auto_fix, "integrations": _integrations}
 GROUPS = {"history", "custom_rules", "security"}                               # a group whose settings are fields of their own
 assert set(CHECKS) - GROUPS == {f.name for f in fields(ReviewConfig)} - {"weekly_summary", "monthly_report", "custom_rules", "rules", "security_scan", "security_cve"}   # nosec B101
 

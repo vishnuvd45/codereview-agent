@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 
 from github.GithubException import GithubException
 
-from app import github_bot, pr_state, team_memory
+from app import github_bot, pr_state, team_memory, tickets
 from core import dismissals, feedback, post_merge
 
 if TYPE_CHECKING:
@@ -61,6 +61,10 @@ def merged(repo: Repository, pr: PullRequest, now: float | None = None) -> list[
     more = reports(name, pr.number, known["policy"], now)
     pr_state.set_outcomes(name, pr.number, done, now)
     pr_state.set_fields(name, pr.number, state="merged")
+    if made := [m for m in tickets.after_merge(name, pr.number, known["policy"], known["url"] or "") if m.created or m.failed]:
+        where = {r["fingerprint"]: url for m in made for r, url in m.created}
+        done = [{**r, "ticket": where.get(r["fingerprint"], r.get("ticket") or "")} for r in done]
+        more += [f"No ticket for {len(m.failed) + m.left} finding(s): {m.failed[0][1]}" for m in made if m.failed]
     if rows:
         body = "\n\n".join([f"{TAG}\n{post_merge.markdown(done)}", *more])
         old = next((c for c in pr.get_issue_comments() if TAG in (c.body or "")), None)

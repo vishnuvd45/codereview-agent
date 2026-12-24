@@ -25,9 +25,9 @@ from core.code_utils import language_of
 from core.dismissals import fingerprint
 from core.models import Finding
 
-OUTCOMES = ("fixed", "as_is", "unclear", "dismissed")
-ICON = {"fixed": "✅", "as_is": "⚠️", "unclear": "❔", "dismissed": "🔕"}
-WORD = {"fixed": "fixed", "as_is": "merged as-is", "unclear": "changed, not decided", "dismissed": "dismissed"}
+OUTCOMES = ("fixed", "as_is", "unclear", "dismissed")          # and "resolved": its ticket was closed later
+ICON = {"resolved": "✅", "fixed": "✅", "as_is": "⚠️", "unclear": "❔", "dismissed": "🔕"}
+WORD = {"resolved": "solved with a ticket", "fixed": "fixed", "as_is": "merged as-is", "unclear": "changed, not decided", "dismissed": "dismissed"}
 SEVERITIES = ("critical", "high", "medium", "low", "info")
 WEEK = 7 * 86400
 
@@ -110,7 +110,7 @@ def fix_rate(rows: Sequence[dict]) -> float | None:
 def line_of(rows: Sequence[dict]) -> str:
     """"23 findings, 18 fixed, 3 merged as-is, 2 dismissed"."""
     n = Counter(r["outcome"] for r in rows)
-    parts = [f"{n[o]} {WORD[o]}" for o in OUTCOMES if n[o]]
+    parts = [f"{n[o]} {WORD[o]}" for o in (*OUTCOMES, "resolved") if n[o]]
     return f"{len(rows)} finding{'s' if len(rows) != 1 else ''}" + (": " + ", ".join(parts) if parts else "")
 
 
@@ -123,7 +123,7 @@ def markdown(rows: Sequence[dict]) -> str:
         some = sorted((r for r in rows if r["outcome"] == o), key=lambda r: SEVERITIES.index(r["severity"]) if r["severity"] in SEVERITIES else 9)
         if not some:
             continue
-        table = [f"- {ICON[o]} `{r['path']}:{r['line']}` {r['severity']}: {r['title']}" for r in some[:30]]
+        table = [f"- {ICON[o]} `{r['path']}:{r['line']}` {r['severity']}: {r['title']}" + (f" ([ticket]({r['ticket']}))" if r.get('ticket') else "") for r in some[:30]]
         if len(some) > 30:
             table.append(f"- and {len(some) - 30} more")
         name = WORD[o][0].upper() + WORD[o][1:]

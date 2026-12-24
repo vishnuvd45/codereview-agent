@@ -4,6 +4,7 @@ OpenAPI docs: /docs (Swagger UI) and /openapi.json.
 """
 import logging
 import os
+import threading
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -12,7 +13,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from app import store
+from app import store, tickets
 from app.api import editor as editor_api
 from app.api import github as github_api
 from app.api import reviews as reviews_api
@@ -45,7 +46,10 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
                      store.purge_older_than(s.retention_days), s.retention_days)
     except Exception:
         log.exception("startup database maintenance failed")
+    stop = threading.Event()
+    tickets.start_timer(stop)
     yield
+    stop.set()
 
 
 app = FastAPI(

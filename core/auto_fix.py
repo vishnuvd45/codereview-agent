@@ -25,6 +25,7 @@ from core.suite import Suite, SuiteConfig, SuiteError, open_suite, plan_for
 
 log = logging.getLogger(__name__)
 MESSAGE = "fix: apply AI-suggested fixes from code review"
+TESTS_MESSAGE = "test: add AI-written tests from code review"
 AUTHOR = ("CodeReview Agent", "codereview-agent@users.noreply.github.com")
 MAX_FIXES = 10
 Say = Callable[[str], None]
@@ -58,6 +59,7 @@ class AutoFix:
     may_push: bool = False
     why_not: str = ""                                  # why nothing may be pushed
     commit: str = ""                                   # the pushed commit
+    message: str = MESSAGE
 
     def of(self, outcome: str) -> list[Item]:
         return [i for i in self.items if i.outcome == outcome]
@@ -239,7 +241,7 @@ def target_of(url: str, head: str, token: str | None = None) -> Target:
 
 def message_of(fix: AutoFix) -> str:
     done = "\n".join(f"- {i.path}:{i.line} {' '.join(i.title.split())[:100]}" for i in fix.of("applied"))
-    return f"{MESSAGE}\n\n{done}\n\nTests: {fix.tests}\n"
+    return f"{fix.message}\n\n{done}\n\nTests: {fix.tests}\n"
 
 
 def push(fix: AutoFix, folder: str, head: str, target: Target) -> str:
@@ -252,7 +254,8 @@ def push(fix: AutoFix, folder: str, head: str, target: Target) -> str:
         p = Path(folder) / path
         if p.is_symlink() or not p.resolve().is_relative_to(Path(folder).resolve()):
             raise ApplyError(f"{path} is a link")
-        raw = p.read_bytes().decode("utf-8")
+        raw = p.read_bytes().decode("utf-8") if p.exists() else ""
+        p.parent.mkdir(parents=True, exist_ok=True)
         p.write_bytes((text.replace("\n", "\r\n") if "\r\n" in raw else text).encode())
     # git() runs no hooks. The person's own settings for line ends and signing do not count either.
     quiet = ["-c", "core.autocrlf=false", "-c", "commit.gpgsign=false", "-c", f"user.name={AUTHOR[0]}", "-c", f"user.email={AUTHOR[1]}"]
@@ -270,7 +273,7 @@ def push(fix: AutoFix, folder: str, head: str, target: Target) -> str:
 
 def own_commit(message: str) -> bool:
     """Whether a commit was made here: a review of it does not start another round of fixes."""
-    return message.startswith(MESSAGE)
+    return message.startswith((MESSAGE, TESTS_MESSAGE))
 
 
 def text(fix: AutoFix, pushed_to: str = "") -> str:

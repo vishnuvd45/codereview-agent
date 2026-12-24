@@ -199,3 +199,46 @@ the base branch. The GitHub App pushes only when the server says `ALLOW_AUTO_FIX
 
 Conflicts are calculated without touching a file. Three cases are solved by rules (the same change with other spaces, imports, different functions at the same place); for the others a model says what each side wants and proposes
 lines, which are checked: no markers, the file parses, and lines of either side that are missing are named. In a pull request: `/codereview conflicts`.
+
+## Tests for your project
+
+```powershell
+python cli.py --qa src/auth.py             # tests for functions no test uses
+python cli.py --qa src --coverage          # aims at lines no test reaches; says how much more is reached afterwards
+python cli.py --qa --maintain              # after a change of the code: which tests it broke, and a repair as a diff
+python cli.py --qa --maintain --write      # writes that diff
+python cli.py --pr https://github.com/owner/repo/pull/7 --qa --comment      # or --push: as a commit on the branch
+```
+
+A model writes the tests, running them decides. Only tests that pass in the sandbox are written, always into a new file. Tests that fail are listed with their message: the expectation is wrong, or the code is. Tests
+that cannot fail, repeat another one or do something unsafe are thrown away. For Python, small mistakes are planted in the functions afterwards, and the report says how many the tests notice.
+
+| Language | Framework | Coverage |
+| --- | --- | --- |
+| Python | pytest | coverage.py when the image has it, else lines with an own tracer |
+| JavaScript, TypeScript | jest or vitest when the project has it, else `node --test` | the same tools |
+| Go | go test | go cover |
+| Java | JUnit 5 with Maven or Gradle, offline | from a report (JaCoCo) |
+
+`--coverage REPORT` reads coverage.py (JSON, XML), Istanbul, lcov, Go and JaCoCo reports. `--qa` uses the `tests` settings above; a project with packages needs an `image` that has them, or `setup`.
+
+`--maintain` runs the tests that use the changed code with the old and the new version. A new name is followed and tests of deleted functions go, both by rule. Only broken tests can change; the others stay letter by letter.
+**A repaired expectation says what the code does now, and that may be the bug**, so nothing is written without `--write`.
+
+## Jira and Linear tickets
+
+```yaml
+integrations:
+  jira:
+    url: https://mycompany.atlassian.net
+    project: CODE
+    api_token_env: JIRA_API_TOKEN            # the name of the variable, never the token
+    auto_create: {on_merge_unresolved: true, severity: [critical, high]}
+    labels: [code-review, ai-detected]
+  linear: {api_key_env: LINEAR_API_KEY, team: Engineering, auto_create: {on_merge_unresolved: true, severity: [critical]}}
+```
+
+`auto_create` makes a ticket for every finding that was merged unsolved (GitHub App). `python cli.py --tickets last` makes them for a review of yours, `python cli.py --tickets owner/repo --severity high` for everything unsolved in a repository. A finding
+gets one ticket, at most 25 per run. When a ticket is closed, its finding counts as solved: the server looks every hour (`TICKET_SYNC_MINUTES`), `--sync-tickets` looks now.
+
+Jira Cloud also needs `JIRA_EMAIL`. A Jira server of your own must be named in `JIRA_URL` too: otherwise the settings file of any repository could have your token sent to a server of its choice.

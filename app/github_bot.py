@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING, Any
 from github import Auth, GithubIntegration
 from github.GithubException import GithubException
 
-from app import pr_state, store, team_memory
+from app import pr_state, store, team_memory, tickets
 from app.config import get_settings
 from app.pr_queue import PullJob, PullQueue
 from core import (
@@ -60,6 +60,7 @@ CheckHandle = tuple[str, Any] | None   # ("check", CheckRun) | ("status", sha) |
 log = logging.getLogger(__name__)
 TAG = "<!-- codereview-agent -->"
 FIX_TAG = "<!-- codereview-agent-fixes -->"
+TEST_TAG = "<!-- codereview-agent-tests -->"
 CONFLICT_TAG = "<!-- codereview-agent-conflicts -->"
 FP = re.compile(r"<!-- cra-fp:([0-9a-f]{12}) -->")
 RULE = re.compile(r"<!-- cra-rule:([\w:./-]{2,120}) -->")
@@ -574,7 +575,7 @@ def remember_review(repo: Repository, pr: PullRequest, change: ChangeReview, cod
     record = review_store.make([(r, code.get(r.filename, "")) for r in change.reviews], label=change.label, mode=change.mode, url=change.url)
     merge = cfg.merge_policy
     policy = {"threshold": change.gate["threshold"], "block_on": merge.block_on, "require_all_dismissed": merge.require_all_dismissed,
-              "checks": change.gate.get("checks", []), "errored": errored, "labels": labels or [], "weekly_summary": cfg.weekly_summary, "monthly_report": cfg.monthly_report}
+              "checks": change.gate.get("checks", []), "errored": errored, "labels": labels or [], "weekly_summary": cfg.weekly_summary, "monthly_report": cfg.monthly_report, "integrations": tickets.as_data(cfg.integrations)}
     try:
         pr_state.save_review(repo.full_name, pr.number, sha=pr.head.sha, record=record, policy=policy, blocked=change.gate["blocked"], author=author, title=change.title,
                              url=change.url, check=handle)

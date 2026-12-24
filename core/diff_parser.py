@@ -42,6 +42,7 @@ class Hunk:
     new_count: int
     section: str = ""                              # what git prints after the second @@: usually the function
     lines: list[DiffLine] = field(default_factory=list)
+    kind: str = ""                                 # semantic | cosmetic | mixed (core/semantic_diff.py); "" = not analysed
 
     def header(self) -> str:
         return f"@@ -{self.old_start},{self.old_count} +{self.new_start},{self.new_count} @@" + (f" {self.section}" if self.section else "")
@@ -136,11 +137,12 @@ class ChangeContext:
     lines: frozenset[int] = frozenset()            # changed lines
     scope: tuple[tuple[int, int], ...] = ()        # line ranges the review is about; empty = the whole file
     removed: tuple[tuple[int, str], ...] = ()      # removed lines with the line of the new file they stood before
+    logic: str = ""                                # what changed in the logic, in words (core/semantic_diff.py)
     complete: bool = True                          # False: `block` was cut because the diff is long
 
     def digest(self) -> str:
         """Part of the review-cache key: the same file with another diff is another review."""
-        return hashlib.sha256(repr((self.block, self.elsewhere, sorted(self.lines), self.scope, self.removed)).encode()).hexdigest()
+        return hashlib.sha256(repr((self.block, self.elsewhere, sorted(self.lines), self.scope, self.removed, self.logic)).encode()).hexdigest()
 
     def in_scope(self, line: int, end_line: int) -> bool:
         return not self.scope or any(line <= b and a <= end_line for a, b in self.scope)
@@ -329,7 +331,8 @@ def numbered_hunks(change: FileChange, max_chars: int = 3500) -> str:
     out: list[str] = []
     used = 0
     for h in change.hunks:
-        rows = [f"@@ {h.section}".rstrip()] + [f"{x.new if x.new else '':>4} {x.kind} {x.text}".rstrip() for x in h.lines]
+        note = "  (only layout, comments or names changed here)" if h.kind == "cosmetic" else ""
+        rows = [f"@@ {h.section}{note}".rstrip()] + [f"{x.new if x.new else '':>4} {x.kind} {x.text}".rstrip() for x in h.lines]
         for row in rows:
             used += len(row) + 1
             if used > max_chars:

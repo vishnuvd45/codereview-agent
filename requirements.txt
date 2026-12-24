@@ -20,7 +20,11 @@ reportlab>=4.0,<6
 prometheus-client>=0.20,<1
 # optional: Postgres instead of SQLite (DATABASE_URL=postgresql+psycopg://...): psycopg[binary]>=3.1
 # optional: Redis job queue (JOB_BACKEND=redis): redis>=5
-# optional: tree-sitter symbol index for JavaScript/TypeScript/Go/Java (regex is used without it)
-# tree-sitter-language-pack
+# syntax trees of JavaScript, TypeScript, Go and Java (about 1 MB; patterns are used without them)
+tree-sitter>=0.24
+tree-sitter-javascript>=0.23
+tree-sitter-typescript>=0.23
+tree-sitter-go>=0.23
+tree-sitter-java>=0.23
 # optional: OpenTelemetry tracing (OTEL_ENABLED=true): opentelemetry-sdk, and for OTLP export
 # opentelemetry-exporter-otlp-proto-http

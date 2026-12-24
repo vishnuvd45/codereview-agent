@@ -27,7 +27,20 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 from app.config import get_settings
-from core import cache, cross_file, feedback, gate, ignore, indexer, policy, pr_checks, repo_index, routing, verify
+from core import (
+    cache,
+    cross_file,
+    feedback,
+    gate,
+    ignore,
+    indexer,
+    policy,
+    pr_checks,
+    repo_index,
+    routing,
+    semantic_diff,
+    verify,
+)
 from core import walkthrough as walk
 from core.change_source import ChangeSet, safe_read
 from core.code_utils import REVIEWABLE, language_of
@@ -48,6 +61,8 @@ class FileResult(BaseModel):
     status: str = "modified"
     additions: int = 0
     deletions: int = 0
+    change_kind: str = ""                          # semantic | cosmetic | mixed (core/semantic_diff.py), "" for new and unread files
+    logic: list[str] = Field(default_factory=list)  # what changed in the logic
     review: Review | None = None
     outside: int = 0                               # findings on lines the change did not touch (not listed)
     skipped: str = ""                              # why it was not reviewed
@@ -166,10 +181,10 @@ def scope_of(change: FileChange, code: str) -> tuple[tuple[int, int], ...]:
     return tuple([(a, b) for a, b in runs] + spans)
 
 
-def context_for(change: FileChange, code: str, elsewhere: str, whole_file: bool) -> ChangeContext:
+def context_for(change: FileChange, code: str, elsewhere: str, whole_file: bool, logic: str = "") -> ChangeContext:
     block = numbered_hunks(change)
     return ChangeContext(block, elsewhere, frozenset(change.added), () if whole_file else scope_of(change, code),
-                         removed_lines(change), "size limit" not in block.rsplit("\n", 1)[-1])
+                         removed_lines(change), logic, "size limit" not in block.rsplit("\n", 1)[-1])
 
 
 def dependency_files(root: str) -> dict[str, str]:
@@ -423,18 +438,27 @@ def review_change(cs: ChangeSet, *, mode: str = "standard", static_only: bool = 
             fi = index.files.get(c.path)
             uses |= {m for i in (fi.imports if fi else []) if (m := index.module_file(i["module"], c.path, i.get("level", 0)))}
         elsewhere = "\n".join(f"- {p}: {t}" for p, t in notes.items() if p != c.path and (p in uses or p not in (index.files if index else {})))
-        jobs.append((res, FileJob(path=c.path, code=code, repo_dir=cs.root, mode=mode, static_only=static_only, partial=partial, slop=slop if slop and slop.applies(c.path) else None, feedback=told, rules=tuple(rules_for(c.path) if rules_for else rules),
-                                  change=context_for(c, code, elsewhere[:1200], whole_file))))
+        old = cs.before(c.old_path) if c.old_path and not partial else None
+        meaning = semantic_diff.analyze(c.path, old, code, c) if old and s.semantic_diff else None
+        if meaning:
+            res.change_kind, res.logic = meaning.kind, [f"{e.where}: {e.text}" for e in meaning.events[:12]]
+        same_program = res.change_kind == "cosmetic"
+        jobs.append((res, FileJob(path=c.path, code=code, repo_dir=cs.root, mode=mode, static_only=static_only or same_program, partial=partial, slop=slop if slop and slop.applies(c.path) else None, feedback=told, rules=tuple(rules_for(c.path) if rules_for else rules),
+                                  change=context_for(c, code, elsewhere[:1200], whole_file, meaning.summary() if meaning else ""))))
         depends[c.path] = uses
         if partial:
             out.notes.append(f"{c.path}: only the part shown in the diff was reviewed (no static tools, tests or fixes), because the "
                              "full file is not available.")
     # riskiest files first; the rest of a very large change still gets every check that needs no model
-    jobs.sort(key=lambda j: (routing.risk_of(j[1].code) != "high", -j[0].additions - j[0].deletions, j[0].path))
-    if not static_only and len(jobs) > limit:
+    jobs.sort(key=lambda j: (j[0].change_kind == "cosmetic", routing.risk_of(j[1].code) != "high", -j[0].additions - j[0].deletions, j[0].path))
+    logic = sum(r.change_kind != "cosmetic" for r, _ in jobs)
+    if logic < len(jobs) and not static_only:
+        names = ", ".join(r.path for r, _ in jobs[logic:logic + 6]) + (" ..." if len(jobs) - logic > 6 else "")
+        out.notes.append(f"{len(jobs) - logic} file(s) changed only in layout, comments, names of local variables or order, so the AI agents did not read them: {names}")
+    if not static_only and logic > limit:
         for _, job in jobs[limit:]:
             job.static_only = True
-        out.notes.append(f"{len(jobs) - limit} of {len(jobs)} files got the static tools and cross-file checks only, no AI agents "
+        out.notes.append(f"{logic - limit} of {logic} files got the static tools and cross-file checks only, no AI agents "
                          f"(limit: MAX_PR_FILES={limit}).")
 
     total, done = len(jobs), 0
@@ -467,6 +491,9 @@ def review_change(cs: ChangeSet, *, mode: str = "standard", static_only: bool = 
             log.warning("review of %s failed: %s", res.path, res.error)
         else:
             res.review, res.outside = keep_changed(review.model_copy(deep=True), changes[res.path], job.change or ChangeContext(), job.code)
+            if res.change_kind == "cosmetic" and not whole_file and res.review.findings:      # the same program as before: nothing here is this change's doing
+                res.outside += len(res.review.findings)
+                res.review = res.review.model_copy(update={"findings": [], "fixes": [], "risk": "low", "summary": "Only layout, comments or names changed: the program is the same."})
             for f in res.review.findings:
                 f.diff = changes[res.path].around(f.line, f.end_line)
         done += 1

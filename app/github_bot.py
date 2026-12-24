@@ -177,6 +177,8 @@ def summary_body(reviews: list[Review], other: list[tuple[str, Finding]], inline
     hidden = [f"- `{r.filename}` {x.title}: {x.reason[6:]}" for r in [*reviews, *affected] for x in r.removed if x.reason.startswith("Team: ")]
     if hidden:
         lines += [f"<details><summary>{len(hidden)} finding(s) hidden by decisions of the team</summary>", "", *hidden[:50], "", "</details>", ""]
+    if change and any(f.logic for f in change.files):
+        lines += ["<details><summary>What changed in the logic</summary>", "", *[f"- `{f.path}` {x}" for f in change.files for x in f.logic[:8]][:60], "", "</details>", ""]
     if change and change.impact:
         lines += ["<details><summary>Where the changed code is used</summary>", "", *(f"- {x}" for x in change.impact), "", "</details>", ""]
     if scope == "changed" and outside:

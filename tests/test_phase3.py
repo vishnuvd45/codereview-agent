@@ -29,7 +29,7 @@ def test_deny_list():
 @pytest.mark.parametrize("tree_sitter", [False, True])
 def test_js_symbols_imports_and_calls(tmp_path, monkeypatch, tree_sitter):
     if tree_sitter:
-        pytest.importorskip("tree_sitter_language_pack")
+        pytest.importorskip("tree_sitter_typescript")
     monkeypatch.setenv("REPO_INDEX_TREE_SITTER", "true" if tree_sitter else "false")
     monkeypatch.setattr(repo_index, "INDEX_VERSION", f"t-{tree_sitter}-{tmp_path.name}")
     (tmp_path / "cart.js").write_text(JS_CART)
@@ -48,7 +48,7 @@ def test_go_index_with_and_without_tree_sitter(tmp_path, monkeypatch):
     assert "Total" in next(s for s in fi.symbols if s.name == "main").calls
     assert fi.imports[0]["module"] == "fmt"
     try:
-        import tree_sitter_language_pack  # noqa: F401
+        import tree_sitter_typescript  # noqa: F401
     except ImportError:
         return
     monkeypatch.setenv("REPO_INDEX_TREE_SITTER", "true")

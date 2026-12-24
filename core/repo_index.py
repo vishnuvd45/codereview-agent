@@ -27,7 +27,7 @@ from core.code_utils import is_reviewable, language_of
 from core.models import ContextChunk
 
 log = logging.getLogger(__name__)
-INDEX_VERSION = "repo-index-v1"
+INDEX_VERSION = "repo-index-v2"
 SKIP_DIRS = {".git", "node_modules", "venv", ".venv", "env", "__pycache__", "dist", "build", ".mypy_cache",
              ".pytest_cache", ".tox", ".idea", ".vscode", "target", "vendor", "coverage", ".next", "out", "bin", "obj"}
 MAX_FILES = 400
@@ -146,14 +146,9 @@ TS_SYMBOLS = {"function_declaration", "method_definition", "method_declaration",
 TS_CALLS = {"call_expression", "method_invocation", "new_expression"}
 
 
-def _ts_parser(language: str):
-    if os.getenv("REPO_INDEX_TREE_SITTER", "true").lower() not in ("1", "true", "yes"):
-        return None
-    try:
-        from tree_sitter_language_pack import get_parser
-        return get_parser(TS_LANG[language])
-    except Exception:
-        return None
+def _ts_parser(language: str, path: str = ""):
+    from core.treesitter import parser
+    return parser(TS_LANG[language], path)
 
 
 def _ts_text(node, src: bytes) -> str:
@@ -333,7 +328,7 @@ def parse_file(path: str, source: str, sha: str | None = None) -> FileIndex:
     if language == "python":
         return parse_python(path, source, sha)
     if language in TS_LANG:
-        parser = _ts_parser(language)
+        parser = _ts_parser(language, path)
         if parser is not None:
             try:
                 return parse_tree_sitter(path, source, sha, language, parser)

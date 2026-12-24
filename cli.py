@@ -166,6 +166,8 @@ def _print_change(r: ChangeReview, numbers: dict[str, dict[str, int]] | None = N
     for f in r.files:
         if f.review:
             _print(f.review, "", numbers.get(f.path))
+            if f.logic:
+                print(f"{C['dim']}What changed in the logic:\n" + "\n".join(f"  {x.replace('`', '')}" for x in f.logic) + C["x"])
             if f.outside:
                 print(f"{C['dim']}{f.outside} finding(s) on lines this change did not touch are not listed (PR_REVIEW_SCOPE=file lists them).{C['x']}")
         elif f.error:
